@@ -13,16 +13,13 @@ jobs:
       - name: Download archive
         run: |
           curl -fL --retry 3 "https://aka.doubaocdn.com/s/Y6u3nQXM8D" -o /tmp/src.zip || { echo "::error::download failed"; exit 1; }
-          ls -l /tmp/src.zip
       - name: Extract archive
         run: |
           unzip -q -o /tmp/src.zip -d /tmp/src || { echo "::error::unzip failed"; exit 1; }
-          ls /tmp/src | head
       - name: Commit and push
         run: |
           set -e
-          rsync -a --exclude='.git' /tmp/src/ ./
-          git rm -f .github/workflows/bootstrap-source.yml
+          rsync -a --exclude='.git' --exclude='.github/workflows' /tmp/src/ ./
           git config user.name "DexCar Bootstrap"
           git config user.email "q1029436821@users.noreply.github.com"
           git add -A
