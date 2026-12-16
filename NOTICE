@@ -1,0 +1,25 @@
+DexCar
+======
+
+DexCar 是基于 HyperCar 修改的开源项目（GPL-3.0）。
+
+Upstream project:
+  HyperCar — https://github.com/fw867/hypercar
+  Copyright (C) HyperCar contributors
+  Licensed under the GNU General Public License v3.0 (see LICENSE).
+
+Modifications for DexCar:
+  - Renamed application, package (io.github.q1029436821.dexcar) and native core (libdexcar_core.so).
+  - Added Samsung DeX virtual-display projection, wireless CarPlay transport integration,
+    DeX floating control layer, Shizuku-based touch/input injection and settings journal.
+  - Redesigned phone UI and car-side overlay UI (minimal dark theme).
+  - Replaced update/feedback endpoints with the DexCar GitHub repository.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.

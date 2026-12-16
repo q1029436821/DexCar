@@ -1,0 +1,36 @@
+package io.github.q1029436821.dexcar.session
+
+/** Shared by onboarding, buttons and every manual/background connection entry. */
+data class StartupReadiness(
+    val source: String?,
+    val missingPermissions: List<String> = emptyList(),
+    val bluetoothEnabled: Boolean = true,
+    val wifiEnabled: Boolean = true,
+    val locationEnabled: Boolean = true,
+    val shizukuReady: Boolean = false,
+    val carWithInstalled: Boolean = false,
+    val overlayAllowed: Boolean = false,
+) {
+    val manualIssues: List<String> get() = buildList {
+        addAll(missingPermissions)
+        if (!bluetoothEnabled) add("开启手机蓝牙")
+        if (!wifiEnabled) add("开启手机 Wi-Fi")
+        if (!locationEnabled) add("开启系统定位服务")
+        when (source) {
+            "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 DexCar")
+            "carwith" -> if (!carWithInstalled) add("安装并启用系统 CarWith（com.miui.carlink）")
+            // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
+            "system_carlife" -> Unit
+            // DeX 实验源同样只需要 Shizuku；之前漏了这一分支，导致按钮永远灰着。
+            "dex" -> if (!shizukuReady) add("启动 Shizuku 并授权 DexCar")
+            else -> add("选择车机画面来源")
+        }
+    }
+    val automaticIssues: List<String> get() = manualIssues +
+        if (overlayAllowed) emptyList() else listOf("允许悬浮窗权限，以便上车自动唤醒")
+    val manualReady: Boolean get() = manualIssues.isEmpty()
+    val automaticReady: Boolean get() = automaticIssues.isEmpty()
+    /** The standby listener can wait for the Bluetooth adapter to turn on. */
+    val automaticStandbyIssues: List<String> get() =
+        if (bluetoothEnabled) automaticIssues else copy(bluetoothEnabled = true).automaticIssues
+}

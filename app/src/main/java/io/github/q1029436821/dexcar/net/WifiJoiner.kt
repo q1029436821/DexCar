@@ -1,0 +1,707 @@
+package io.github.q1029436821.dexcar.net
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.SystemClock
+import android.util.Log
+import io.github.q1029436821.dexcar.shizuku.ShizukuTools
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/** Local-only Wi-Fi request owned by DexCar. Never save/connect a system-wide internet network.
+ * Shizuku may enable Wi-Fi and select this app's matching request.
+ * The NetworkCallback stays alive for the complete CarPlay session. */
+class WifiJoiner(
+    private val context: Context,
+    private val initialAttempt: Long,
+    private val diagnostic: (String) -> Unit = {},
+    private val maySubmitRequest: () -> Boolean,
+    private val onLossObserved: (attempt: Long, network: Network, atUptime: Long) -> Unit = { _, _, _ -> },
+    private val onRequestLost: (Long, Network, unbind: () -> Unit) -> Unit,
+) {
+    private class CredentialsSuperseded : kotlinx.coroutines.CancellationException()
+    private fun diagnose(message: String) {
+        Log.i(TAG, message)
+        diagnostic("WIFI-JOIN: $message")
+    }
+
+    /** 入网结果。 */
+    sealed interface JoinResult {
+        /** 已连上并拿到 [network] 句柄（尚未绑进程，调用 [bindProcess] 后 socket/mDNS 才走它）。 */
+        data class Joined(val network: Network) : JoinResult
+
+        /** 失败（connect-network 被拒 / 轮询超时 / requestNetwork 未回调）。 */
+        data object Failed : JoinResult
+
+        /** 该安全类型无法静默表达（WEP）——调用方走兜底路径。 */
+        data object Unsupported : JoinResult
+    }
+
+    private val connectivityManager =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+    /** 当前持有的网络回调（join 时注册，供 onLost 使用）。 */
+    private abstract class SpecifierCallback(val trace: WifiJoinDiagnostics, captureAp: Boolean) :
+        ConnectivityManager.NetworkCallback(if (captureAp) FLAG_INCLUDE_LOCATION_INFO else 0) {
+        var observedAp: Pair<Network, CarWifiApMemory.AccessPoint?>? = null
+    }
+    private val association = WifiRequestAssociation<SpecifierCallback, Network>(initialAttempt)
+
+    /** 当前已绑定的网络（bindProcess 记录，供快路径与 onLost 解绑）。 */
+    private val boundNetwork = AtomicReference<Network?>(null)
+    @Volatile private var requestIdentity: CarWifiRequestIdentity? = null
+    internal val hotspotIdentity: CarWifiRequestIdentity? get() = requestIdentity
+    private val selectionOwner = android.os.Binder()
+    private val selectionToken = AtomicReference<String?>(null)
+    private var hintRetryAllowed = false
+
+    /** 串行化 bind/release（网络回调线程与调用方线程可能并发）。 */
+    private val bindLock = Any()
+
+    /** 当前绑定网络；未绑定返回 null。 */
+    val currentNetwork: Network? get() = association.network() ?: boundNetwork.get()
+
+    /**
+     * 最近一次静默入网失败的原因（人话，供会话层写进导出日志）。
+     *
+     * 为什么要这个：specifier 路径的失败在界面上**完全没有痕迹**——系统连弹窗都不弹，
+     * 只有 `onUnavailable` 回调（或 requestNetwork 直接抛异常）。没有这行原因，
+     * 现场日志只有「静默入网失败，尝试直接绑定当前网络」，看不出到底是
+     * 前台/权限/Wi-Fi 开关/热点不在范围内里的哪一种。
+     */
+    @Volatile
+    var lastFailureReason: String? = null
+        private set
+
+    /** Wi-Fi 开关是否打开：specifier 请求在 Wi-Fi 关闭时会立刻 onUnavailable（无弹窗）。 */
+    fun isWifiEnabled(): Boolean =
+        runCatching {
+            (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.isWifiEnabled == true
+        }.getOrDefault(false)
+
+    /**
+     * 加入车机热点并返回可用的 Network 句柄（尚未绑进程，调用 [bindProcess] 后才生效）。
+     *
+     * 始终走 app 专属 WifiNetworkSpecifier；Shizuku 可选择本应用的匹配请求。
+     * 无 Shizuku 或 ROM 不支持静默选择时，首次可能需要系统确认。
+     *
+     * @param ssid 热点名（可能含空格/中文）。
+     * @param psk  热点密码；空=开放热点；WEP 形态返回 [JoinResult.Unsupported]。
+     */
+    internal suspend fun joinCarHotspotSilently(ssid: String, psk: String,
+        verifiedFallback: suspend (allowShell: Boolean) -> Network? = { null },
+        alreadyAssociated: suspend () -> Network? = { null },
+        credentialsCurrent: () -> Boolean = { true },
+        submitRequest: (() -> Unit) -> Boolean = { request -> request(); true },
+        rememberedBssid: String? = null,
+        securityType: Int? = null,
+        channel: Int? = null,
+        mayStartRequest: suspend () -> Boolean = { true },
+        preferSuccessfulAp: Boolean = false,
+        retryMissingAp: Boolean = false,
+        successfulAp: CarWifiApMemory.AccessPoint? = null,
+        joinWaitMs: Long = SPECIFIER_WAIT_MS,
+        channelCurrent: () -> Boolean = { true },
+        associationInProgress: suspend () -> Boolean = { false },
+        advertisedBssid: String? = null,
+        deviceIdentifierHint: () -> String? = { null }): JoinResult {
+        lastFailureReason = null
+        hintRetryAllowed = false
+        // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
+        if (isUnsupportedPassphrase(psk)) {
+            lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
+            return JoinResult.Unsupported
+        }
+        val security = supportedSecurity(context, securityType, psk)
+        if (security == null) {
+            lastFailureReason = "车机热点安全类型不支持（声明=${securityType ?: "legacy"}）"
+            diagnose("security_unsupported declared=${securityType ?: "legacy"}")
+            return JoinResult.Unsupported
+        }
+        val announcedAp = CarWifiApMemory.normalize(advertisedBssid)
+        val existing = currentNetwork
+        if (existing != null && ownsLiveRequest(existing) && !requiresDifferentHotspot(ssid)) {
+            val observed = connectivityManager.getNetworkCapabilities(existing)?.transportInfo as? WifiInfo
+            if (!matchesAdvertisedAp(existing, announcedAp, observed?.bssid) ||
+                hotspotIdentityFor(existing)?.matchesRequest(ssid, psk, securityType) != true) {
+                lastFailureReason = "当前请求的热点凭据或接入点已变化，需由会话替换旧请求"
+                return JoinResult.Failed
+            }
+            if (ready(existing)) return JoinResult.Joined(existing)
+            lastFailureReason = "已连接同一车机热点，等待网络属性或地址就绪；不重复入网"
+            return JoinResult.Failed
+        }
+        if (!canRequestHotspot(ssid, psk)) {
+            lastFailureReason = "热点名称或密码无法构造有效入网请求；保留现有连接"
+            return JoinResult.Unsupported
+        }
+        val blocked = SpecifierPermissions.degradeBlockReason(context)
+        if (blocked != null) {
+            lastFailureReason = blocked
+            return JoinResult.Failed
+        }
+        if (ShizukuTools.isReady) withContext(Dispatchers.IO) {
+            if (!isWifiEnabled()) ShizukuTools.exec("cmd wifi set-wifi-enabled enabled")
+        }
+        Log.i(TAG, "申请 DexCar 专用局域网；不保存系统热点，不接管其它 App 默认网络")
+        // Scan hints help ROMs that abandon SSID-only scans. They are optional evidence,
+        // not proof that every SSID-only failure has the same cause.
+        val declaredFrequency = CarWifiJoinPolicy.frequency(channel)
+        val directed = if (preferSuccessfulAp) WifiApRetry.matchingSuccessfulAp(successfulAp, declaredFrequency) else null
+        val hint = if (announcedAp == null && directed == null && ShizukuTools.isReady) withContext(Dispatchers.IO) {
+            WifiApHint.resolve(ssid, deviceIdentifierHint,
+                scan = { ShizukuTools.exec("cmd wifi list-scan-results", 3_000).out },
+                startScan = { ShizukuTools.exec("cmd wifi start-scan", 3_000); Unit },
+                now = SystemClock::elapsedRealtime,
+                rememberedBssid = { rememberedBssid })
+        } else null
+        currentCoroutineContext().ensureActive()
+        if (!credentialsCurrent()) {
+            lastFailureReason = "现场热点凭据已更新"
+            return JoinResult.Failed
+        }
+        alreadyAssociated()?.let {
+            diagnose("复核扫描期间已连接的车机热点，跳过 requestNetwork")
+            return JoinResult.Joined(it)
+        }
+        if (ShizukuTools.isReady && maySubmitRequest() && credentialsCurrent()) withContext(Dispatchers.IO) {
+            try {
+                val shell = io.github.q1029436821.dexcar.spike.SpikeShell.connect(context)
+                Log.i(TAG, "local-only shell: $shell")
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                diagnose("selection=system shell_setup_failed=${error.javaClass.simpleName}")
+            }
+        }
+        diagnose("scan_hint=${hint != null} freq=${hint?.frequency ?: 0} age_s=${hint?.ageSeconds ?: -1.0} " +
+            "remembered_ap=${CarWifiApMemory.normalize(rememberedBssid) != null} " +
+            "remembered_ap_matched=${hint != null && hint.bssid == CarWifiApMemory.normalize(rememberedBssid)}; no AP address logged")
+        requestIdentity = CarWifiRequestIdentity(ssid, psk, securityType, announcedAp)
+        val admission = WifiApRetry.Admission({ maySubmitRequest() && credentialsCurrent() }, submitRequest)
+        val protocolFrequency = declaredFrequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
+        var firstAttempt = true
+        var usedHint = false
+        val retryTraces = mutableListOf<WifiJoinDiagnostics>()
+        val fallbackDecision = WifiApRetry.FallbackDecision()
+        val fullScanFailure = if (retryMissingAp && android.os.Build.VERSION.SDK_INT >= 34) WifiApRetry.FallbackDecision() else null
+        diagnose("join_policy declared_security=${securityType ?: "legacy"} selected_security=$security declared_channel=${channel ?: 0} protocol_frequency=${protocolFrequency ?: 0}")
+        if (preferSuccessfulAp) diagnose("successful_ap_ready=${directed != null} " +
+            "successful_ap_frequency_conflict=${successfulAp?.frequency?.let { declaredFrequency != null && it != declaredFrequency } == true}")
+        return try {
+            WifiApRetry.join(hint, joinWaitMs, { admission.isCurrent() && (!usedHint || channelCurrent()) },
+                { currentNetwork != null },
+                protocolFrequency = protocolFrequency, retryAllowed = { hintRetryAllowed && isWifiEnabled() },
+                now = SystemClock::uptimeMillis, mayStartRequest = mayStartRequest, preferSuccessfulAp = preferSuccessfulAp,
+                successfulAp = directed, declaredFrequency = if (preferSuccessfulAp) declaredFrequency else protocolFrequency,
+                fullScanFailure = fullScanFailure, associationInProgress = associationInProgress,
+                advertisedBssid = announcedAp) { target, budget ->
+                val allowShellSelection = !budget.repeatedFullScan && (firstAttempt || !preferSuccessfulAp)
+                val submit: (() -> Unit) -> Boolean = when {
+                    budget.repeatedFullScan -> { request ->
+                        checkNotNull(fullScanFailure).submit(requireMissingAp = true) {
+                            channelCurrent() && isWifiEnabled() && SystemClock.uptimeMillis() < budget.deadlineMillis &&
+                                admission.submit(request)
+                        }
+                    }
+                    allowShellSelection -> admission::submit
+                    else -> { request -> fallbackDecision.submit { channelCurrent() && admission.submit(request) } }
+                }
+                if (!firstAttempt) {
+                    if (!budget.repeatedFullScan) diagnose("hint_fallback=${target.source} reason=hint_request_failed; no live association replaced")
+                    lastFailureReason = null
+                }
+                firstAttempt = false
+                usedHint = usedHint || preferSuccessfulAp && (target.bssid != null || target.frequency != null)
+                joinViaSpecifier(ssid, psk, security, target, verifiedFallback, credentialsCurrent, submit, budget,
+                    preferSuccessfulAp, allowShellSelection, channelCurrent, associationInProgress,
+                    fallbackDecision, fullScanFailure.takeIf { !budget.repeatedFullScan && target.bssid == null && target.frequency == null },
+                    { retryTraces.add(it) }) as? JoinResult.Joined
+            } ?: JoinResult.Failed
+        } finally {
+            retryTraces.forEach { it.close() }
+        }
+    }
+
+    /**
+     * 公开 API `WifiNetworkSpecifier` 申请一个 **app 专属** WiFi 网络。
+     *
+     * 与系统「保存并连接」不同，这条路是进程隔离的点对点连接——正合我们 bindProcess 的用法，
+     * 且不落系统已保存网络（避开 cardeck §13b「热点已保存反而连不上」的地雷）。
+     *
+     * 无可用 shell 选择器时，首次连接需要系统确认；批准按 App/AP 保存，不能承诺每次都静默。
+     * 确认框由 SystemUI 呈现；**后台 FGS 拉起的首连不保证能弹出**——所以首次连接的推荐
+     * 用法是：装好后先手动打开一次 App 完成首连确认，之后「上车自动连接」才会全程静默。
+     * 拿不到句柄（框弹不出/用户拒绝/超时）一律返回 Failed，由调用方降级到「绑定当前网络」。
+     */
+    private suspend fun joinViaSpecifier(ssid: String, psk: String, security: CarWifiJoinPolicy.Security,
+        target: WifiApRetry.Target, verifiedFallback: suspend (allowShell: Boolean) -> Network?,
+        credentialsCurrent: () -> Boolean, submitRequest: (() -> Unit) -> Boolean, budget: WifiApRetry.Budget,
+        preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
+        associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
+        fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): JoinResult =
+        withContext(Dispatchers.IO) {
+            val frequency = target.frequency.takeIf { android.os.Build.VERSION.SDK_INT >= 34 }
+            val specifier = WifiNetworkSpecifier.Builder().apply {
+                setSsid(ssid)
+                // A specific, freshly invited AP can use the system's cached approval/scan
+                // immediately. SSID-only requests always start scans, which this ROM can abort.
+                target.bssid?.let {
+                    setBssid(android.net.MacAddress.fromString(it))
+                    Log.i(TAG, "local-only exact AP source=${target.source} scan_age_s=${target.ap?.ageSeconds}")
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 34 && frequency != null)
+                    setPreferredChannelsFrequenciesMhz(intArrayOf(frequency))
+                when (security) {
+                    CarWifiJoinPolicy.Security.OPEN -> Unit
+                    CarWifiJoinPolicy.Security.WPA2 -> setWpa2Passphrase(psk)
+                    CarWifiJoinPolicy.Security.WPA3 -> setWpa3Passphrase(psk)
+                }
+            }.build()
+
+            // app 专属网络：只能加 TRANSPORT_WIFI + specifier，
+            // 不能声明 NET_CAPABILITY_INTERNET（车机热点本就无外网，且 specifier 网络不允许）。
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier)
+                .build()
+
+            val network = awaitSpecifierHandle(request, specifier, ssid, target, budget, verifiedFallback,
+                credentialsCurrent, submitRequest, security, frequency, preferSuccessfulAp, allowShellSelection,
+                channelCurrent, associationInProgress, fallbackDecision, fullScanFailure, keepRetryTrace)
+                ?: return@withContext JoinResult.Failed
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            if (!CarWifiPolicy.canReuse(caps, ownsLiveRequest(network))) {
+                cancelPendingRegistration()
+                lastFailureReason = "系统网络属性尚未就绪，保留已建立的车机热点连接"
+                return@withContext JoinResult.Failed
+            }
+            Log.i(TAG, "LOCAL-ONLY network=$network internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)} " +
+                "validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)} " +
+                "uidDefault=${connectivityManager.activeNetwork}")
+            JoinResult.Joined(network)
+        }
+
+    /** 用 specifier 请求拿 Network 句柄；首连时系统确认框的等待时间也算在 [timeoutMs] 内。 */
+    private suspend fun awaitSpecifierHandle(request: NetworkRequest, specifier: WifiNetworkSpecifier, ssid: String, target: WifiApRetry.Target, budget: WifiApRetry.Budget,
+        verifiedFallback: suspend (allowShell: Boolean) -> Network?, credentialsCurrent: () -> Boolean,
+        submitRequest: (() -> Unit) -> Boolean, security: CarWifiJoinPolicy.Security, frequency: Int?,
+        preferSuccessfulAp: Boolean, allowShellSelection: Boolean, channelCurrent: () -> Boolean,
+        associationInProgress: suspend () -> Boolean, fallbackDecision: WifiApRetry.FallbackDecision,
+        fullScanFailure: WifiApRetry.FallbackDecision?, keepRetryTrace: (WifiJoinDiagnostics) -> Unit): Network? {
+        val now = SystemClock.uptimeMillis()
+        val timeoutMs = minOf(budget.associationWaitMs, budget.deadlineMillis - now)
+        if (timeoutMs <= 0) return null
+        val callbackDeadline = now + timeoutMs
+        val scopedHint = preferSuccessfulAp && (target.bssid != null || frequency != null)
+        fun hintCurrent() = !scopedHint || channelCurrent()
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<Network?>(null)
+        val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
+        // 立刻 onUnavailable 与「等到超时」是完全不同的病因，必须分开记
+        val unavailable = java.util.concurrent.atomic.AtomicBoolean(false)
+        val started = SystemClock.elapsedRealtime()
+        val trace = WifiJoinDiagnostics(context, ssid) { diagnose("initial_attempt=$initialAttempt $it") }
+        val retryDecision = if (scopedHint) fallbackDecision else fullScanFailure
+        val keepTrace = retryDecision != null
+        if (keepTrace) keepRetryTrace(trace)
+        val submitting = java.util.concurrent.atomic.AtomicBoolean(false)
+        val waiting = java.util.concurrent.atomic.AtomicBoolean(true)
+        val cb = object : SpecifierCallback(trace, preferSuccessfulAp) {
+            private var sawCapabilities = false
+            private var sawProperties = false
+            override fun onAvailable(network: Network) {
+                synchronized(bindLock) {
+                    if (!association.available(this, network)) return
+                    delivered.set(true)
+                    result.set(network)
+                    trace.available(network, specifierMatched = true)
+                    latch.countDown()
+                }
+            }
+
+            override fun onUnavailable() {
+                if (!association.unavailable(this)) return
+                unavailable.set(true)
+                trace.log("callback=unavailable handle_present=${result.get() != null}")
+                latch.countDown()
+            }
+
+            override fun onLost(network: Network) {
+                val atUptime = SystemClock.uptimeMillis()
+                val at = SystemClock.elapsedRealtimeNanos()
+                val bound = boundNetwork.get() == network
+                val attempt = association.lost(this, network, boundFallback = bound)
+                if (attempt == null) {
+                    trace.ignoredLoss(network, at)
+                    return
+                }
+                result.compareAndSet(network, null)
+                runCatching { onLossObserved(attempt, network, atUptime) }
+                trace.lost(connectivityManager, network, bound, "specifier", at)
+                onRequestLost(attempt, network) {
+                    synchronized(bindLock) {
+                        if (association.owner() === this && association.network() == null) {
+                            if (boundNetwork.get() == network) boundNetwork.set(null)
+                            if (connectivityManager.boundNetworkForProcess == network)
+                                connectivityManager.bindProcessToNetwork(null)
+                        }
+                    }
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val info = caps.transportInfo as? WifiInfo
+                if (preferSuccessfulAp) synchronized(bindLock) {
+                    if (association.owner() === this && association.owns(network)) {
+                        val observed = CarWifiApMemory.observed(info?.bssid, info?.frequency)
+                        observedAp = network to observed
+                    }
+                }
+                if (association.owner() !== this || (sawCapabilities && !waiting.get())) return
+                sawCapabilities = true
+                trace.log("callback=capabilities handle=${network.networkHandle} wifi=${caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)} " +
+                    "ssid_match=${WifiJoinDiagnostics.ssidMatch(info?.ssid, ssid)} " +
+                    "validated=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}")
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {
+                if (association.owner() !== this || (sawProperties && !waiting.get())) return
+                sawProperties = true
+                trace.log("callback=link_properties handle=${network.networkHandle} " +
+                    "v4_count=${props.linkAddresses.count { it.address is java.net.Inet4Address }} " +
+                    "v6_count=${props.linkAddresses.count { it.address is java.net.Inet6Address }} routes=${props.routes.size}")
+            }
+        }
+        trace.log("request timeout_ms=$timeoutMs exact_ap=${target.bssid != null} security=$security preferred_frequency=${frequency ?: 0} frequency_source=${if (frequency != null) target.source else "full_scan"}")
+        trace.start(specifier, isCurrent = {
+            submitting.get() && (retryDecision?.observingFailure() ?: (waiting.get() && association.owner() === cb))
+        }, recordFailure = { retryDecision?.record(it) })
+        try {
+            // 系统确认框和关联/DHCP 共用这一个超时窗口，不是单独计时。
+            // （该重载的 timeout 参数是 Int，需从 Long 转换）
+            currentCoroutineContext().ensureActive()
+            synchronized(bindLock) {
+                if (!maySubmitRequest() || !credentialsCurrent() || !hintCurrent() || !association.register(cb) ||
+                    !submitRequest {
+                        trace.log("request_submit_start")
+                        val androidWait = (budget.deadlineMillis - SystemClock.uptimeMillis()).coerceIn(1, timeoutMs)
+                        submitting.set(true)
+                        connectivityManager.requestNetwork(request, cb, androidWait.toInt())
+                        trace.submitted()
+                        if (budget.repeatedFullScan) trace.log("full_scan_retry=1 reason=ap_not_found remaining_ms=$androidWait")
+                    }) {
+                    association.cancelPending(cb)
+                    waiting.set(false)
+                    if (!keepTrace) trace.close()
+                    lastFailureReason = "本轮热点请求已失效"
+                    return null
+                }
+            }
+        } catch (t: Throwable) {
+            cancelPendingRegistration(cb)
+            waiting.set(false)
+            trace.log("request_exception=${t.javaClass.simpleName}")
+            if (!keepTrace) trace.close()
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            lastFailureReason = "requestNetwork 抛异常：${t.javaClass.simpleName}: ${t.message}"
+            Log.i(TAG, "specifier requestNetwork 失败：${t.message}")
+            return null
+        }
+        fun checkCredentials(): Boolean {
+            if (!credentialsCurrent()) throw CredentialsSuperseded()
+            return association.owner() === cb
+        }
+        var hintExpired = false
+        var hintSuperseded = false
+        try {
+            val shizukuReady = ShizukuTools.isReady
+            val shellConnected = io.github.q1029436821.dexcar.spike.SpikeShell.isConnected()
+            if (allowShellSelection && shizukuReady && shellConnected) {
+                val token = trace.id
+                selectionToken.set(token)
+                val selected = io.github.q1029436821.dexcar.spike.SpikeShell.startWifiSelection(
+                    selectionOwner, token, ssid, target.bssid.orEmpty(), android.os.Process.myUid(), target.protocolFrequency ?: 0)
+                if (selected.startsWith("OK")) trace.log("selection=shell armed=true")
+                else trace.log("selection=system shell_selector_unavailable=true")
+                if (!selected.startsWith("OK") || association.owner() !== cb || selectionToken.get() != token) {
+                    selectionToken.compareAndSet(token, null)
+                    io.github.q1029436821.dexcar.spike.SpikeShell.stopWifiSelection(token)
+                }
+            } else trace.log("selection=system shizuku_ready=$shizukuReady shell_connected=$shellConnected " +
+                "ssid_only_fallback=${!allowShellSelection} approval_ui=unobservable")
+            var nextSample = SystemClock.elapsedRealtime() + 2_000
+            var sawAssociation = false
+            var awaitingVisibility = false
+            var systemNetwork: Network? = null
+            val callback = VerifiedWifiWait.awaitCallback(
+                (callbackDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0), SystemClock::uptimeMillis,
+                credentialsCurrent = { credentialsCurrent() && (hintCurrent() || association.network() != null) },
+                poll = { latch.await(it, TimeUnit.MILLISECONDS) },
+                hintCheckMillis = budget.hintCheckMillis, keepHint = {
+                    val station = trace.station()
+                    awaitingVisibility = scopedHint && station == WifiJoinDiagnostics.StationProgress.UNKNOWN
+                    val seen = association.network() != null || sawAssociation || when (station) {
+                        WifiJoinDiagnostics.StationProgress.ACTIVE -> true
+                        WifiJoinDiagnostics.StationProgress.UNKNOWN -> !preferSuccessfulAp
+                        WifiJoinDiagnostics.StationProgress.IDLE -> false
+                    }
+                    val keep = seen || scopedHint &&
+                        withTimeoutOrNull((callbackDeadline - SystemClock.uptimeMillis()).coerceIn(0L, 500L)) {
+                            associationInProgress()
+                        } == true || association.network() != null
+                    val check = if (target.protocolFrequency == null) "historical_ap_check" else "iap2_channel_check"
+                    trace.log("$check station=$station observed_association=$sawAssociation keep_request=$keep")
+                    keep
+                }, lateDeliveryGraceMs = { if (awaitingVisibility) 650L else 0L },
+                useVerifiedSystemNetwork = probe@{
+                    if (SystemClock.elapsedRealtime() < nextSample) return@probe false
+                    nextSample = SystemClock.elapsedRealtime() + 2_000
+                    val station = trace.station()
+                    if (station == WifiJoinDiagnostics.StationProgress.ACTIVE) sawAssociation = true
+                    if (!station.mayVerifyNetwork) return@probe false
+                    if (association.network() != null || !credentialsCurrent() || !hintCurrent()) return@probe false
+                    val candidate = verifiedFallback(false)?.takeIf { ready(it) } ?: return@probe false
+                    currentCoroutineContext().ensureActive()
+                    if (!credentialsCurrent() || !hintCurrent() || !cancelPendingRegistration(cb)) return@probe false
+                    systemNetwork = candidate
+                    true
+                },
+            )
+            if (!credentialsCurrent()) throw CredentialsSuperseded()
+            hintSuperseded = callback == VerifiedWifiWait.CallbackWait.SUPERSEDED
+            hintExpired = callback == VerifiedWifiWait.CallbackWait.HINT_EXPIRED
+            if (callback == VerifiedWifiWait.CallbackWait.SYSTEM_NETWORK) {
+                val network = checkNotNull(systemNetwork)
+                if (ready(network)) {
+                    trace.log("verified=true handle=${network.networkHandle} source=existing_wifi phase=callback_wait")
+                    return network
+                }
+            }
+            // Do not unregister a potentially live request before checking the actual network.
+            // A system Wi-Fi association alone is insufficient: fallback must pass the caller's
+            // existing SSID/BSSID/address/route and local-only capability checks.
+            val associated = association.network() != null
+            val deadline = when {
+                associated -> budget.deadlineMillis
+                hintExpired -> SystemClock.uptimeMillis()
+                else -> callbackDeadline
+            }
+            suspend fun probe() = association.network()?.takeIf { ready(it) } ?: verifiedFallback(true)?.takeIf { ready(it) }
+            val remaining = VerifiedWifiWait.addressBudget(deadline - SystemClock.uptimeMillis(), associated)
+            var verified = if (scopedHint && (hintExpired || hintSuperseded)) null
+                else VerifiedWifiWait.await(remaining, SystemClock::uptimeMillis, ::checkCredentials, ::probe)
+            if (verified == null && scopedHint && (hintExpired || hintSuperseded || unavailable.get() && !associated)) {
+                var detached = false
+                verified = VerifiedWifiWait.afterHint(budget.deadlineMillis, SystemClock::uptimeMillis, ::checkCredentials,
+                    associated = { association.owner() === cb && association.network() != null },
+                    detachPending = {
+                        cancelPendingRegistration(cb).also { detached = it }
+                    }, probe = ::probe)
+                if (detached) {
+                    lastFailureReason = if (hintSuperseded) "现场热点信道已更新" else if (hintExpired)
+                        "未观察到车机热点的关联进展" else "定向入网未获系统网络"
+                    return null
+                }
+            }
+            if (verified != null) {
+                trace.log("verified=true handle=${verified.networkHandle} source=${if (result.get() == verified) "request_callback" else "existing_wifi"} unavailable=${unavailable.get()}")
+                return verified
+            }
+            checkCredentials()
+        } catch (_: CredentialsSuperseded) {
+            synchronized(bindLock) {
+                // onAvailable may race the pending request's security update. A delivered
+                // same-credential network makes that update non-destructive again.
+                if (association.owner() === cb && association.network() != null && credentialsCurrent()) {
+                    trace.log("security_update raced association; preserve delivered network")
+                    return association.network()?.takeIf(::ready)
+                }
+                if (association.owner() === cb) release(keepConnected = false)
+            }
+            lastFailureReason = "现场热点凭据已更新，取消旧请求"
+            return null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            // Cancelling CarPlay must not withdraw a Wi-Fi association already supplied by
+            // the system. The session owner parks that request until actual network loss.
+            cancelPendingRegistration(cb)
+            throw cancelled
+        } catch (error: Exception) {
+            cancelPendingRegistration(cb)
+            lastFailureReason = "入网状态复核异常：${error.javaClass.simpleName}"
+            diagnose("verification exception=${error.javaClass.simpleName}")
+            return null
+        } finally {
+            waiting.set(false)
+            stopSelection(trace.id)
+            if (!keepTrace) trace.close()
+            hintRetryAllowed = !hintSuperseded && CarWifiJoinPolicy.canRetryHint(trace.failureStage,
+                timedOut = hintExpired || SystemClock.elapsedRealtime() - started >= timeoutMs,
+                hintUnavailable = scopedHint && unavailable.get() && !delivered.get())
+        }
+        val network = association.network() ?: result.get()
+        if (network == null || !ready(network)) {
+            trace.log("verified=false candidate=${network != null} ${readiness(network)}")
+            // No association: release a pending request. An associated AP without a ready
+            // address belongs to the Wi-Fi lifetime, rather than this failed CarPlay attempt.
+            if (cancelPendingRegistration(cb) && unavailable.get() && !delivered.get())
+                fullScanFailure?.detachedUnavailable()
+            lastFailureReason = when {
+                network != null -> "系统已返回 Wi-Fi 网络，但地址或局域网能力未就绪；请确认系统中的车机 Wi-Fi 连接状态"
+                hintExpired -> "未观察到车机热点的关联进展"
+                else -> SpecifierJoinFailure.describe(
+                    elapsedMs = SystemClock.elapsedRealtime() - started,
+                    timeoutMs = timeoutMs,
+                    unavailable = unavailable.get(),
+                    wifiEnabled = isWifiEnabled(),
+                )
+            }
+            return null
+        }
+        return network
+    }
+
+    private fun ready(network: Network, verifiedSystemHotspot: Boolean = false): Boolean =
+        CarWifiPolicy.canReuse(connectivityManager.getNetworkCapabilities(network), verifiedSystemHotspot || ownsLiveRequest(network)) &&
+            CarWifiPolicy.hasUsableAddress(connectivityManager.getLinkProperties(network))
+
+    private fun readiness(network: Network?): String {
+        val caps = network?.let(connectivityManager::getNetworkCapabilities)
+        val addresses = network?.let(connectivityManager::getLinkProperties)?.linkAddresses.orEmpty()
+        return "wifi=${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true} " +
+            "internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
+            "validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true} " +
+            "v4_count=${addresses.count { it.address is java.net.Inet4Address }} v6_count=${addresses.count { it.address is java.net.Inet6Address }}"
+    }
+
+    /**
+     * 把进程 socket 绑到 [network]（mDNS/裸 socket 跟随进程默认网络，必须显式绑）。
+     * 同一热点重复绑定走快路径：句柄未变时直接返回 true，不再重复 bind（避免无谓解绑/重绑抖动）。
+     */
+    fun ownsBinding(network: Network): Boolean = boundNetwork.get() == network
+
+    fun ownsLiveRequest(network: Network): Boolean = association.owns(network)
+
+    internal fun adopt(network: Network, attempt: Long, claimLease: () -> Boolean): Boolean =
+        association.adopt(network, attempt, claimLease)
+
+    internal fun monitorLost(attempt: Long, network: Network): WifiRequestAssociation.MonitorLoss? =
+        association.monitorLost(attempt, network)
+
+    /** Capture the request trace before either loss callback can detach it. */
+    internal fun lossTraceFor(network: Network): WifiJoinDiagnostics? =
+        association.owner()?.trace?.takeIf { it.observes(network) }
+
+    internal fun hotspotIdentityFor(network: Network): CarWifiRequestIdentity? = synchronized(bindLock) {
+        requestIdentity.takeIf { association.owns(network) }
+    }
+
+    internal fun matchesAdvertisedAp(network: Network, expected: String?, observed: String?): Boolean {
+        val actual = CarWifiApMemory.normalize(observed) ?: observedApFor(network)?.bssid
+        return CarWifiApMemory.matchesAdvertised(expected, actual, hotspotIdentityFor(network)?.bssid)
+    }
+
+    internal fun observedApFor(network: Network): CarWifiApMemory.AccessPoint? = synchronized(bindLock) {
+        if (association.owns(network)) association.owner()?.observedAp?.takeIf { it.first == network }?.second
+        else null
+    }
+
+    fun requiresDifferentHotspot(ssid: String?): Boolean = requestIdentity?.requiresDifferentHotspot(ssid) == true
+
+    fun requiresCredentialUpdate(ssid: String?, passphrase: String?, securityType: Int? = null): Boolean =
+        requestIdentity?.requiresCredentialUpdate(ssid, passphrase, securityType, associated = currentNetwork != null) == true
+
+    fun isReady(network: Network): Boolean = ready(network)
+
+    private fun cancelPendingRegistration(owner: SpecifierCallback? = association.owner()): Boolean {
+        val detached = owner?.let(association::cancelPending) ?: return false
+        detached.trace.release("cancel_pending") { connectivityManager.unregisterNetworkCallback(detached) }
+        return true
+    }
+
+    /** Drop only the process route; the request must survive a short protocol recovery. */
+    fun unbindProcess() = synchronized(bindLock) {
+        val network = boundNetwork.get()
+        if (network != null && connectivityManager.boundNetworkForProcess == network) {
+            connectivityManager.bindProcessToNetwork(null)
+        }
+    }
+
+    /** An available callback for these exact credentials proves ownership even if SSID is redacted. */
+    fun ownsHotspot(network: Network, ssid: String?, passphrase: String?): Boolean =
+        association.owns(network) &&
+            requestIdentity?.matches(ssid, passphrase) == true
+
+    fun bindProcess(network: Network, verifiedSystemHotspot: Boolean = false): Boolean = synchronized(bindLock) {
+        if (!ready(network, verifiedSystemHotspot)) {
+            Log.w(TAG, "车机 Wi-Fi 地址或网络属性尚未就绪，暂不绑定")
+            return false
+        }
+        if (boundNetwork.get() == network && connectivityManager.boundNetworkForProcess == network) return true // 快路径：已绑同一网络
+        val ok = connectivityManager.bindProcessToNetwork(network)
+        if (ok) boundNetwork.set(network)
+        ok
+    }
+
+    /** Ordinary cleanup keeps a delivered Wi-Fi request even if onAvailable just raced teardown. */
+    fun release(keepConnected: Boolean = true): Network? = synchronized(bindLock) {
+        association.finish(keepConnected) { callback ->
+            requestIdentity = null
+            stopSelection()
+            callback?.let {
+                it.trace.release(if (keepConnected) "idle" else "replace_or_stop") {
+                    connectivityManager.unregisterNetworkCallback(it)
+                }
+            }
+            val previous = boundNetwork.getAndSet(null)
+            if (previous != null && connectivityManager.boundNetworkForProcess == previous) {
+                connectivityManager.bindProcessToNetwork(null)
+            }
+        }
+    }
+
+    private fun stopSelection(token: String? = selectionToken.get()) {
+        if (token == null || !selectionToken.compareAndSet(token, null)) return
+        val summary = runCatching { io.github.q1029436821.dexcar.spike.SpikeShell.stopWifiSelection(token) }.getOrNull()
+        diagnose("request_id=$token selection_result=${summary?.takeIf { it.startsWith("OK Wi-Fi selector released") } ?: "unavailable"}")
+    }
+
+    internal companion object {
+        fun supportedSecurity(context: Context, declared: Int?, password: String): CarWifiJoinPolicy.Security? =
+            CarWifiJoinPolicy.security(declared, password)?.takeUnless {
+                it == CarWifiJoinPolicy.Security.WPA3 &&
+                    context.applicationContext.getSystemService(WifiManager::class.java)?.isWpa3SaeSupported != true
+            }
+
+        fun canRequestHotspot(ssid: String?, passphrase: String?): Boolean {
+            if (ssid.isNullOrBlank() || passphrase == null) return false
+            return try {
+                WifiNetworkSpecifier.Builder().apply {
+                    setSsid(ssid)
+                    if (passphrase.isNotEmpty()) setWpa2Passphrase(passphrase)
+                }.build()
+                true
+            } catch (_: IllegalArgumentException) { false }
+        }
+        internal fun isUnsupportedPassphrase(psk: String): Boolean = psk.isNotEmpty() && psk.length < 8
+        const val TAG = "WifiJoiner"
+
+        /** specifier 路径：首连要等用户点系统确认框，窗口给宽（60s）。 */
+        const val SPECIFIER_WAIT_MS = 60_000L
+    }
+}

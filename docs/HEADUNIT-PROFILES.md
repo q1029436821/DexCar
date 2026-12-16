@@ -1,0 +1,84 @@
+# 车机档案与验证范围
+
+远程档案由 [profiles/headunits.json](../profiles/headunits.json) 下发。
+
+所有档案默认优先 HEVC。手机需要支持硬件 HEVC Main / Surface 编码，车机也需要在本轮会话中明确启用 HEVC。可手动选择 H.264。协商和回退规则见[视频策略](VIDEO-STREAM-REVIEW.md)。
+
+会话 SETUP、屏幕 SETUP、RECORD 和 TEARDOWN 复用配对后最终控制会话生成的绝对 URI。音频 SETUP 使用音频端点 URI。详见[视频策略](VIDEO-STREAM-REVIEW.md)。
+
+## 内置策略
+
+| ID | iAP2 前主动断开 HFP/A2DP | 出站 iAP2 | 要求本轮激活 | 连接特点 |
+|---|---|---|---|---|
+| bmw_id85 | false | false | true | 由车机发起连接，支持恢复已配对车机的热点 |
+| bmw_id6 | false | 定向兜底一次 | 等待入站；仅对已选中且已蓝牙配对、当前 SDP 声明 iAP2 的车机主动拨号。音频和屏幕就绪后激活会话 |
+| bmw_id9 | false | true | true | 支持 IPv6，主屏、HID、视频 TCP 在 RECORD 前就绪 |
+| generic | true | true | false | 优先通过 mDNS 找端点，找不到时尝试 7000 端口 |
+| motorcycle_generic | false | false | true | 沿用 BMW 连接流程，跳过 `disableBluetooth` |
+| winplay | false | true | false | 校验 deviceID，优先使用 mDNS 公告端口 |
+| audi_mib3 | true | true | false | mDNS 优先，兼容晚到的端点 |
+| volkswagen_mib | false | true | true | 在当前目标 Wi-Fi 广播，等待本轮 ctrl 邀请 |
+| citroen_generic | false | true | true | 等待车机邀请或当前 iAP2 端点，未声明端口时用 7000 |
+| mercedes_mbux | false | true | true | 使用本轮 iAP2 端点，单次 RECORD 后协商屏幕与音频 |
+
+MGU BMW/generic/Audi 启用0x4300、EA及0x4E0E；大众/奔驰启用0x4300、0x4E0E但不主动打开EA；WinPlay关闭三项。ID6 仅启用0x4300，不套用MGU的EA、传输标识及SAP引导；nbtAudioFirst只允许ID6启用，禁止与ID9/MBUX前置策略混用。全部回复电源更新，不因CarPlay窗口关闭就主动中止。音频配置保护只涉及HFP/A2DP，不能因此提前断掉RFCOMM控制链。
+
+首次使用默认选 BMW。已选档案被移除或受版本限制时，保留选择和配对，等待用户重选或升级后再连接。档案 ID 不同，连接参数不能因同名 Wi-Fi 混用。真实接收端身份与 UI 所选档案需同时记录。
+
+## 配置字段与覆盖
+
+当前发布 schema 为 13。连接策略的覆盖门槛沿用原值：`bmw_id85` 需 12，`bmw_id6` 需 11，`mercedes_mbux` 需 10，`bmw_id9` 需 9，其余内置档案需 8。schema 13 以前的同 ID 远程档案使用当前内置说明，并保留有效的连接参数。新 ID 的连接参数默认继承 BMW 模板。`touchDisplay` 或 `pairingHint` 传空字符串可清除对应说明或兜底值。
+
+| 字段组 | 内容 |
+|---|---|
+| iAP2 | validatesDeviceId、sendCarPlayAvailability、openEaSessions、sendTransportIdentifier、replyPowerUpdates、dropProfilesBeforeIap2、allowOutboundIap2、abortWhenCarPlayWindowClosed |
+| 激活/发现 | preferMdnsAirplay、requireAirplayActivation、allowProactiveWifiSession、advertiseOnCurrentWifi、requireFreshCtrlInvite、fallbackAirplayPorts |
+| 画面 | touchDisplay、useScreenResourceLifecycle、mbuxScreenBootstrap、id9ScreenBootstrap |
+| 说明 | id、label、model、notes、verified、pairingHint |
+| 选择页 | category、brandId、brandName、vehicleModels、platformName、aliases |
+
+useScreenResourceLifecycle 默认false；有效值为档案值 OR 用户开关，不改用户偏好。奔驰为true时设置页显示档案已启用且不可在该行关闭。旧 keepIap2AliveOnly 已移除，不恢复旧行为。
+
+「设置 → 我的车机 → 车机档案」按品牌浏览，也可以搜索车型、车机系统和别名。多个车型可以共用一个档案 ID，按 `vehicleModels` 填写即可。同一汽车品牌的条目共用 `brandId` 和 `brandName`。其他分类使用 `category` 的 `motorcycle`、`general` 或 `receiver`。新条目缺少品牌信息时仍可搜索，也会列在「未分类」。
+
+### 远程档案的最低 App 版本
+
+把带版本门槛的条目放在顶层 `versionedProfiles` 数组，每条填写正整数 `minVersionCode`。App 使用安装编号比较，`versionCode >= minVersionCode` 时生效。例如「通用摩托车」的远程条目要求 `10716`（`0.1.0.620`）及以上。
+
+旧版 App 仍读取 `profiles`，因此这个数组用于无需版本门槛的条目。新版从缓存加载时也会检查版本。未达门槛时，远程新增条目不会出现，同 ID 的远程覆盖会回退到已有条目。能否覆盖内置档案仍需同时满足 `_schema`。同 ID 有多个符合条件的条目时，采用最后一条，`versionedProfiles` 排在 `profiles` 之后。
+
+## 大众
+
+必须明确目标车机才在当前Wi-Fi提前广播，不据此写入成功配对历史。ctrl邀请须属于当前Network且在20秒内，控制连接前后复核；过期候选关闭。20秒是兼容性经验，不是协议常量。失败后保留广播及蓝牙，等待新邀请，不能复用已消耗邀请。
+
+CarLetter 接收端的音频处理见[音频](AUDIO.md)。
+
+## 雪铁龙
+
+「雪铁龙 Citroën 通用」参考[凡尔赛 C5 X 的连接日志](https://github.com/q1029436821/DexCar/issues/122)。该样本的 Marelli CARLINE_1 车机通过 `0x5703` 提供热点凭据，随后发送控制邀请，并在 TCP 7000 上成功投屏。档案在同一轮连接中发送 CarPlay 可用性和传输标识，保留蓝牙配置文件。端口和音视频优先采用车机的有效声明，缺少控制端口时使用 7000。新档案标记为未实测，待验证冷启动能否一次连上，以及蓝牙通话后的媒体恢复。
+
+## 奥迪
+
+对照 CarDeck `503ed3730d5a9365272294b79306cea5fcce115b`。0x4300/0x4E0E只发送、不等ACK，EA仅对车机声明的协议尝试，缺EA回应不阻断。MMI6318可能只给热点凭据、端点靠mDNS；MMI9310的0x4301可能晚到2分35秒。保留两条发现路径，不套用大众新鲜邀请门槛。
+
+不按品牌固定网关、控制Session ID、触摸尺寸或MFi挑战长度。3315首次403后等待新邀请成功的第三方记录，不能推广为明文降级安全或本项目已完成验证。
+
+## 奔驰 MBUX
+
+MB_D-PP 和 MB_E-P 共用 `mercedes_mbux` 档案。流程为初始激活 → 资源声明 → 屏幕 SETUP/TCP → 音频 SETUP。音频加入及主屏归还时复用本轮激活。档案保留蓝牙，使用本轮车机端点和协商的尺寸及 UUID，并启用屏幕资源生命周期。档案固定关闭 `mbuxScreenBootstrap`，远程配置和缓存中的旧值会在运行时规范化。
+
+### 媒体与保活
+
+`mbux_media_compat` 由奔驰档案 ID 派生。所有 MBUX 在自动或 AAC 优先时均可提议 mainBuffered，会话 SETUP 明确拒绝后可撤回。仅在本轮会话内 /info 明确声明 103/media/AAC48 且封包兼容时尝试 TCP；103 失败时确认清理后回退可用的实时 AAC。整个会话只激活一次 RECORD。
+
+初始媒体失败且发送时尚未 READY，可等待最多 3 秒并在本轮传输就绪后对失败流重试一次。屏幕首次 SETUP、READY 重试和归还后重建共用同一个绝对会话 URI。UDP 保活立即发首包，空闲每 10 秒发送，有媒体流时停止计时。
+
+### 实车证据
+
+MB_E-P-4 早期样本中，在手机 CarWith 已有视频 AU、Wi-Fi iAP2 传输已 READY 且收到车机 requestUI 的一轮，屏幕和音频 SETUP 仍收到空体 400。后续 588 样本在单次 RECORD、绝对会话 URI 和空闲 UDP 保活路径下记录了屏幕 SETUP 200、PCM 48 kHz SETUP 200 和持续媒体写出。SETUP 和发送日志不确认实际显示或出声。测试时同时记录所选档案与接收端自报身份。
+
+## BMW ID9
+
+配对完成后建立会话，从 /info 选择主屏及其 UUID，声明并按约束申请主屏，再执行 HID mode 0、主屏 SETUP、视频 TCP 和 RECORD。只有屏幕资源版本仍有效时才安装视频发送器。音频按本轮 /info 的已声明能力协商，当前实车验证见[验证记录](VALIDATION.md)。
+
+代码见 [HeadUnitProfile](../app/src/main/java/io/github/q1029436821/dexcar/headunit/HeadUnitProfile.kt) 和 [RemoteProfiles](../app/src/main/java/io/github/q1029436821/dexcar/headunit/RemoteProfiles.kt)。

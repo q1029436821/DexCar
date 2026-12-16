@@ -1,0 +1,261 @@
+package io.github.q1029436821.dexcar.carui
+
+import kotlin.math.abs
+
+/**
+ * DeX 投屏的触摸状态机（纯逻辑，不依赖 Android / Shizuku，可直接跑 JVM 单元测试）。
+ *
+ * 把「这一帧该怎么处理」的判定从 CarUiCaster.CastTouchListener 里抽出来：
+ * - 应用区：原生 DOWN / MOVE / UP / CANCEL 原样下发
+ * - DeX 桌面：Launcher 只认鼠标，单击 / 双击翻译成鼠标左键，长按翻成右键菜单
+ * - 任务栏：只认系统自己的 `input tap`，单击走 shell，不再下发原生 DOWN
+ *
+ * 不变量：凡是返回 [Action.Pass] 的原生触摸，系统侧一定有对应的起始 DOWN：
+ * - 应用区：DOWN 本身就是 Pass
+ * - 桌面/任务栏：只有拖动超出阈值、补发 [Action.SyntheticDown] 之后才开始 Pass
+ * 被吞掉起始 DOWN 的手势（桌面/任务栏点击、多指）剩余事件全部吞掉，不产生孤立 MOVE/UP/CANCEL。
+ *
+ * 状态机只产出动作 [Action]，由宿主执行（注入 / 延时任务 / 日志）。时间由调用方传入（毫秒）。
+ */
+internal class DexTouchStateMachine(
+    private val longPressDelayMs: Long = LONG_PRESS_DELAY_MS,
+    private val moveSlopPx: Int = MOVE_SLOP_PX,
+    private val mouseTapTimeoutMs: Long = MOUSE_TAP_TIMEOUT_MS,
+    private val doubleTapTimeoutMs: Long = DOUBLE_TAP_TIMEOUT_MS,
+    private val doubleTapSlopPx: Int = DOUBLE_TAP_SLOP_PX,
+) {
+    companion object {
+        const val LONG_PRESS_DELAY_MS = 550L
+        const val MOVE_SLOP_PX = 24
+        const val MOUSE_TAP_TIMEOUT_MS = 700L
+        const val DOUBLE_TAP_TIMEOUT_MS = 350L
+        const val DOUBLE_TAP_SLOP_PX = 40
+
+        // 与 android.view.MotionEvent.ACTION_* 数值一致，宿主可直接传 frame.masked。
+        const val ACTION_DOWN = 0
+        const val ACTION_UP = 1
+        const val ACTION_MOVE = 2
+        const val ACTION_CANCEL = 3
+        const val ACTION_POINTER_DOWN = 5
+        const val ACTION_POINTER_UP = 6
+    }
+
+    /** 一帧触摸输入。 */
+    data class Event(
+        val action: Int,
+        val pointerCount: Int,
+        val x: Int,
+        val y: Int,
+        val time: Long,
+        val desktopVisible: Boolean = false,
+        val inTaskbar: Boolean = false,
+        val overlayContains: Boolean = false,
+    )
+
+    /** 状态机给出的动作，宿主按顺序执行。 */
+    sealed interface Action {
+        /** 原样下发这一帧原生触摸（宿主使用 [downTime] 作为 downTime）。 */
+        data object Pass : Action
+        /** 桌面/任务栏吞掉的原生 DOWN，在拖动开始时补发。 */
+        data class SyntheticDown(val x: Int, val y: Int) : Action
+        /** 鼠标左键点击；double=true 表示这是双击的第二下。 */
+        data class MouseClick(val x: Int, val y: Int, val double: Boolean) : Action
+        /** 任务栏单击，宿主走 shell `input -d <id> tap`。 */
+        data class TaskbarTap(val x: Int, val y: Int) : Action
+        /** 长按触发：宿主分阶段发 hover / 右键；异步结果必须带上 [gestureId] 回传。 */
+        data class LongPress(val gestureId: Long, val x: Int, val y: Int) : Action
+        data object ScheduleLongPress : Action
+        data object CancelLongPress : Action
+    }
+
+    private enum class Mode { APP, DESKTOP, TASKBAR }
+
+    /** 当前手势的 downTime；同一次手势的 DOWN / MOVE / UP 共用它。 */
+    var downTime: Long = 0L
+        private set
+
+    /** 每一轮手势的编号，每次 ACTION_DOWN 递增；异步回调据此判断结果是否已过期。 */
+    var gestureId: Long = 0L
+        private set
+
+    private var mode = Mode.APP
+    private var multiPointerSeen = false
+    private var down = false
+    private var pressPending = false
+    private var fired = false
+    /** 长按已触发且右键还没有注入：期间出现多指、明显移动都会让它失效。 */
+    private var pressValid = false
+    private var downX = 0
+    private var downY = 0
+    private var mouseTap = false
+    private var taskbarTap = false
+    private var mouseTapAt = 0L
+    private var lastTapAt = 0L
+    private var lastTapX = 0
+    private var lastTapY = 0
+
+    val gestureActive: Boolean get() = down
+    val longPressFired: Boolean get() = fired
+
+    /**
+     * 这次长按（右键）是否仍属于当前手势、且右键还没有注入。
+     * 延迟回调 / hover 等待后的重新校验 / 异步结果回传前都必须检查。
+     */
+    fun isLongPressCurrent(id: Long): Boolean = down && fired && pressValid && id == gestureId
+
+    fun onFrame(e: Event): List<Action> {
+        val out = ArrayList<Action>(4)
+        when (e.action) {
+            ACTION_DOWN -> {
+                gestureId++
+                downTime = e.time
+                out += Action.CancelLongPress
+                // 悬浮控制条自己的按钮/拖动不能被“长按=右键”截走。
+                down = e.pointerCount == 1 && !e.overlayContains
+                pressPending = false
+                multiPointerSeen = false
+                fired = false
+                pressValid = false
+                downX = e.x
+                downY = e.y
+                // 任务栏单击：手搓触摸三星任务栏不理，改用 shell `input tap`，
+                // 因此这次不把原生 DOWN 下发，否则会变成两次点击。
+                taskbarTap = e.pointerCount == 1 && e.inTaskbar
+                // DeX 桌面同样忽略注入触摸，只认鼠标：单击/双击/长按全部走鼠标语义，
+                // 原生 DOWN 也不下发，避免触摸和鼠标两套事件打架。
+                mouseTap = e.pointerCount == 1 && e.desktopVisible && !e.inTaskbar
+                mode = when {
+                    taskbarTap -> Mode.TASKBAR
+                    mouseTap -> Mode.DESKTOP
+                    else -> Mode.APP
+                }
+                mouseTapAt = e.time
+                if (mode == Mode.APP) out += Action.Pass
+                // 只有 DeX 桌面才把长按翻成右键菜单；应用内的长按保持应用自己的行为。
+                pressPending = down && mouseTap
+                if (pressPending) out += Action.ScheduleLongPress
+            }
+            ACTION_MOVE -> {
+                val moved = abs(e.x - downX) > moveSlopPx || abs(e.y - downY) > moveSlopPx
+                if (fired) {
+                    // 右键还没注入时手指明显移动（例如开始滑动）：让待执行的长按请求失效。
+                    if (moved) pressValid = false
+                } else {
+                    if (moved) {
+                        out += Action.CancelLongPress
+                        pressPending = false
+                        // 之前只吞了 DOWN：一旦变成拖动（桌面滚动、任务栏上滑），
+                        // 得把起始 DOWN 补回去，否则这次手势在系统看来是无头事件。
+                        if (mouseTap || taskbarTap) {
+                            mouseTap = false
+                            taskbarTap = false
+                            if (!multiPointerSeen) {
+                                mode = Mode.APP
+                                out += Action.SyntheticDown(downX, downY)
+                            }
+                        }
+                    }
+                    // 起始 DOWN 被吞掉的手势（桌面/任务栏点击、多指）不下发孤立 MOVE。
+                    if (mode == Mode.APP) out += Action.Pass
+                }
+            }
+            ACTION_UP -> {
+                out += Action.CancelLongPress
+                if (taskbarTap) {
+                    taskbarTap = false
+                    out += Action.TaskbarTap(e.x, e.y)
+                    reset()
+                    return out
+                }
+                if (mouseTap && e.time - mouseTapAt < mouseTapTimeoutMs) {
+                    mouseTap = false
+                    // 三星 DeX 桌面是“单击选中、双击打开”，一次点击只发一次左键，
+                    // 不再合成双击（合成双击会连带应用内的连点一起变成双击）。
+                    val double = e.time - lastTapAt <= doubleTapTimeoutMs &&
+                        abs(e.x - lastTapX) <= doubleTapSlopPx &&
+                        abs(e.y - lastTapY) <= doubleTapSlopPx
+                    out += Action.MouseClick(e.x, e.y, double)
+                    if (double) {
+                        lastTapAt = 0L
+                    } else {
+                        lastTapAt = e.time
+                        lastTapX = e.x
+                        lastTapY = e.y
+                    }
+                    reset()
+                    return out
+                }
+                mouseTap = false
+                taskbarTap = false
+                // 只有原生手势（应用区或已补发 DOWN 的拖动）才补 UP；
+                // 桌面长按（右键）和多指吞掉的手势都不发送孤立 UP。
+                if (mode == Mode.APP && !fired) out += Action.Pass
+                reset()
+            }
+            ACTION_CANCEL -> {
+                out += Action.CancelLongPress
+                if (taskbarTap) {
+                    taskbarTap = false
+                    reset()
+                    return out
+                }
+                mouseTap = false
+                if (mode == Mode.APP && !fired) out += Action.Pass
+                reset()
+            }
+            else -> {
+                if (e.pointerCount > 1) {
+                    // 多指按下/抬起：这次手势不再可能是长按，也不再是单击；
+                    // 已经触发但还没注入的右键请求也必须失效。
+                    multiPointerSeen = true
+                    pressPending = false
+                    pressValid = false
+                    mouseTap = false
+                    taskbarTap = false
+                    out += Action.CancelLongPress
+                }
+                // 起始 DOWN 被吞掉的手势（桌面/任务栏）整段吞掉多指事件，不产生无头事件流；
+                // 应用区原生手势照常下发。
+                if (mode == Mode.APP && !fired) out += Action.Pass
+            }
+        }
+        return out
+    }
+
+    /**
+     * 长按定时器到点。仅当当前手势是单指、桌面点击模式、还没触发过时才产出 [Action.LongPress]。
+     * 宿主在派发 secondaryClick 之后必须用同一个 gestureId 调用 [onSecondaryResult] 回报结果。
+     */
+    fun onLongPressTimer(): List<Action> {
+        if (!down || fired || !pressPending) return emptyList()
+        pressPending = false
+        fired = true
+        pressValid = true
+        // 右键已经发出，松手时不能再补一次左键点击，否则菜单刚弹出就被点掉。
+        mouseTap = false
+        return listOf(Action.LongPress(gestureId, downX, downY))
+    }
+
+    /**
+     * 回报长按右键的结果。id 不是当前手势（已松手、已开始新手势、多指/移动让请求失效、监听器已退役）
+     * 或已经回报过时忽略并返回 false，避免旧手势的异步结果污染状态。
+     * 桌面长按没有原生 DOWN，因此这里不再关联任何原生 ACTION_CANCEL。
+     */
+    fun onSecondaryResult(id: Long, secondaryOk: Boolean): Boolean {
+        if (!isLongPressCurrent(id)) return false
+        pressValid = false
+        return true
+    }
+
+    /** 投屏会话结束 / 监听器退役。之前发出的长按回调全部失效。 */
+    fun reset() {
+        mode = Mode.APP
+        multiPointerSeen = false
+        down = false
+        pressPending = false
+        fired = false
+        pressValid = false
+        mouseTap = false
+        taskbarTap = false
+    }
+}

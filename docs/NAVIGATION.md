@@ -1,0 +1,53 @@
+# HUD / 仪表导航
+
+自绘 UI 优先使用高德 Link 结构化数据，持续导航通知提供有限的兜底。CarWith 和可提供结构化导航消息的系统 CarLife+ 使用本轮 CarLife 通道。车机通过当前 iAP2 会话订阅后接收导航，投屏视频独立工作。
+
+## 自绘 UI 与高德 Link
+
+自绘首页地图卡直接展示 Link 的转向/路名、`routeRemainDist`、`routeRemainTime` 及 type14 车道。`backLane` 是可行动作，`frontLane` 是推荐动作，255 不推荐。车道图标按高德 LaneAction 编码绘制。停止、到达、过期或绑定代次变化会清除提示，车道更新不能延长旧转向的有效期。
+
+Link 的 onAmapCallbackWithFd 先接收 metadata 字符串，再接收 FD。读取上限为 4 MiB，按绑定代次关闭 FD，并有界重组分块。授权并注册后才用服务签发的 token 请求导航关键数据刷新和结构查询。参见[高德 Android Link 接口](https://lbs.amap.com/api/aiot-sdk/guide/strong-ties/amaplinkclient-api)。
+
+实测收到 160620 字符的大包，解封装后有完整路线数据，及每秒一次的 type4 导航更新。curManeuverID、segmentRemainDist 和 nextRouteName 分别提供转向、本路段剩余距离和下一条道路。routeRemainDist 是到终点的距离。转向按[高德 ManeuverIconID](https://a.amap.com/amapauto/static/bl/500/android/api/classcom_1_1autonavi_1_1gbl_1_1guide_1_1model_1_1_maneuver_icon_i_d.html) 映射。
+
+type100 表示取消，type200 表示到达。type7 导航模式快照和同批 type4 提示可同时生效。显式停止时清除旧通知兜底。参见[高德数据类型说明](https://lbs.amap.com/api/aiot-sdk/faq-old)。
+
+持续通知源复用 MusicNotificationListener 的「通知使用权」，仅处理默认地图为高德时的高德导航通知。解析明确的转向、距离、到达和重规划，忽略仅写「正在导航」的通知。在高德 17.02.0.2010 的一次真实导航中，通知没有提供转向、距离或道路字段。移除通知或 90 秒未收到有效更新时清理通知源，Link 的转向有效期为 15 秒。地图卡可显示自绘来源数据，无需车机订阅。
+
+高德车联 UI 还通过 UCarMapConnector 发出 IUCarMapService.showNavInfo，服务发现检查系统或合作方签名。DexCar 直接以自己的应用身份绑定 AmapLinkService。该服务按自身策略决定是否接受无 API Key 的兼容客户端。绑定、授权和订阅按代次隔离并限时重试。
+
+实测 Xiaomi M154FF（Android 17 / HyperOS 4，高德 17.02.0.2010）注册后持续收到 bizType=113，记录达到 1024 次并持续解封装，约每秒三次。另一次绑定失败时，MIUI WakePathChecker 记录了关联启动拒绝。服务能否绑定取决于 ROM 的关联启动设置和高德进程状态。当前代码使用 DexCar 的 ServiceConnection，系统拒绝时等待地图正常启动或允许关联启动。
+
+## CarLife 结构化来源
+
+小米 CarWith 可通过配套 CarLife SDK 发出 CarlifeNaviNextTurnInfo（`0x10030`）。字段 1 至 6 依次为 action、nextTurn、roadName、totalDistance、remainDistance、turnIconData。action 1/2/3 分别表示开始、更新和停止或隐藏。totalDistance 是路段信息。桌面导航卡片和 CarLife 来源订阅有各自的启用条件。
+
+本轮视频启动后查询 `0x18043` 模块 0 能力。收到匹配的 `0x10044` 且确认支持后发送一次 `0x18045`。CMD 或 DATA 的有效 `0x10030` 按当前协议模式解析，4.1 需先通过认证和加密准入。DATA 支持分片重组。未知 `0x10047` 提示只作诊断，图标内容不传给 Kotlin。
+
+转向按 CarLife 与 CarPlay 的不同枚举显式转换。停止、源断开、会话重置或旧引擎代次失效时清理，静止时保留当前有效的结构化提示。手机地图包名没有出现在该消息里。
+
+小米 CarWith 会话同时订阅真实高德 Link 数据，为需要完整路线元数据的 BMW HUD 补充 ETA、全程剩余距离和时间。首次关联要求同一激活 CarWith 路线开始后收到的 Link 样本：两侧样本在 5 秒窗口内、转向相同、非空下一道路名完全相同、路口距离通常相差最多 5 米。一侧已报 0 米时允许另一侧距路口最多 10 米。行驶中两侧异步采样时，只对较新样本距离变小的情况按采样时间差放宽，最多相差 20 米。关联后绑定 CarWith 路线、Link 路线和绑定代次，后续仍逐次检查这些路口事实且 Link 数据须保持 5 秒内新鲜。静止时可复用已确认的距离组合。距离组合发生变化时，两侧样本都须在 5 秒内。高德确认进入同路名、同方向的下一路口后，等 CarWith 更新转向再补充路线数据。取消、断开或代次替换会撤回补充字段。不会将路段总长当作全程剩余距离，也不会把未知地图来源直接标成高德。
+
+已核实的 BMW ID8.5 / MGU22 在缺少 ETA 或全程剩余距离时保持 HUD inactive，等待有效关联恢复。该固件会保留已接收的可选字段，单次 inactive 后再发送不完整 active 可能重新展示旧路线数据，因此不这样恢复。其它档案继续按自身协议能力发送基础转向提示。详见 [BMW 固件分析](BMW-FIRMWARE-ANALYSIS.md)。
+
+在 BMW、BMW ID9 和 WinPlay（含 DiPlay）档案下，系统 CarLife+ 可以将当前会话的结构化转向与匹配的高德 Link 路线关联，补充 ETA 和全程剩余距离。BMW ID8.5 / MGU22 继续等待完整路线。DiPlay 经本轮 iAP2 明确标识身份并订阅后，已有的有效转向和路口距离即可用于 HUD。
+
+DiPlay 通过 iAP2 组件 42 订阅导航，可从 `0x5202` 和 `0x5201` 解析出转向和路口距离。Beam Pro 上可以验证这一接收过程，实体 HUD 的显示还取决于车端输出服务。
+
+DiPlay 在认证后的 `/info` 中声明自己的 type 111 副屏 UUID。若该屏的 `initialURL` 已选择 `maps:/car/instrumentcluster/map`，自绘或 CarWith 的高德画面就绪后即可建流，无需等到发起导航。其他页面按车机对该 UUID 的 `showUI` 或 `stopUI` 处理。BMW MGU22 的仪表仍使用其专属 UUID 和 `suggestUI` / `showUI` 流程。
+
+DiPlay 会把副屏视频 TCP 的意外 EOF 视为整场投屏断开。地图卡和全屏切换需要更换画面源时，应先让接收端确认只拆除 type 111，再释放旧副屏连接，随后用新画面的关键帧恢复。
+
+## 车机订阅及发送
+
+蓝牙及 Wi-Fi 各自维护本轮 iAP2 的订阅。校验 `0x5200` 开始和 `0x5203` 结束消息的 TLV 和 u16 组件 ID，最多保留四个组件。车机声明不支持 Route Guidance 时停止发布，缺少组件号的空订阅会被拒绝。Wi-Fi 认证 READY 后才发送排队的更新。
+
+有转向时先发送 `0x5202` 路口，再发引用该路口的 `0x5201` 状态。车机明确声明接收车道消息并且来源有对应车道数据时，发送 `0x5204`。ETA、剩余时间与距离采用来源的有效数据，当前道路名受车机声明的长度限制。没有路线时仍可报告支持导航，来源和支持标志按车机的订阅选项分别发布。
+
+常规刷新最多每秒一次，活动路线相同内容每 10 秒发送一次。订阅和旧路线按本轮链路及来源代次清理。`HUD` 日志记录来源、状态、组件、方向及距离，`QUEUED` 表示进入发送队列。实车核对订阅、发送与车机 HUD/仪表显示，取消导航或断开后检查旧箭头是否清除。
+
+## 协议对照资料
+
+- [mhi2-carplay-cluster 的导航 TLV 定义](https://github.com/maxim-smirnov/mhi2-carplay-cluster/blob/main/hook/routeguidance/rgd_tlv.h)：核对消息方向、组件字段及路线状态。
+- [CPC200 消息目录](https://github.com/lvalen91/CPC200-CCPA_resources/blob/main/documentation/02_Protocol_Reference/iap2_message_catalog.md)：交叉核对状态/路口字段；没有搬用其盒子包装帧的特殊长度与尾字节。
+- [dotnet/macios CarPlay 绑定](https://github.com/dotnet/macios/blob/main/src/carplay.cs)：核对基础 CPManeuverType 数值。未知转向不映射成任意默认箭头。

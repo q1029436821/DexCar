@@ -1,0 +1,55 @@
+package io.github.q1029436821.dexcar.session
+
+import io.github.q1029436821.dexcar.headunit.HeadUnitProfile
+import io.github.q1029436821.dexcar.headunit.HeadUnitProfiles
+import io.github.q1029436821.dexcar.net.CarNetworkReuse
+import io.github.q1029436821.dexcar.settings.CarWithDisplay
+import io.github.q1029436821.dexcar.settings.SettingsStore
+
+/** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
+internal object CarLifeSourcePolicy {
+    private val systemCarLifeTripProfiles = setOf(
+        HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.WINPLAY.id,
+    )
+
+    fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun allowsLinkTrip(source: String, protocolProfileId: String) =
+        source == "carwith" || source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
+    fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
+        if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
+        else profile.protocolProfileId.startsWith("bmw_")
+
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
+        source == "carwith" || source == "system_carlife" && systemCallAudio
+
+    fun allowsSelfCallAudio(source: String, enabled: Boolean) = enabled && source == "car_ui"
+
+    fun shouldReopen(source: String, startup: Boolean) =
+        source == "carwith" || source == "system_carlife" && startup
+
+    fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
+        cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else
+            SettingsStore.DEFAULT_VIDEO_WIDTH to SettingsStore.DEFAULT_VIDEO_HEIGHT
+
+    fun systemCanvasKey(profile: String, activePeer: String?, hotspotPeer: String?,
+                        selectedPeer: String?, aclWakePeer: String?): String? {
+        val hotspot = hotspotPeer?.takeIf { it.equals(activePeer, true) && (selectedPeer.isNullOrBlank() || it.equals(selectedPeer, true)) }
+        val wake = aclWakePeer?.takeIf {
+            it.equals(selectedPeer, true) && (activePeer.isNullOrBlank() || it.equals(activePeer, true))
+        }
+        return PairingEvidence.canvasKey(profile, hotspot, wake)
+    }
+
+    data class HuIdentity(val address: String, val name: String)
+    private fun mac(value: String?) = CarNetworkReuse.mac(value)?.uppercase(java.util.Locale.ROOT)
+        ?.takeUnless { it == "FF:FF:FF:FF:FF:FF" }
+
+    fun huIdentity(receiver: String?, target: String?, targetName: String?, paired: Set<String>): HuIdentity? {
+        val selected=mac(target)
+        val address=mac(receiver) ?: selected ?: return null
+        val remembered=paired.firstOrNull { mac(it.substringBefore('|')) == address }
+            ?.substringAfter('|')?.substringBeforeLast('|')?.takeIf { it.isNotBlank() }
+        val name=targetName?.takeIf { selected == address && it.isNotBlank() } ?: remembered ?: address
+        return HuIdentity(address,name.trim().take(128))
+    }
+}

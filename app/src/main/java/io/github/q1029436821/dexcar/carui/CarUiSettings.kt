@@ -1,0 +1,109 @@
+package io.github.q1029436821.dexcar.carui
+
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
+enum class CarThemeMode(val label: String) {
+    AUTO("自动"),
+    LIGHT("白天"),
+    DARK("暗夜"),
+}
+
+/**
+ * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
+ */
+object CarUiSettings {
+    private const val PREFS = "car_ui_settings"
+
+    private var prefs: android.content.SharedPreferences? = null
+
+    var defaultMap: MapProvider by mutableStateOf(MapProvider.AMAP)
+        private set
+    var defaultMusicPackage: String by mutableStateOf("")
+        private set
+    var autoPlayOnConnect: Boolean by mutableStateOf(false)
+        private set
+    var projectionPackages: Set<String> by mutableStateOf(emptySet())
+        private set
+    var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
+        private set
+    internal var drivingMode: CarDrivingMode by mutableStateOf(CarDrivingMode.AUTO)
+        private set
+    var wallpaper: CarWallpaper by mutableStateOf(CarWallpaper.GUANGYING)
+        private set
+    /** 相册里选中的 DeX 桌面壁纸（应用私有目录里的 jpg）。 */
+    var dexWallpaperPath: String? by mutableStateOf(null)
+        private set
+    fun init(context: Context) {
+        if (prefs != null) return
+        val p = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs = p
+        defaultMap = MapApps.fromId(p.getString("default_map", MapProvider.AMAP.id))
+        defaultMusicPackage = p.getString("default_music", "").orEmpty()
+        autoPlayOnConnect = p.getBoolean("auto_play", false)
+        projectionPackages = ProjectionApps.eligiblePackages(
+            p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
+        ).toSet()
+        themeMode = runCatching {
+            CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
+        }.getOrDefault(CarThemeMode.AUTO)
+        drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
+        wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))
+        dexWallpaperPath = p.getString("dex_wallpaper_path", null)?.takeIf { java.io.File(it).isFile }
+    }
+
+    internal fun mapButtonPosition(): MapButtonPosition? {
+        val p = prefs ?: return null
+        if (!p.contains("map_buttons_x") || !p.contains("map_buttons_y")) return null
+        return MapButtonPosition(p.getFloat("map_buttons_x", 0f), p.getFloat("map_buttons_y", 0f))
+    }
+
+    internal fun saveMapButtonPosition(position: MapButtonPosition) {
+        prefs?.edit()?.putFloat("map_buttons_x", position.x)?.putFloat("map_buttons_y", position.y)?.apply()
+    }
+
+    fun updateDefaultMap(provider: MapProvider) {
+        defaultMap = provider
+        io.github.q1029436821.dexcar.navigation.AmapNavigation.clear()
+        prefs?.edit()?.putString("default_map", provider.id)?.apply()
+    }
+
+    fun updateDefaultMusicPackage(packageName: String) {
+        defaultMusicPackage = packageName
+        prefs?.edit()?.putString("default_music", packageName)?.apply()
+    }
+
+    fun updateAutoPlayOnConnect(value: Boolean) {
+        autoPlayOnConnect = value
+        prefs?.edit()?.putBoolean("auto_play", value)?.apply()
+    }
+
+    fun updateProjectionPackage(packageName: String, enabled: Boolean) {
+        val selected = if (enabled) projectionPackages + packageName else projectionPackages - packageName
+        projectionPackages = selected
+        prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
+    }
+
+    fun updateWallpaper(wallpaper: CarWallpaper) {
+        this.wallpaper = wallpaper
+        prefs?.edit()?.putString("wallpaper", wallpaper.id)?.apply()
+    }
+
+    fun updateDexWallpaper(path: String?) {
+        dexWallpaperPath = path
+        prefs?.edit()?.putString("dex_wallpaper_path", path)?.apply()
+    }
+
+    fun updateThemeMode(mode: CarThemeMode) {
+        themeMode = mode
+        prefs?.edit()?.putString("theme_mode", mode.name)?.apply()
+    }
+
+    internal fun updateDrivingMode(mode: CarDrivingMode) {
+        if (drivingMode == mode) return
+        drivingMode = mode
+        prefs?.edit()?.putString("driving_mode", mode.name)?.apply()
+    }
+}

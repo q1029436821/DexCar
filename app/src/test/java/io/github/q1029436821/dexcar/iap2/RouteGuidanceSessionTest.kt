@@ -1,0 +1,698 @@
+package io.github.q1029436821.dexcar.iap2
+
+import io.github.q1029436821.dexcar.navigation.NavigationCue
+import io.github.q1029436821.dexcar.navigation.NavigationLane
+import org.junit.Assert.*
+import org.junit.Test
+
+class RouteGuidanceSessionTest {
+    @Test fun bmwTripRequirementReturnsWhenDiPlayIdentificationIsMissingOrContradictory() {
+        val receive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52, 1, 0x52, 2))
+        val model = Iap2Csm.string(Iap2Messages.IDENT_MODEL, "DiPlay")
+        val manufacturer = Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "DiPlay")
+        val bmw = Iap2Csm.string(Iap2Messages.IDENT_MANUFACTURER, "BMW Group")
+        val valid = Iap2Messages.parseIdentification(model + manufacturer + receive)
+        val partialTrip = cue.copy(sourceName = "CarWith", requiresCompleteTrip = true)
+        val malformedReceive = Iap2Csm.param(Iap2Messages.IDENT_RECEIVE_IDS, byteArrayOf(0x52))
+        for (identity in listOf(receive, model + receive, manufacturer + receive, model + bmw + receive,
+            model + manufacturer + bmw + receive, model + manufacturer + malformedReceive,
+            model + manufacturer + receive + byteArrayOf(0))) {
+            val session = RouteGuidanceSession(requiresTripMetadata = true) {}
+            session.declareReceiveSupport(valid)
+            session.handle(start(42))
+            val pending = session.queuedUpdates(0, true, partialTrip)
+            assertTrue(pending.any { it.frame.messageId == 0x5202 && it.canStart() })
+
+            session.declareReceiveSupport(Iap2Messages.parseIdentification(identity))
+            assertTrue(pending.none { it.canStart() })
+            assertTrue(session.updates(1_100, true, partialTrip).none { it.messageId == 0x5202 })
+        }
+    }
+
+    @Test fun unmarkedCarLifeSourceDoesNotInheritXiaomiTripRequirement() {
+        val session = RouteGuidanceSession(requiresTripMetadata = true) {}
+        session.handle(start(1))
+        // The generic CarLife adapter historically uses this display name too.
+        val packets = session.updates(0, true, cue.copy(sourceName = "CarWith"))
+        assertEquals(listOf(0x5202, 0x5201), packets.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
+    }
+
+    @Test fun xiaomiTripPolicyLeavesSelfRenderedHudTraceUnchanged() {
+        val baseline = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache()) {}
+        val scoped = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache(),
+            requiresTripMetadata = true) {}
+        for (session in listOf(baseline, scoped)) {
+            session.declareReceiveSupport(true, mapOf(1 to 100), laneGuidanceSupported = true)
+            session.handle(start(1))
+        }
+        val active = cue.copy(routeGeneration = 123, remainingDistanceMeters = 3200,
+            remainingTimeSeconds = 500, estimatedArrivalEpochSeconds = 2_000_000,
+            currentRoad = "当前道路", nextRoad = "下一道路", lanes = listOf(NavigationLane(3, true, 3)))
+        val partial = active.copy(remainingDistanceMeters = null, remainingTimeSeconds = null,
+            estimatedArrivalEpochSeconds = null, lanes = emptyList())
+        val trace = listOf(active, active.copy(distanceMeters = 200), partial, partial,
+            partial.copy(state = 5), active, active.copy(state = 0), null)
+        trace.forEachIndexed { index, sample ->
+            val expected = baseline.updates(index * 1000L, true, sample)
+            val actual = scoped.updates(index * 1000L, true, sample)
+            assertEquals("step $index messages", expected.map { it.messageId }, actual.map { it.messageId })
+            expected.zip(actual).forEach { (before, after) ->
+                assertArrayEquals("step $index message ${before.messageId}", before.body, after.body)
+            }
+            if (index == 0 || index == 3) {
+                assertArrayEquals(byteArrayOf(1), fields(actual.last())[1])
+            }
+        }
+    }
+
+    @Test fun bmwCarWithHidesGuidanceUntilMatchedTripReturnsAndCannotReplayCachedActiveFields() {
+        val session = RouteGuidanceSession(receiverTripCache = RouteGuidanceSession.ReceiverTripCache(),
+            requiresTripMetadata = true) {}
+        session.handle(start(1))
+        val partial = cue.copy(sourceName = "小米导航来源", routeGeneration = 100, requiresCompleteTrip = true)
+        val complete = partial.copy(estimatedArrivalEpochSeconds = 2_000_000,
+            remainingDistanceMeters = 3200, remainingTimeSeconds = 500)
+        val initial = session.updates(0, true, partial)
+        assertTrue(initial.none { it.messageId == 0x5202 })
+        assertTrue(initial.filter { it.messageId == 0x5201 }.all { fields(it)[1]!!.contentEquals(byteArrayOf(0)) })
+        assertArrayEquals(byteArrayOf(1), fields(session.updates(1000, true, complete).last())[1])
+        val inactive = session.updates(1100, true, partial).single()
+        assertArrayEquals(byteArrayOf(0), fields(inactive)[1])
+        val held = session.queuedUpdates(2200, true, partial, receiverConfirmed = { true })
+        assertTrue(held.none { it.frame.messageId == 0x5202 })
+        assertTrue(held.filter { it.frame.messageId == 0x5201 }.all {
+            fields(it.frame)[1]!!.contentEquals(byteArrayOf(0))
+        })
+        assertArrayEquals(byteArrayOf(1), fields(session.updates(3300, true, complete).last())[1])
+    }
+
+    @Test fun basicCarWithGuidanceStillWorksWithoutTheMgu22MetadataRequirement() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(1))
+        val packets = session.updates(0, true, cue.copy(sourceName = "CarWith", requiresCompleteTrip = true))
+        assertEquals(listOf(0x5202, 0x5201), packets.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(packets.last())[1])
+    }
+
+    @Test fun bmwInactiveKeepsMergedFieldsAcrossReauthenticationUntilTheReceiverStops() {
+        val cache = RouteGuidanceSession.ReceiverTripCache()
+        var session = RouteGuidanceSession(receiverTripCache = cache) {}
+        session.handle(start(42))
+        session.updates(0, true, cue.copy(remainingDistanceMeters = 2800))
+        val partial = cue.copy(remainingDistanceMeters = null)
+        val inactive = session.updates(100, true, partial).single()
+        assertArrayEquals(byteArrayOf(0), fields(inactive)[1])
+        val resumed = session.updates(2000, true, partial).last()
+        assertArrayEquals(byteArrayOf(1), fields(resumed)[1])
+        assertNull(fields(resumed)[0x07])
+        assertTrue(cache.components.getValue(42).trip.hasFieldsMissingFrom(RouteGuidanceSession.TripFields()))
+        session = RouteGuidanceSession(receiverTripCache = cache) {}
+        session.handle(start(42))
+        session.handle(start(43))
+        val resubscribed = session.updates(3000, true, partial).filter { it.messageId == 0x5201 }
+        assertEquals(listOf(42, 43), resubscribed.map { fields(it).getValue(0).last().toInt() })
+        assertTrue(resubscribed.all { fields(it)[0x07] == null })
+        session.handle(Iap2Csm.Frame(0x5203, Iap2Csm.u16(0, 42)))
+        assertFalse(42 in cache.components)
+        session.handle(start(42))
+        val restored = session.updates(4000, true, partial).last()
+        assertArrayEquals(byteArrayOf(0, 42), fields(restored)[0])
+        assertArrayEquals(byteArrayOf(1), fields(restored)[1])
+        assertNull(fields(restored)[0x07])
+    }
+
+    @Test fun referencesWaitForTheWholeLaneTableFromTheCurrentNavigationGrant() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        var grant: Long? = null
+        val live = cue.copy(lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        fun packets(now: Long) = session.queuedUpdates(now, true, live,
+            receiverConfirmed = { grant != null }, laneGrant = { grant })
+        val initial = packets(0)
+        assertEquals(listOf(0x5202, 0x5201), initial.map { it.frame.messageId })
+        assertTrue(initial.none { it.hudLaneAuthority != null })
+        assertNull(fields(initial.last().frame)[0x10])
+        initial.forEach { it.commitStart?.invoke() }
+        grant = 3
+        val oldTable = packets(100).single()
+        assertEquals(0x5204, oldTable.frame.messageId)
+        assertEquals(HudLaneAuthority(10, 3), oldTable.hudLaneAuthority)
+        oldTable.commitStart?.invoke() // only the first fragment
+        assertTrue(packets(110).isEmpty())
+        grant = 4
+        val newTable = packets(120).single()
+        assertEquals(HudLaneAuthority(10, 4), newTable.hudLaneAuthority)
+        oldTable.onWritten!!.invoke()
+        assertTrue(packets(130).isEmpty())
+        newTable.onWritten!!.invoke()
+        val references = packets(140)
+        assertEquals(listOf(0x5202, 0x5201), references.map { it.frame.messageId })
+        assertTrue(references.all { it.hudLaneAuthority == HudLaneAuthority(10, 4) && it.canStart() })
+        assertNotNull(fields(references.last().frame)[0x10])
+    }
+
+    @Test fun statusStartedBeforeDetectRetainsOptionalFieldsWithoutACompletionTicket() {
+        val cache = RouteGuidanceSession.ReceiverTripCache()
+        val first = RouteGuidanceSession(receiverTripCache = cache) {}
+        first.handle(start(42))
+        first.queuedUpdates(0, true, cue.copy(remainingDistanceMeters = 2800)).last()
+            .retainHudFieldsOnRetirement!!.invoke()
+        val second = RouteGuidanceSession(receiverTripCache = cache) {}
+        second.handle(start(42))
+        val inactive = second.updates(1000, true, cue.copy(remainingDistanceMeters = null)).single()
+        assertArrayEquals(byteArrayOf(0), fields(inactive)[1])
+    }
+
+    @Test fun ownershipReplayWritesLanesBeforeReferencesAndRemembersEachActualWrite() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val live = cue.copy(lanes = listOf(NavigationLane(3, true, 3)), routeGeneration = 10)
+        var confirmed = false
+        fun packets(now: Long) = session.queuedUpdates(now, true, live, receiverConfirmed = { confirmed })
+        val ordered = listOf(0x5204, 0x5202, 0x5201)
+        val initial = packets(0)
+        assertEquals(ordered, initial.map { it.frame.messageId })
+        initial.forEach { it.commitStart?.invoke() }
+        confirmed = true
+        val replay = packets(100)
+        assertEquals(ordered, replay.map { it.frame.messageId })
+        assertTrue(replay.all { it.hudReplay != null && it.canStart() })
+        replay.first().commitStart?.invoke()
+        confirmed = false
+        assertTrue(replay.drop(1).none { it.canStart() })
+        confirmed = true
+        val rest = packets(200)
+        assertEquals(ordered.drop(1), rest.map { it.frame.messageId })
+        rest.forEach { it.commitStart?.invoke() }
+        assertTrue(packets(300).isEmpty())
+    }
+
+    @Test fun queuedStatusChecksTheActualDistancesAtFirstWrite() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        var live = cue.copy(distanceMeters = 1020, remainingDistanceMeters = 2800)
+        val status = session.queuedUpdates(0, true, live, liveCue = { true to live }).last()
+        assertTrue(status.canStart())
+        live = live.copy(distanceMeters = 980)
+        assertFalse(status.liveSourceAllowsFirstWrite!!.invoke())
+        live = live.copy(distanceMeters = 1020, remainingDistanceMeters = 2700)
+        assertFalse(status.liveSourceAllowsFirstWrite!!.invoke())
+    }
+
+    @Test fun aWrittenStatusStillRequiresAClearAfterReplacingItsSubscription() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val started = session.queuedUpdates(0, true, cue).last()
+        session.handle(start(42))
+        started.commitStart!!.invoke()
+        val reset = session.queuedUpdates(1, true, cue.copy(distanceMeters = null)).single()
+        assertEquals(0x5201, reset.frame.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(reset.frame)[1])
+    }
+
+    @Test fun reauthenticationRetriesOnlyTheReplayThatDidNotStartWriting() {
+        val live = cue.copy(routeGeneration = 10)
+        val written = mutableSetOf<Int>()
+        var session = RouteGuidanceSession {}
+        fun packets(now: Long) = session.queuedUpdates(now, true, live, receiverConfirmed = { it == 10L },
+            replayWritten = { route, component, message -> route == 10L && component == 42 && message in written })
+        session.handle(start(42))
+        packets(0).forEach { it.commitStart?.invoke() }
+        assertEquals(listOf(0x5202, 0x5201), packets(100).map { it.frame.messageId })
+
+        // The socket wrote the maneuver, but reauthentication discarded Kotlin's completion.
+        written.add(0x5202)
+        session = RouteGuidanceSession {}
+        session.handle(start(42))
+        packets(200).forEach { it.commitStart?.invoke() }
+        assertEquals(0x5201, packets(300).single().frame.messageId)
+        written.add(0x5201)
+        assertTrue(packets(400).isEmpty())
+    }
+
+    @Test fun renewedSubscriptionDoesNotReplayTheSameConfirmedRouteTwice() {
+        val history = HudReplayHistory()
+        var session = RouteGuidanceSession(history) {}
+        val live = cue.copy(routeGeneration = 10)
+        fun send(now: Long): List<Int> = session.queuedUpdates(now, true, live, receiverConfirmed = { it == 10L })
+            .map { it.commitStart?.invoke(); it.frame.messageId }
+        session.handle(start(42))
+        assertEquals(listOf(0x5202, 0x5201), send(0))
+        assertEquals(listOf(0x5202, 0x5201), send(100))
+        session.handle(Iap2Csm.Frame(0x5203, Iap2Csm.u16(0, 42)))
+        session.handle(start(42))
+        assertEquals(listOf(0x5202, 0x5201), send(200))
+        assertTrue(send(300).isEmpty())
+        session = RouteGuidanceSession(history) {}
+        session.handle(start(42))
+        assertEquals(listOf(0x5202, 0x5201), send(400))
+        assertTrue(send(500).isEmpty())
+    }
+    @Test fun receiverConfirmationReplaysTheCurrentWrittenTurnOnce() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        var live = cue.copy(routeGeneration = 10)
+        var confirmed: Long? = null
+        fun packets(now: Long) = session.queuedUpdates(now, true, live, liveCue = { true to live },
+            receiverConfirmed = { it == confirmed })
+        fun write(packets: List<Iap2QueuedControl>) {
+            assertEquals(listOf(0x5202, 0x5201), packets.map { it.frame.messageId })
+            packets.forEach { assertTrue(it.canStart()); it.commitStart?.invoke() }
+        }
+
+        write(packets(0))
+        confirmed = 11
+        assertTrue(packets(100).isEmpty())
+        confirmed = 10
+        val withdrawn = packets(200)
+        confirmed = null
+        assertTrue(withdrawn.none { it.canStart() || it.liveSourceAllowsFirstWrite?.invoke() == true })
+        withdrawn.forEach { it.onDiscarded?.invoke() }
+        confirmed = 10
+        write(packets(300))
+        assertTrue(packets(400).isEmpty())
+
+        live = live.copy(routeGeneration = 11)
+        write(packets(1_400))
+        assertTrue(packets(1_500).isEmpty())
+        confirmed = 11
+        write(packets(1_600))
+        assertTrue(packets(1_700).isEmpty())
+    }
+    @Test fun replanningPreservesTripCacheUntilActiveGuidanceReturns() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val full = cue.copy(routeGeneration = 10, estimatedArrivalEpochSeconds = 1_800_000_000,
+            remainingTimeSeconds = 90, remainingDistanceMeters = 1250)
+        session.updates(0, true, full)
+
+        val replanning = full.copy(state = 5, maneuver = null)
+        assertArrayEquals(byteArrayOf(5), fields(session.updates(100, true, replanning).single())[1])
+        assertTrue(session.updates(1_200, true, replanning).isEmpty())
+        val resumed = full.copy(estimatedArrivalEpochSeconds = null)
+        assertArrayEquals(byteArrayOf(0), fields(session.updates(1_201, true, resumed).single())[1])
+        val status = session.updates(1_202, true, resumed).last()
+        assertArrayEquals(byteArrayOf(1), fields(status)[1])
+        assertNull(fields(status)[5])
+    }
+
+    @Test fun clearsCachedTripFieldsOnAllComponentsBeforePublishingNewSource() {
+        val session = RouteGuidanceSession {}
+        session.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 42) + Iap2Csm.u16(0, 43)))
+        val link = cue.copy(estimatedArrivalEpochSeconds = 1_800_000_000, remainingTimeSeconds = 90, remainingDistanceMeters = 1250)
+        session.updates(0, true, link)
+        val notification = cue.copy(sourceName = "Notification")
+        val resets = session.queuedUpdates(500, true, notification)
+        assertEquals(listOf(0x5201, 0x5201), resets.map { it.frame.messageId })
+        assertEquals(listOf(42, 43), resets.map { Iap2Csm.parseParams(it.frame.body).first().asU16List().single() })
+        assertTrue(resets.all { fields(it.frame).getValue(1).single() == 0.toByte() })
+        assertTrue(resets[0].commitStart!!.invoke())
+        session.declareReceiveSupport(true)
+        assertFalse(resets[1].canStart())
+        val remainingReset = session.queuedUpdates(501, true, notification).single()
+        assertArrayEquals(byteArrayOf(0, 43), fields(remainingReset.frame)[0])
+        assertTrue(remainingReset.commitStart!!.invoke())
+        val refreshed = session.updates(502, true, notification)
+        assertEquals(listOf(0x5202, 0x5201, 0x5202, 0x5201), refreshed.map { it.messageId })
+        assertTrue(refreshed.filter { it.messageId == 0x5201 }.all { frame ->
+            fields(frame).getValue(1).single() == 1.toByte() && (5..9).none { it in fields(frame) }
+        })
+    }
+
+    @Test fun clearingMissingTripFieldsIsWithdrawnWhenFullGuidanceReturnsFirst() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val link = cue.copy(estimatedArrivalEpochSeconds = 1_800_000_000, remainingTimeSeconds = 90, remainingDistanceMeters = 1250)
+        session.updates(0, true, link)
+        var live = cue
+        val reset = session.queuedUpdates(500, true, live, liveCue = { true to live }).single()
+        assertArrayEquals(byteArrayOf(0), fields(reset.frame)[1])
+        live = link
+        assertFalse(reset.liveSourceAllowsFirstWrite!!.invoke())
+    }
+
+    @Test fun aQueuedStatusCannotWriteTripFieldsThatTheLatestSampleWithdrew() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val link = cue.copy(routeGeneration = 10, estimatedArrivalEpochSeconds = 1_800_000_000,
+            remainingTimeSeconds = 90, remainingDistanceMeters = 1250)
+        var live = link
+        session.updates(0, true, link)
+        val waiting = session.queuedUpdates(10_000, true, link, liveCue = { true to live }).single()
+        assertEquals(0x5201, waiting.frame.messageId)
+        assertTrue(waiting.canStart())
+
+        live = link.copy(estimatedArrivalEpochSeconds = null)
+        assertFalse(waiting.liveSourceAllowsFirstWrite!!.invoke())
+        session.refreshLaneSource(true, live)
+        assertFalse(waiting.canStart())
+        waiting.onDiscarded!!.invoke()
+        val reset = session.queuedUpdates(10_001, true, live).single()
+        assertArrayEquals(byteArrayOf(0), fields(reset.frame)[1])
+    }
+
+    @Test fun withdrawingTheSegmentDistanceRevokesTheQueuedValueAndClearsTheReceiverCache() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val withDistance = cue.copy(distanceMeters = 80, routeGeneration = 10)
+        var live = withDistance
+        session.updates(0, true, withDistance)
+        val waiting = session.queuedUpdates(10_000, true, withDistance, liveCue = { true to live }).single()
+        assertArrayEquals(byteArrayOf(0, 0, 0, 80), fields(waiting.frame)[0x0a])
+
+        live = withDistance.copy(distanceMeters = null)
+        assertFalse(waiting.liveSourceAllowsFirstWrite!!.invoke())
+        waiting.onDiscarded!!.invoke()
+        val reset = session.updates(10_001, true, live).single()
+        assertArrayEquals(byteArrayOf(0), fields(reset)[1])
+        val replacement = session.updates(10_002, true, live).last()
+        assertArrayEquals(byteArrayOf(1), fields(replacement)[1])
+        assertNull(fields(replacement)[0x0a])
+    }
+
+    @Test fun sameArrowOnTheNextRouteCannotAuthorizeAnOlderFirstWrite() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        var live = cue.copy(routeGeneration = 10)
+        val pending = session.queuedUpdates(1000, true, live, liveCue = { true to live })
+        assertTrue(pending.all { it.canStart() })
+        live = live.copy(routeGeneration = 11)
+        assertTrue(pending.none { it.liveSourceAllowsFirstWrite!!.invoke() })
+    }
+
+    @Test fun discardedManeuverCannotLeaveAnOrphanedStatusReference() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val pending = session.queuedUpdates(1000, true, cue)
+        assertEquals(listOf(0x5202, 0x5201), pending.map { it.frame.messageId })
+        pending[0].onDiscarded!!.invoke()
+        assertFalse(pending[1].canStart())
+        val refreshed = session.updates(1001, true, cue)
+        assertEquals(listOf(0x5202, 0x5201), refreshed.map { it.messageId })
+    }
+
+    @Test fun stoppingNavigationRevokesUnstartedArrowAndClearsPublishedStateImmediately() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        session.updates(0, true, cue)
+        val pending = session.queuedUpdates(1000, true, cue.copy(distanceMeters = 200))
+        assertEquals(listOf(0x5202, 0x5201), pending.map { it.frame.messageId })
+        session.refreshLaneSource(false, null)
+        assertTrue(pending.none { it.canStart() })
+        val clearing = session.updates(1001, false, null).single()
+        assertEquals(0x5201, clearing.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(clearing)[1])
+        assertTrue(session.updates(12_000, false, null).isEmpty())
+    }
+
+    @Test fun distanceProgressRevokesTheOldStatusButKeepsTheCurrentManeuver() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        session.refreshLaneSource(true, cue)
+        val pending = session.queuedUpdates(1000, true, cue)
+        session.refreshLaneSource(true, cue.copy(distanceMeters = 200))
+        assertTrue(pending.first { it.frame.messageId == 0x5202 }.canStart())
+        assertFalse(pending.first { it.frame.messageId == 0x5201 }.canStart())
+        session.refreshLaneSource(true, cue.copy(maneuver = 1, instruction = "左转"))
+        assertTrue(pending.none { it.canStart() })
+    }
+
+    @Test fun notificationRoadTextAloneRevokesTheQueuedManeuver() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        var live = NavigationCue("右转进入甲路", 2, 200, routeGeneration = 12)
+        val queued = session.queuedUpdates(1_000, true, live, liveCue = { true to live })
+        assertEquals(listOf(0x5202, 0x5201), queued.map { it.frame.messageId })
+        live = live.copy(instruction = "右转进入乙路")
+        assertTrue(queued.none { it.liveSourceAllowsFirstWrite!!.invoke() })
+        session.refreshLaneSource(true, live)
+        assertTrue(queued.none { it.canStart() })
+    }
+
+    @Test fun remainingDistanceTextAndUnitDescribeOnlyTheFullRouteDistance() {
+        val session = RouteGuidanceSession {}
+        session.handle(start(42))
+        val short = fields(session.updates(0, true, cue.copy(remainingDistanceMeters = 850)).last())
+        assertArrayEquals("850\u0000".encodeToByteArray(), short[0x08])
+        assertArrayEquals(byteArrayOf(2), short[0x09])
+        val long = fields(session.updates(1000, true, cue.copy(remainingDistanceMeters = 1250)).last())
+        assertArrayEquals("1.25\u0000".encodeToByteArray(), long[0x08])
+        assertArrayEquals(byteArrayOf(0), long[0x09])
+        val clearing = fields(session.updates(2000, true, cue).single())
+        assertArrayEquals(byteArrayOf(0), clearing[1])
+        val nextTurnOnly = fields(session.updates(2001, true, cue).last())
+        assertFalse(nextTurnOnly.keys.any { it in 0x05..0x09 })
+        assertTrue(nextTurnOnly.containsKey(0x0a))
+    }
+
+    @Test fun declaredLaneGuidancePrecedesReferencesAndClearsOnWithdrawal() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val cue = NavigationCue("左转", 1, 100, lanes = listOf(
+            NavigationLane(2, true, 1),
+            NavigationLane(0, false),
+        ))
+        val frames = session.updates(0, true, cue)
+        assertEquals(listOf(0x5204, 0x5202, 0x5201), frames.map { it.messageId })
+        val lanes = Iap2Csm.parseParams(frames[0].body)
+        assertEquals(listOf(0, 1, 2, 2), lanes.map { it.id })
+        assertEquals(listOf(Iap2Csm.Param(0, byteArrayOf(0, 0)), Iap2Csm.Param(1, byteArrayOf(2)),
+            Iap2Csm.Param(2, byteArrayOf(0, 0)), Iap2Csm.Param(2, byteArrayOf(-1, -90)),
+            Iap2Csm.Param(3, byteArrayOf(-1, -90))), Iap2Csm.parseParams(lanes[2].value))
+        assertArrayEquals(byteArrayOf(0, 0), fields(frames[1])[10])
+        assertArrayEquals(byteArrayOf(0, 0), fields(frames[2])[0x10])
+        assertArrayEquals(byteArrayOf(0, 1), fields(frames[2])[0x11])
+        assertArrayEquals(byteArrayOf(1), fields(frames[2])[0x12])
+        assertEquals(listOf(0x5201), session.updates(10_000, true, cue).map { it.messageId })
+        val cleared = session.updates(11_000, true, cue.copy(lanes = cue.lanes + NavigationLane(5, false)))
+        assertTrue(cleared.none { it.messageId == 0x5204 })
+        assertFalse(fields(cleared.first()).containsKey(0x0a))
+        assertArrayEquals(byteArrayOf(0, 0), fields(cleared.last())[0x11])
+        assertArrayEquals(byteArrayOf(0), fields(cleared.last())[0x12])
+        session.declareReceiveSupport(true)
+        assertEquals(listOf(0x5202, 0x5201), session.updates(12_000, true, cue).map { it.messageId })
+    }
+
+    @Test fun groupedStartAndStopUseAllValidComponentIds() {
+        val session = RouteGuidanceSession {}
+        val cue = NavigationCue("右转", 2, 100)
+        val twoComponents = Iap2Csm.u16(0, 42) + Iap2Csm.u16(0, 43)
+        session.handle(Iap2Csm.Frame(0x5200, twoComponents + Iap2Csm.u16(0, 42)))
+        val updates = session.updates(0, true, cue)
+        assertEquals(listOf(0x5202, 0x5201, 0x5202, 0x5201), updates.map { it.messageId })
+        assertEquals(listOf(42, 42, 43, 43), updates.map { Iap2Csm.parseParams(it.body).first().asU16List().single() })
+        session.handle(Iap2Csm.Frame(0x5203, twoComponents + Iap2Csm.u8(0, 44)))
+        assertEquals(4, session.updates(1_000, true, cue.copy(distanceMeters = 90)).size)
+        session.handle(Iap2Csm.Frame(0x5203, twoComponents))
+        assertTrue(session.updates(20_000, true, cue).isEmpty())
+    }
+
+    @Test fun discardingAnUnstartedClearKeepsItOwedToTheComponent() {
+        val session = RouteGuidanceSession {}
+        session.declareReceiveSupport(true, laneGuidanceSupported = true)
+        session.handle(start(42))
+        val withLanes = cue.copy(lanes = listOf(NavigationLane(3, true, 3)))
+        session.updates(0, true, withLanes)
+        session.refreshLaneSource(true, cue)
+        val clear = session.queuedUpdates(10, true, cue).last()
+        assertArrayEquals(byteArrayOf(0), fields(clear.frame)[0x12])
+        session.declareReceiveSupport(true, maneuverSupported = false)
+        assertFalse(clear.canStart())
+        val replacement = session.queuedUpdates(11, true, cue).single()
+        assertTrue(replacement.canStart())
+        assertArrayEquals(byteArrayOf(0), fields(replacement.frame)[0x12])
+        assertTrue(replacement.commitStart!!.invoke())
+        assertFalse(fields(session.updates(10_011, true, cue).single()).containsKey(0x12))
+    }
+
+    private val cue = NavigationCue("右转进入测试路", 2, 300)
+    private fun start(id: Int) = Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, id) + Iap2Csm.param(1, byteArrayOf()) + Iap2Csm.param(2, byteArrayOf()))
+    private fun fields(f: Iap2Csm.Frame) = Iap2Csm.parseParams(f.body).associate { it.id to it.value }
+    @Test fun sourceReadyIsDiagnosedWithoutFabricatingASubscription() {
+        val logs = mutableListOf<String>()
+        val s = RouteGuidanceSession(log = logs::add)
+        assertTrue(s.updates(0, true, cue).isEmpty())
+        assertTrue(logs.single().contains("source_ready_wait_subscription"))
+        s.updates(1000, true, cue)
+        assertEquals(1, logs.size)
+        s.handle(start(42))
+        assertEquals(listOf(0x5202, 0x5201), s.updates(2000, true, cue).map { it.messageId })
+        assertTrue(logs.any { it.contains("source_and_subscription_ready") })
+    }
+    @Test fun requiresSubscriptionAndScope() {
+        val s = RouteGuidanceSession {}
+        assertTrue(s.updates(0, true, cue).isEmpty())
+        s.handle(start(42))
+        assertTrue(s.updates(1, false, cue).isEmpty())
+        assertTrue(s.updates(2000,false,cue).isEmpty())
+    }
+    @Test fun realComponentAndManeuverBeforeReference() {
+        val s = RouteGuidanceSession {}; s.handle(start(0x1234))
+        val frames = s.updates(0, true, cue)
+        assertEquals(listOf(0x5202, 0x5201), frames.map { it.messageId })
+        frames.forEach { assertArrayEquals(byteArrayOf(0x12, 0x34), fields(it)[0]) }
+        assertArrayEquals(byteArrayOf(2), fields(frames[0])[3])
+        assertArrayEquals(byteArrayOf(0, 0, 1, 0x2c), fields(frames[1])[0x0a])
+        assertArrayEquals(byteArrayOf(0, 0), fields(frames[1])[0x0d])
+        assertArrayEquals(byteArrayOf(0, 1), fields(frames[1])[0x0e])
+        assertFalse(fields(frames[1]).containsKey(5)); assertFalse(fields(frames[0]).containsKey(8))
+    }
+    @Test fun clearsOnceOnCancellationAndScopeChange() {
+        val s = RouteGuidanceSession {}; s.handle(start(42)); s.updates(0, true, cue)
+        val clear = s.updates(1000, true, null).single()
+        assertEquals(0x5201, clear.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(clear)[1])
+        assertArrayEquals(byteArrayOf(0, 0), fields(clear)[0x0e])
+        assertTrue(s.updates(2000, true, null).isEmpty())
+        assertEquals(2, s.updates(3000, true, cue).size)
+        assertArrayEquals(byteArrayOf(0), fields(s.updates(4000, false, cue).single())[1])
+    }
+    @Test fun stopAndNewGenerationDoNotReuseSubscriptions() {
+        val s = RouteGuidanceSession {}; s.handle(start(42))
+        s.handle(Iap2Csm.Frame(0x5203, Iap2Csm.u16(0, 42)))
+        assertTrue(s.updates(0, true, cue).isEmpty())
+        assertTrue(RouteGuidanceSession {}.updates(0, true, cue).isEmpty())
+    }
+    @Test fun rejectsMalformedAndFiltersOptionalFields() {
+        val s = RouteGuidanceSession {}
+        s.handle(Iap2Csm.Frame(0x5200, byteArrayOf(0, 6, 0, 0, 42)))
+        assertTrue(s.updates(0, true, cue).isEmpty())
+        s.handle(Iap2Csm.Frame(0x5200, Iap2Csm.u16(0, 42)))
+        val f = fields(s.updates(1, true, cue).last())
+        assertFalse(f.containsKey(0x13)); assertFalse(f.containsKey(0x14))
+    }
+    @Test fun rateLimitAndDeduplicate() {
+        val s = RouteGuidanceSession {}; s.handle(start(42)); s.updates(0, true, cue)
+        assertTrue(s.updates(100, true, cue.copy(distanceMeters = 200)).isEmpty())
+        assertTrue(s.updates(1000, true, cue).isEmpty())
+        assertEquals(2, s.updates(1001, true, cue.copy(distanceMeters = 200)).size)
+    }
+
+    @Test fun unchangedActiveRouteSendsOnlyStatusEveryTenSecondsUntilCleared() {
+        val s = RouteGuidanceSession {}
+        s.handle(start(0x1234))
+        val original = s.updates(0, true, cue)
+        assertEquals(listOf(0x5202, 0x5201), original.map { it.messageId })
+        assertTrue(s.updates(9_999, true, cue).isEmpty())
+        val heartbeat = s.updates(10_000, true, cue).single()
+        assertEquals(0x5201, heartbeat.messageId)
+        assertArrayEquals(original.last().body, heartbeat.body)
+        assertTrue(s.updates(19_999, true, cue).isEmpty())
+        assertEquals(0x5201, s.updates(20_000, true, cue).single().messageId)
+        val clear = s.updates(21_000, true, cue.copy(state = 0)).single()
+        assertEquals(0x5201, clear.messageId)
+        assertArrayEquals(byteArrayOf(0), fields(clear)[1])
+        assertTrue(s.updates(31_000, true, cue.copy(state = 0)).isEmpty())
+    }
+
+    @Test fun structuredCarWithUturnReachesWireAsCpUturnWithRoadAndActualSource() {
+        val s = RouteGuidanceSession {}; s.handle(start(42))
+        val cue = io.github.q1029436821.dexcar.navigation.CarWithCueMapper.map(2, 5, 35, "test")!!
+        val frames = s.updates(0, true, cue)
+        assertArrayEquals(byteArrayOf(4), fields(frames[0])[3])
+        assertArrayEquals("test\u0000".encodeToByteArray(), fields(frames[0])[4])
+        assertArrayEquals("CarWith\u0000".encodeToByteArray(), fields(frames[1])[0x13])
+        assertArrayEquals(byteArrayOf(0, 0, 0, 35), fields(frames[1])[0x0a])
+        assertFalse(fields(frames[1]).containsKey(7)) // segment total is NOT route remaining distance
+    }
+
+    @Test fun activeRouteCarriesRemainingTimeAndDistanceWithoutChangingNextTurnDistance() {
+        val s = RouteGuidanceSession {}
+        val active = cue.copy(maneuver = null, currentRoad = "测试路", remainingTimeSeconds = 256, remainingDistanceMeters = 1200)
+        s.handle(start(42))
+        val update = fields(s.updates(0, true, active).single())
+        assertArrayEquals(byteArrayOf(0, 0, 0, 0, 0, 0, 1, 0), update[0x06])
+        assertArrayEquals(byteArrayOf(0, 0, 4, 0xb0.toByte()), update[0x07])
+        assertFalse(update.containsKey(0x03)) // No declared road name limit.
+        assertFalse(update.containsKey(0x0a)) // The route total cannot substitute for a missing maneuver.
+        assertFalse(update.keys.any { it in 0x0a..0x0c })
+        val maneuver = fields(s.updates(1000, true, active.copy(maneuver = cue.maneuver)).last())
+        assertArrayEquals(byteArrayOf(0, 0, 1, 0x2c), maneuver[0x0a])
+        assertArrayEquals("300\u0000".encodeToByteArray(), maneuver[0x0b])
+        assertArrayEquals(byteArrayOf(2), maneuver[0x0c])
+        val stopped = fields(s.updates(2000, true, active.copy(state = 2)).single())
+        assertFalse(stopped.keys.any { it in setOf(0x03, 0x06, 0x07) || it in 0x0a..0x0c })
+        val invalid = fields(s.updates(3000, true, active.copy(remainingTimeSeconds = -1, remainingDistanceMeters = 0x1_0000_0000)).single())
+        assertFalse(invalid.keys.any { it in setOf(0x06, 0x07) })
+    }
+
+    @Test fun nextTurnKilometersAndTripMetersKeepSeparateTextAndUnits() {
+        val s = RouteGuidanceSession {}
+        s.handle(start(42))
+        val update = fields(s.updates(0, true, cue.copy(distanceMeters = 1250, remainingDistanceMeters = 950)).last())
+        assertArrayEquals("950\u0000".encodeToByteArray(), update[0x08])
+        assertArrayEquals(byteArrayOf(2), update[0x09])
+        assertArrayEquals("1.25\u0000".encodeToByteArray(), update[0x0b])
+        assertArrayEquals(byteArrayOf(0), update[0x0c])
+    }
+
+    @Test fun currentRoadMatchesTheSubscribedComponentsUtf8Limit() {
+        fun component(id: Int, limit: Int) = Iap2Csm.group(30,
+            Iap2Csm.u16(0, id), Iap2Csm.string(1, "RouteGuidance"), Iap2Csm.u16(2, limit))
+        val peer = Iap2Messages.parseIdentification(Iap2Csm.u16(7, 0x5201) +
+            component(42, 8) + component(43, 11) + component(44, 8) + component(44, 12))
+        assertEquals(mapOf(42 to 8, 43 to 11), peer.currentRoadLimits)
+        val s = RouteGuidanceSession {}
+        s.declareReceiveSupport(peer.acceptsRouteGuidance, peer.currentRoadLimits)
+        for (id in 42..44) s.handle(start(id))
+        val road = cue.copy(currentRoad = "东街🧭\u0000路")
+        val routeUpdates = s.updates(0, true, road).filter { it.messageId == 0x5201 }.map(::fields)
+        assertArrayEquals("东街\u0000".encodeToByteArray(), routeUpdates[0][0x03])
+        assertArrayEquals("东街🧭\u0000".encodeToByteArray(), routeUpdates[1][0x03])
+        assertFalse(routeUpdates[2].containsKey(0x03))
+        val cleared = s.updates(1000, true, road.copy(state = 0))
+        assertTrue(cleared.all { !fields(it).containsKey(0x03) })
+    }
+
+    @Test fun missingCurrentRoadClearsOnlyComponentsThatReceivedIt() {
+        val s = RouteGuidanceSession {}
+        s.declareReceiveSupport(true, mapOf(42 to 64))
+        s.handle(start(42))
+        s.handle(start(43))
+        fun routeUpdates(now: Long, currentRoad: String) =
+            s.updates(now, true, cue.copy(currentRoad = currentRoad))
+                .filter { it.messageId == 0x5201 }.map(::fields)
+
+        assertTrue(routeUpdates(0, "").none { it.containsKey(0x03) })
+        val named = routeUpdates(1000, "测试路")
+        assertArrayEquals("测试路\u0000".encodeToByteArray(), named[0][0x03])
+        assertFalse(named[1].containsKey(0x03))
+
+        val cleared = routeUpdates(2000, "")
+        assertArrayEquals(byteArrayOf(0), cleared[0][0x03])
+        assertArrayEquals(byteArrayOf(1), cleared[0][1])
+        assertFalse(cleared[1].containsKey(0x03))
+        assertTrue(routeUpdates(12_000, "").none { it.containsKey(0x03) })
+    }
+
+    @Test fun subscriptionWithoutSourceWaitsWithoutInventingInitialGuidance() {
+        val s = RouteGuidanceSession {}; s.handle(start(42))
+        assertTrue(s.updates(0, true, null).isEmpty())
+        assertTrue(s.updates(1000, false, null).isEmpty())
+        assertTrue(s.updates(2000, false, cue).isEmpty())
+        val active = s.updates(2001, true, cue)
+        assertEquals(listOf(0x5202, 0x5201), active.map { it.messageId })
+        assertArrayEquals(byteArrayOf(1), fields(active.last())[0x14])
+        val clear = s.updates(4000, false, null).single()
+        assertArrayEquals(byteArrayOf(0), fields(clear)[1])
+        assertTrue(s.updates(6000, false, null).isEmpty())
+    }
+
+    @Test fun newComponentDoesNotInheritAnotherComponentsPendingClearOrClearedState() {
+        val s = RouteGuidanceSession {}; s.handle(start(42)); s.updates(0, true, cue)
+        s.handle(start(43))
+        val clear = s.updates(1000, true, null)
+        assertEquals(1, clear.size)
+        assertArrayEquals(byteArrayOf(0,42), fields(clear.single())[0])
+        s.handle(start(44))
+        assertTrue(s.updates(2000, true, null).isEmpty())
+        s.handle(Iap2Csm.Frame(0x5203,Iap2Csm.u16(0,42)))
+        s.handle(start(42))
+        assertTrue(s.updates(3000, true, null).isEmpty())
+        assertEquals(6, s.updates(4000, true, cue).size)
+    }
+}

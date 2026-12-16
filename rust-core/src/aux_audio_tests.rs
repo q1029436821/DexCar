@@ -1,0 +1,2891 @@
+//! Loopback receiver tests exercising Controller, resource ACKs and real Opus UDP.
+use super::{Controller,Input,MainCommand,Session};
+use crate::call_audio::OfferResult;
+use crate::{airplay::{AirplayParams,AudioCodec,SocketProvider},aux_setup::Kind,bplist::{self,Value},modes::Modes,rtsp::{RtspChannel,RtspMessage},speech_resource::SpeechResource};
+use std::{sync::{Arc,atomic::{AtomicBool, Ordering}},time::Duration};
+use parking_lot::Mutex;
+use tokio::{net::{TcpListener,TcpStream,UdpSocket},sync::mpsc,io::{AsyncReadExt,AsyncWriteExt}};
+
+struct Factory { receive: bool }
+impl SocketProvider for Factory {
+    fn open_tcp(&self,_:&str,_:u16,_:u32)->Option<TcpStream>{None}
+    fn open_udp(&self,host:&str,port:u16)->Option<UdpSocket>{
+        let socket=std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        if port != 0 || !self.receive { socket.connect((host,port)).ok()?; }
+        socket.set_nonblocking(true).ok()?;UdpSocket::from_std(socket).ok()
+    }
+}
+struct Fixture {
+    media: tokio::sync::watch::Receiver<crate::udp_keepalive::MediaState>,
+    controller:Controller,input:Arc<Input>,peer:TcpStream,data:UdpSocket,sync:UdpSocket,
+    commands:mpsc::UnboundedReceiver<&'static str>,fallback:mpsc::UnboundedReceiver<crate::engine::SourceEvent>,
+    command_task:tokio::task::JoinHandle<()>,buffer:Vec<u8>,order:Vec<String>,
+    shutdown:Arc<crate::shutdown::EngineShutdown>,
+    installed_rate:Arc<std::sync::atomic::AtomicU32>,
+}
+impl Drop for Fixture {fn drop(&mut self){self.command_task.abort();}}
+impl Fixture {
+    async fn new()->Self {
+        Self::with_config(|_, _| {}).await
+    }
+    async fn with_config(configure: impl FnOnce(&mut AirplayParams, &mut Value))->Self {
+        Self::with_codec(AudioCodec::Pcm, configure).await
+    }
+    async fn with_codec(codec: AudioCodec, configure: impl FnOnce(&mut AirplayParams, &mut Value))->Self {
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream=TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();let(peer,_)=listener.accept().await.unwrap();
+        let(r,w)=stream.into_split();let(control,_)=RtspChannel::spawn(r,w,None);
+        let modes=Arc::new(Mutex::new(Modes::initial()));
+        let resource=Arc::new(SpeechResource::new(control.clone(),modes,Arc::new(AtomicBool::new(true))));
+        let mut params=AirplayParams {
+                wifi_mac_address:None,
+            car_ip:"127.0.0.1".into(),airplay_port:7000,device_id:"test".into(),device_name:"Test phone".into(),identity_path:"unused".into(),
+            receiver_id:None,receiver_model:None,receiver_previously_connected:true,enable_audio:true,audio_codec:"pcm".into(),video_codec:String::new(),bmw_capabilities:true,microphone_probe:None,keep_alive_stats:false,request_receiver_stats:false,
+            call_audio_enabled: true, independent_navigation_audio: true,
+            head_unit_profile:"bmw_id85".into(),bmw_box_bootstrap:true,skip_bluetooth_handoff:false,m2pro_bluetooth_handoff:false,m2pro_can_learn:false,denso_outback_hint:false,mbux_screen_bootstrap:false,id9_screen_bootstrap:false,nbt_audio_first:false,mbux_media_compat:false,desktop_receiver:false,
+            width:1920,height:720,touch_display:None,touch_rect:None,encoder_size:Arc::new(Mutex::new((1920,720))),touch_size:Arc::new(Mutex::new((1920,720))),
+            carwith_display:None,carwith_media_rate:None,carwith_stretch:false,system_carlife_source:false,screen_resource_lifecycle:true,pipeline:Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
+        };
+        let mut info=Value::dict(vec![("audioFormats",Value::array(vec![
+            Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("speechRecognition")),("audioOutputFormats",Value::int(1<<29))]),
+            Value::dict(vec![("type",Value::int(101)),("audioType",Value::str("default")),("audioOutputFormats",Value::int(1<<30))]),
+            Value::dict(vec![("type",Value::int(100)),("audioType",Value::str("media")),("audioOutputFormats",Value::int(1<<15))]),
+        ]))]);
+        let media=control.udp_media.subscribe();
+        configure(&mut params, &mut info);
+        {
+            let mut pipeline = params.pipeline.lock();
+            if pipeline.main_audio_stream_type.is_none() {
+                pipeline.main_audio_stream_type = Some(codec.stream_type());
+            }
+            if pipeline.main_audio_stream_type == Some(102) && pipeline.main_audio_feedback.is_none() {
+                pipeline.main_audio_feedback = Some(crate::audio_diagnostics::FeedbackSource {
+                    target: crate::audio_diagnostics::ClockTarget {
+                        rtsp: control.trace_id(), stream_id: 42, stream_type: 102,
+                        rate: if codec == AudioCodec::Aac441 { 44_100 } else { 48_000 },
+                    },
+                    high_accuracy: false, position: std::sync::Weak::new(), port_refusal: None,
+                });
+            }
+        }
+        let kinds = crate::airplay::independent_audio_kinds(&params, &info);
+        let realtime_media_rebuild = crate::airplay::supports_realtime_media_rebuild(&params, &info, params.desktop_receiver);
+        let calls = crate::call_audio::formats(&info).next().is_some();
+        if calls { control.buffered_ownership.publish(true); }
+        let factory=Arc::new(Factory { receive: params.microphone_probe.is_some() || calls });
+        let pipeline = params.pipeline.clone();
+        let session=Session{kinds,control,factory,params,shared:[9;32],info,resource,media_codec:Mutex::new(Some(codec)),receiver_audio_generation:Arc::default(),realtime_media_rebuild};
+        let input=Arc::new(Input::default());let(command_tx,mut command_rx)=mpsc::unbounded_channel();
+        let(event_tx,commands)=mpsc::unbounded_channel();let(fallback_tx,fallback)=mpsc::unbounded_channel();
+        let installed_rate=Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let observed_rate=installed_rate.clone();
+        let command_task=tokio::spawn(async move {while let Some(command)=command_rx.recv().await {
+            match command {
+                MainCommand::Pause { reply, .. }=>{
+                    pipeline.lock().observe_main_sender(None);
+                    event_tx.send("pause").unwrap();
+                    let _=reply.send(None);
+                }
+                MainCommand::Install(out)=>{assert!(out.is_some(),"working PCM media must be restored");
+                    pipeline.lock().observe_main_sender(out.as_ref());
+                    observed_rate.store(out.as_ref().unwrap().sample_rate(),std::sync::atomic::Ordering::Release);
+                    event_tx.send("install").unwrap();drop(out);}
+                MainCommand::RetireRejectedRealtime { target, grant, reply } => {
+                    assert!(grant.is_current(&grant.modes.lock()));
+                    let mut pipeline = pipeline.lock();
+                    assert_eq!(pipeline.main_audio_feedback.as_ref().map(|source| source.target), Some(target));
+                    pipeline.observe_main_sender(None);
+                    pipeline.rejected_audio_recovery = Some(crate::pipeline::RejectedAudioRecovery {
+                        retired: target, cleanup_stream: Some(target.stream_id),
+                    });
+                    event_tx.send("retire rejected").unwrap();
+                    let _ = reply.send(());
+                }
+                MainCommand::ReplaceRealtime { output, reply, replacement, .. } => {
+                    assert_eq!(output.stream_type(), 102);
+                    let mut pipeline = pipeline.lock();
+                    match replacement {
+                        super::RealtimeReplacement::Legacy => {}
+                        super::RealtimeReplacement::Pending { pending, .. } => {
+                            assert_eq!(pipeline.pending_aac_replacement, Some(pending));
+                            pipeline.observe_main_sender(Some(&output));
+                            pipeline.pending_aac_replacement = Some(pending.after_switch());
+                        }
+                        super::RealtimeReplacement::Retired { target, .. } => {
+                            assert_eq!(pipeline.rejected_audio_recovery.unwrap().retired, target);
+                            pipeline.observe_main_sender(Some(&output));
+                        }
+                    }
+                    event_tx.send("replace").unwrap();
+                    let _ = reply.send(());
+                }
+            }
+        }});
+        let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+        let mut controller=Controller::spawn(session,input.clone(),command_tx.clone(),fallback_tx,shutdown.clone());
+        if calls { controller.arm_calls(command_tx); }
+        Self{media,controller,input,peer,data:UdpSocket::bind("127.0.0.1:0").await.unwrap(),sync:UdpSocket::bind("127.0.0.1:0").await.unwrap(),commands,fallback,command_task,buffer:Vec::new(),order:Vec::new(),shutdown,installed_rate}
+    }
+    async fn request(&mut self,expected:&str)->(RtspMessage,Value){
+        let message=tokio::time::timeout(Duration::from_secs(3),async {loop {
+            if let Some(m)=crate::rtsp::parse_rtsp_messages(&mut self.buffer).unwrap().into_iter().next(){return m;}
+            let mut bytes=[0;4096];let n=self.peer.read(&mut bytes).await.unwrap();assert!(n>0);self.buffer.extend_from_slice(&bytes[..n]);
+        }}).await.unwrap_or_else(|_| panic!("timed out waiting for {expected}, prior requests: {:?}", self.order));
+        let value=if message.body.is_empty() { Value::dict(vec![]) } else { bplist::parse(&message.body).unwrap() };
+        let actual=if message.first_line == "RECORD / RTSP/1.0" { "record".into() }
+        else if message.first_line == "POST /feedback RTSP/1.0" { "feedback".into() }
+        else if message.first_line.starts_with("POST /command ") {value.get("type").and_then(Value::as_str).unwrap().to_string()} else {
+            let stream=&value.get("streams").unwrap().as_array().unwrap()[0];
+            if message.first_line.starts_with("SETUP "){format!("setup:{}:{}",stream.get("type").unwrap().as_int().unwrap(),stream.get("audioType").unwrap().as_str().unwrap())}
+            else {format!("teardown:{}",stream.get("type").unwrap().as_int().unwrap())}
+        };
+        assert_eq!(actual,expected,"unexpected request {}",message.first_line);self.order.push(actual);(message,value)
+    }
+    async fn ack(&mut self,message:&RtspMessage,body:Option<Value>){
+        let bytes=body.map(|v|bplist::encode(&v)).unwrap_or_default();
+        self.peer.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",message.cseq().unwrap(),bytes.len()).as_bytes()).await.unwrap();self.peer.write_all(&bytes).await.unwrap();
+    }
+    async fn reject(&mut self,message:&RtspMessage,status:u16){
+        self.peer.write_all(format!("RTSP/1.0 {status} Rejected\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",message.cseq().unwrap()).as_bytes()).await.unwrap();
+    }
+    async fn setup_reply(&mut self,message:&RtspMessage,value:&Value){
+        self.setup_reply_with_type(message,value,true).await;
+    }
+    async fn setup_reply_with_type(&mut self,message:&RtspMessage,value:&Value,include_type:bool){
+        let request=&value.get("streams").unwrap().as_array().unwrap()[0];
+        let mut fields=vec![("dataPort",Value::int(self.data.local_addr().unwrap().port() as i64)),("controlPort",Value::int(self.sync.local_addr().unwrap().port() as i64))];
+        if include_type { fields.push(("type",request.get("type").unwrap().clone())); }
+        for field in ["streamConnectionID","audioFormat","audioType"]{if let Some(value)=request.get(field){fields.push((field,value.clone()));}}
+        self.ack(message,Some(Value::dict(vec![("streams",Value::array(vec![Value::dict(fields)]))]))).await;
+    }
+    fn source(&self,kind:Kind){
+        self.input.init(kind,16000,1);
+        assert_eq!(self.input.push(kind,16000,1,&4000i16.to_le_bytes().repeat(1600)),super::Route::Independent);
+        self.input.stop(kind);
+    }
+    async fn opus_packet(&self,typ:u8){
+        let mut bytes=[0;2048];let n=tokio::time::timeout(Duration::from_secs(2),self.data.recv(&mut bytes)).await.unwrap().unwrap();
+        assert!(n>36,"encrypted Opus packet must have payload/tag/counter");assert_eq!(bytes[0],0x80);assert_eq!(bytes[1]&127,typ);
+    }
+    fn buffered_failure(&self, stream_id: i64) {
+        self.input.buffered_failed.send_replace(Some(crate::audio_pacing::StreamId {
+            rtsp: self.controller.session.control.trace_id(),
+            stream_id,
+            setup_accepted_at: std::time::Instant::now(),
+        }));
+    }
+    async fn stopped(&mut self){
+        assert!(self.controller.shutdown().await.is_empty());assert!(self.fallback.try_recv().is_err());
+    }
+}
+
+static CALL_AUDIO_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn telephony_formats_row() -> Value {
+    Value::dict(vec![("type", Value::int(100)), ("audioType", Value::str("telephony")),
+        ("audioInputFormats", Value::int((1 << 4) | (1 << 6))),
+        ("audioOutputFormats", Value::int((1 << 4) | (1 << 6)))])
+}
+
+async fn telephony_fixture() -> Fixture {
+    Fixture::with_config(|_, info| {
+        let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
+        formats.push(telephony_formats_row());
+        *info = Value::dict(vec![("audioFormats", Value::array(formats))]);
+    }).await
+}
+
+#[tokio::test]
+async fn shutdown_reports_accepted_call_offer_still_in_queue() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let info = Value::dict(vec![("audioFormats", Value::array(vec![telephony_formats_row()]))]);
+    let mut offers = crate::call_audio::Offers::arm(crate::call_audio::formats(&info).next().unwrap());
+    let token = call_audio_token().await;
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+
+    offers.finish_queued_on_shutdown();
+    assert_eq!(crate::call_audio::take_result(token, 1), OfferResult::Withdrawn);
+    assert_eq!(phone.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    let (late, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!crate::call_audio::offer(token, 2, 24_000, late));
+}
+
+async fn call_audio_token() -> i64 {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(token) = crate::call_audio::token_for_test() { break token; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap()
+}
+
+async fn call_audio_result(token: i64, offer: i64) -> OfferResult {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let result = crate::call_audio::take_result(token, offer);
+            if result != OfferResult::Pending { break result; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("native must report how the offer ended")
+}
+
+fn receiver_changes_call_resources(fixture: &Fixture, resources: Vec<Value>) {
+    let command = Value::dict(vec![("type", Value::str("changeModes")), ("params",
+        Value::dict(vec![("resources", Value::array(resources))]))]);
+    let session = &fixture.controller.session;
+    let mut modes = session.resource.modes.lock();
+    let reply = modes.response(&command, &session.receiver_audio_generation).unwrap();
+    assert_eq!(bplist::parse(&reply.body).unwrap().get("status").and_then(Value::as_int), Some(0));
+    session.control.buffered_ownership.publish_with_gate(&session.resource.owned, modes.audio_can_send());
+}
+
+fn receiver_takes_call_resources(fixture: &Fixture, borrow_constraint: i64) {
+    let take = |id, borrow| Value::dict(vec![
+        ("resourceID", Value::int(id)), ("transferType", Value::int(1)),
+        ("transferPriority", Value::int(500)), ("takeConstraint", Value::int(1000)),
+        ("borrowConstraint", Value::int(borrow)),
+    ]);
+    receiver_changes_call_resources(fixture, vec![take(1, 1000), take(2, borrow_constraint)]);
+}
+
+fn assert_call_modes(body: &Value, audio_entity: i64, phone_entity: i64) {
+    let params = body.get("params").unwrap();
+    let resources = params.get("resources").unwrap().as_array().unwrap();
+    assert_eq!(resources[0].get("entity").and_then(Value::as_int), Some(2));
+    assert_eq!(resources[1].get("entity").and_then(Value::as_int), Some(audio_entity));
+    assert_eq!(resources[1].get("permanentEntity").and_then(Value::as_int), Some(2));
+    assert_eq!(params.get("appStates").unwrap().as_array().unwrap()[1].get("entity").and_then(Value::as_int), Some(phone_entity));
+}
+
+#[tokio::test]
+async fn call_borrows_receiver_audio_without_screen_and_later_offers_can_borrow_again() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    receiver_takes_call_resources(&fixture, 500);
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (borrow, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 1, 1);
+    assert!(fixture.commands.try_recv().is_err(), "media cannot pause before the borrow is acknowledged");
+    assert!(!fixture.controller.session.resource.modes.lock().audio_owned());
+    fixture.ack(&borrow, None).await;
+    let (retire, _) = fixture.request("teardown:100").await;
+    assert!(!fixture.controller.session.resource.owned.load(Ordering::Acquire));
+    fixture.ack(&retire, None).await;
+    let (setup, body) = fixture.request("setup:100:telephony").await;
+    assert!(fixture.controller.session.resource.owned.load(Ordering::Acquire));
+    fixture.setup_reply(&setup, &body).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u8()).await.unwrap().unwrap(), 1);
+    phone.write_all(&[0, 2, 0, 0, 1]).await.unwrap();
+    drop(phone);
+    let (close, _) = fixture.request("teardown:100").await;
+    fixture.ack(&close, None).await;
+    let (give_back, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 2, 0);
+    fixture.ack(&give_back, None).await;
+    assert_ne!(call_audio_result(token, 1).await, OfferResult::Pending);
+
+    let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 2, 24_000, offered.into_std().unwrap()));
+    let (borrow, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 1, 1);
+    drop(phone);
+    fixture.ack(&borrow, None).await;
+    let (give_back, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 2, 0);
+    fixture.ack(&give_back, None).await;
+    assert_eq!(call_audio_result(token, 2).await, OfferResult::Withdrawn);
+    assert_eq!(fixture.commands.try_recv().unwrap(), "pause");
+    assert!(fixture.commands.try_recv().is_err());
+
+    let receiver_returns_audio = |fixture: &Fixture| receiver_changes_call_resources(fixture, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(2)),
+    ])]);
+    receiver_returns_audio(&fixture);
+    let (interrupted, body) = fixture.request("setup:100:media").await;
+    receiver_takes_call_resources(&fixture, 1000);
+    fixture.setup_reply(&interrupted, &body).await;
+    let (discard, _) = fixture.request("teardown:100").await;
+    fixture.ack(&discard, None).await;
+    assert!(fixture.commands.try_recv().is_err());
+
+    receiver_returns_audio(&fixture);
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), fixture.commands.recv()).await.unwrap(), Some("install"));
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn receiver_take_supersedes_a_pending_call_borrow_even_when_its_ack_arrives() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    receiver_takes_call_resources(&fixture, 100);
+    let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (borrow, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 1, 1);
+
+    receiver_takes_call_resources(&fixture, 1000);
+    fixture.ack(&borrow, None).await;
+    let (reconcile, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 2, 0);
+    fixture.ack(&reconcile, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(250), fixture.peer.read_u8()).await.is_err());
+    assert!(fixture.commands.try_recv().is_err());
+    assert!(!fixture.controller.session.resource.modes.lock().audio_owned());
+
+    drop(phone);
+    assert_eq!(call_audio_result(token, 1).await, OfferResult::Withdrawn);
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn withdrawn_first_borrow_never_opens_the_media_gate() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    receiver_takes_call_resources(&fixture, 100);
+    let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (borrow, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 1, 1);
+    drop(phone);
+    fixture.ack(&borrow, None).await;
+    let (give_back, body) = fixture.request("modesChanged").await;
+    assert_call_modes(&body, 2, 0);
+    assert!(fixture.commands.try_recv().is_err(), "media sender was never paused");
+    let resource = &fixture.controller.session.resource;
+    assert!(!resource.owned.load(Ordering::Acquire));
+    assert!(!resource.control.buffered_ownership.subscribe().borrow().owned);
+    fixture.ack(&give_back, None).await;
+    assert_eq!(call_audio_result(token, 1).await, OfferResult::Withdrawn);
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn call_offer_closed_while_waiting_for_main_audio_reports_withdrawal() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    fixture.controller.session.control.buffered_ownership.publish(false);
+    let (offered, phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    assert!(tokio::time::timeout(Duration::from_millis(30), fixture.peer.read_u8()).await.is_err());
+    drop(phone);
+    assert_eq!(call_audio_result(token, 1).await, OfferResult::Withdrawn);
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn terminal_telephony_rejection_is_reported_after_media_restore() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    let (offered, _phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.ack(&pause, None).await;
+    for _ in 0..4 {
+        let (setup, _) = fixture.request("setup:100:telephony").await;
+        fixture.reject(&setup, 451).await;
+    }
+    let (restore, body) = fixture.request("setup:100:media").await;
+    assert_eq!(crate::call_audio::take_result(token, 1), OfferResult::Pending);
+    fixture.setup_reply(&restore, &body).await;
+    assert_eq!(call_audio_result(token, 1).await, OfferResult::Rejected);
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn rejected_media_pause_closes_phone_pcm_before_retrying_media_teardown() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    let (offer, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 16_000, offer.into_std().unwrap()));
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.reject(&pause, 500).await;
+    let (cleanup, _) = fixture.request("teardown:100").await;
+    assert_eq!(tokio::time::timeout(Duration::from_millis(500), phone.read_u8()).await
+        .expect("phone PCM must close while the media cleanup request is still pending").unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof);
+    fixture.ack(&cleanup, None).await;
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn revoked_phone_endpoint_discards_unread_speaker_pcm() {
+    use std::os::fd::AsRawFd;
+
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.ack(&pause, None).await;
+    let (setup, body) = fixture.request("setup:100:telephony").await;
+    fixture.setup_reply(&setup, &body).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u8()).await.unwrap().unwrap(), 1);
+
+    let mut pcm = vec![1];
+    pcm.extend(123i16.to_le_bytes().repeat(24_000 * 400 / 1_000));
+    phone.write_all(&pcm).await.unwrap();
+    // As in the shell service, shut down both directions while the peer still has unread PCM.
+    assert_eq!(unsafe { libc::shutdown(phone.as_raw_fd(), libc::SHUT_RDWR) }, 0);
+    let mut packet = [0; 2048];
+    assert!(tokio::time::timeout(Duration::from_millis(100), fixture.data.recv(&mut packet)).await.is_err(),
+        "the car received PCM from a revoked phone endpoint");
+
+    let (teardown, _) = fixture.request("teardown:100").await;
+    fixture.ack(&teardown, None).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu_call_without_control_port_keeps_handset_output_with_advancing_feedback() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = Fixture::with_config(|_, info| {
+        let mut formats = info.get("audioFormats").unwrap().as_array().unwrap().clone();
+        formats.push(telephony_formats_row());
+        *info = Value::dict(vec![("model", Value::str("MGU")), ("audioFormats", Value::array(formats))]);
+    }).await;
+    let token = call_audio_token().await;
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 24_000, offered.into_std().unwrap()));
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.ack(&pause, None).await;
+    let (setup, body) = fixture.request("setup:100:telephony").await;
+    let id = body.get("streams").unwrap().as_array().unwrap()[0]
+        .get("streamConnectionID").unwrap().as_int().unwrap();
+    fixture.ack(&setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(100)), ("dataPort", Value::int(fixture.data.local_addr().unwrap().port().into())),
+        ("streamConnectionID", Value::int(id)),
+    ])]))]))).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    assert_eq!(phone.read_u8().await.unwrap(), 1);
+    phone.write_u16(960).await.unwrap();
+    phone.write_all(&123i16.to_le_bytes().repeat(480)).await.unwrap();
+    phone.write_u8(1).await.unwrap();
+    assert_eq!(phone.read_u16().await.unwrap(), crate::call_audio::STARTED_FRAME);
+    let (mut phone_out, mut phone_in) = phone.into_split();
+    let pump = tokio::spawn(async move {
+        phone_in.write_all(&123i16.to_le_bytes().repeat(24_000 * 4)).await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let control = fixture.controller.session.control.clone();
+    let pipeline = fixture.controller.session.params.pipeline.clone();
+    let feedback = tokio::spawn(async move { crate::airplay::run_feedback(&control, None, &pipeline).await });
+    for i in 0..3 {
+        let (request, _) = fixture.request("feedback").await;
+        fixture.ack(&request, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(100)), ("streamConnectionID", Value::int(id)), ("sr", Value::int(24_000)),
+            ("sampleTime", Value::int(i * 24_000)), ("timestampRawNs", Value::int((i + 1) * 1_000_000_000)),
+        ])]))]))).await;
+    }
+    let unexpected = tokio::time::timeout(Duration::from_millis(300), phone_out.read_u16()).await;
+    pump.abort();
+    feedback.abort();
+    assert!(unexpected.is_err(), "unsynchronized call must not send a handset output command: {unexpected:?}");
+    drop(phone_out);
+    let (teardown, _) = fixture.request("teardown:100").await;
+    fixture.ack(&teardown, None).await;
+    let (state, _) = fixture.request("modesChanged").await;
+    fixture.ack(&state, None).await;
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    fixture.stopped().await;
+}
+
+#[tokio::test]
+async fn telephony_bridges_authenticated_pcm_both_ways_and_restores_original_media() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut fixture = telephony_fixture().await;
+    let token = call_audio_token().await;
+    let (retired, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!crate::call_audio::offer(token + 1, 1, 48_000, retired));
+    fixture.controller.session.control.buffered_ownership.publish(false);
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 1, 48_000, offered.into_std().unwrap()));
+    assert!(tokio::time::timeout(Duration::from_millis(30), fixture.peer.read_u8()).await.is_err());
+    fixture.controller.session.control.buffered_ownership.publish(true);
+    let (pause, _) = fixture.request("teardown:100").await;
+    fixture.ack(&pause, None).await;
+    let (first, body) = fixture.request("setup:100:telephony").await;
+    let row = &body.get("streams").unwrap().as_array().unwrap()[0];
+    let offered_port = row.get("dataPort").and_then(Value::as_int);
+    assert_eq!(row.get("audioFormat").and_then(Value::as_int), Some(1 << 6));
+    assert!(row.get("controlPort").is_some());
+    fixture.reject(&first, 451).await;
+    let (no_control, body) = fixture.request("setup:100:telephony").await;
+    let row = &body.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.get("audioFormat").and_then(Value::as_int), Some(1 << 6));
+    assert_eq!(row.get("dataPort").and_then(Value::as_int), offered_port);
+    assert!(row.get("controlPort").is_none());
+    assert_eq!(row.get("ct").and_then(Value::as_int), Some(1));
+    assert_eq!(row.get("sr").and_then(Value::as_int), Some(24_000));
+    assert_eq!(row.get("spf").and_then(Value::as_int), Some(480));
+    fixture.reject(&no_control, 451).await;
+    let (compact, body) = fixture.request("setup:100:telephony").await;
+    let row = &body.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(row.get("audioFormat").and_then(Value::as_int), Some(1 << 6));
+    assert_eq!(row.get("dataPort").and_then(Value::as_int), offered_port);
+    assert!(row.get("streamConnectionID").and_then(Value::as_int).is_some_and(|id| id > 0));
+    assert_eq!(row.get("input").and_then(Value::as_bool), Some(true));
+    for field in ["controlPort", "ct", "sr", "spf", "supportsRTPPacketRedundancy"] {
+        assert!(row.get(field).is_none(), "compact retry sent {field}");
+    }
+    fixture.reject(&compact, 461).await;
+    let (setup, body) = fixture.request("setup:100:telephony").await;
+    let row = &body.get("streams").unwrap().as_array().unwrap()[0];
+    let id = row.get("streamConnectionID").unwrap().as_int().unwrap();
+    let microphone_port = row.get("dataPort").unwrap().as_int().unwrap() as u16;
+    assert_eq!(row.get("audioFormat").and_then(Value::as_int), Some(1 << 4));
+    assert_eq!(row.get("input").and_then(Value::as_bool), Some(true));
+    assert_eq!(row.get("dataPort").and_then(Value::as_int), offered_port);
+    assert_eq!(row.get("ct").and_then(Value::as_int), Some(1));
+    assert_eq!(row.get("sr").and_then(Value::as_int), Some(16_000));
+    assert_eq!(row.get("spf").and_then(Value::as_int), Some(320));
+    assert!(row.get("controlPort").is_none());
+    fixture.setup_reply(&setup, &body).await;
+    let (state, body) = fixture.request("modesChanged").await;
+    assert_eq!(body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[1]
+        .get("entity").and_then(Value::as_int), Some(1));
+    fixture.ack(&state, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u8()).await.unwrap().unwrap(), 1);
+    phone.write_u16(1920).await.unwrap();
+    phone.write_all(&123i16.to_le_bytes().repeat(960)).await.unwrap();
+    let mut packet = [0; 2048];
+    assert!(tokio::time::timeout(Duration::from_millis(30), fixture.data.recv(&mut packet)).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    phone.write_u8(1).await.unwrap();
+    let len = tokio::time::timeout(Duration::from_secs(1), fixture.data.recv(&mut packet)).await.unwrap().unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u16()).await.unwrap().unwrap(),
+        crate::call_audio::STARTED_FRAME);
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    let nonce = u64::from_le_bytes(packet[len - 8..len].try_into().unwrap());
+    let payload = crate::crypto::chacha_open(&crate::airplay::stream_key(&[9; 32], id as u64),
+        &crate::crypto::nonce64(nonce), &packet[12..len - 8], &packet[4..12]).unwrap();
+    assert_eq!(payload, 123i16.to_be_bytes().repeat(320));
+    let mut sync = [0; 20];
+    let (sync_len, sync_source) = tokio::time::timeout(Duration::from_millis(250), fixture.sync.recv_from(&mut sync)).await.unwrap().unwrap();
+    assert_eq!(sync_len, 20);
+    assert_eq!(sync[1], 0xd4);
+    assert_eq!(u32::from_be_bytes(sync[16..20].try_into().unwrap()), 320);
+    let mut sr = [0; 128];
+    let (sr_len, sr_source) = tokio::time::timeout(Duration::from_millis(250), fixture.sync.recv_from(&mut sr)).await.unwrap().unwrap();
+    assert_eq!(sr_source, sync_source);
+    assert_eq!(sr_len, 60);
+    assert_eq!(&sr[..4], &[0x80, 200, 0, 6]);
+    let lsr = u32::from_be_bytes(sr[10..14].try_into().unwrap());
+    assert_ne!(lsr, 0);
+
+    for _ in 0..6 {
+        phone.write_all(&123i16.to_le_bytes().repeat(960)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(500), fixture.data.recv(&mut packet)).await.unwrap().unwrap() > 36);
+        // Pause only for the deliberate idle jump, not while waiting on a real UDP socket.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+    }
+
+    let input_key = crate::mic_probe::input_key(&[9;32], id as u64);
+    let microphone_packet = |sequence: u8, nonce| {
+        let mut packet = vec![0x80, 100, 0, sequence, 0, 0, 0, sequence, 0, 0, 0, 1];
+        let mut encrypted = crate::crypto::chacha_seal(&input_key, &crate::crypto::nonce64(nonce),
+            &(-321i16).to_be_bytes().repeat(320), &packet[4..12]);
+        packet.append(&mut encrypted);
+        packet.extend_from_slice(&nonce.to_le_bytes());
+        packet
+    };
+    let packet = microphone_packet(100, 1);
+    let mut invalid = packet.clone();
+    invalid[12] ^= 1;
+    fixture.data.send_to(&invalid, ("127.0.0.1", microphone_port)).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    fixture.data.send_to(&packet, ("127.0.0.1", microphone_port)).await.unwrap();
+    let mut pcm = vec![0; 1916];
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u16()).await.unwrap().unwrap(), 1916);
+    tokio::time::timeout(Duration::from_secs(1), phone.read_exact(&mut pcm)).await.unwrap().unwrap();
+    assert_eq!(pcm, (-321i16).to_le_bytes().repeat(958));
+
+    let mut speaker_packet = [0; 2048];
+    // Local writes and authenticated microphone packets alone cannot mute the phone.
+    phone.write_all(&123i16.to_le_bytes().repeat(6 * 960)).await.unwrap();
+    for _ in 0..6 {
+        assert!(tokio::time::timeout(Duration::from_millis(500), fixture.data.recv(&mut speaker_packet)).await.unwrap().unwrap() > 36);
+    }
+    fixture.data.send_to(&microphone_packet(101, 2), ("127.0.0.1", microphone_port)).await.unwrap();
+    let count = tokio::time::timeout(Duration::from_secs(1), phone.read_u16()).await.unwrap().unwrap() as usize;
+    assert!(count > 0);
+    let mut next_pcm = vec![0; count];
+    tokio::time::timeout(Duration::from_secs(1), phone.read_exact(&mut next_pcm)).await.unwrap().unwrap();
+
+    // The control port, RTP source, and received sequence must all match this offer.
+    let mut report = [0u8; 32];
+    report[..4].copy_from_slice(&[0x81, 201, 0, 7]);
+    report[8..12].copy_from_slice(&speaker_packet[8..12]);
+    let sent_sequence = u16::from_be_bytes(speaker_packet[2..4].try_into().unwrap());
+    report[24..28].copy_from_slice(&lsr.to_be_bytes());
+    report[18..20].copy_from_slice(&sent_sequence.wrapping_add(100).to_be_bytes());
+    fixture.sync.send_to(&report, sync_source).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    report[18..20].copy_from_slice(&sent_sequence.to_be_bytes());
+    fixture.data.send_to(&report, sync_source).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    report[24..28].copy_from_slice(&lsr.wrapping_sub(1).to_be_bytes());
+    fixture.sync.send_to(&report, sync_source).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    report[24..28].copy_from_slice(&lsr.to_be_bytes());
+    fixture.sync.send_to(&report, sync_source).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    let mut accepted_receipt = None;
+    for _ in 0..9 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        phone.write_all(&123i16.to_le_bytes().repeat(960)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(500), fixture.data.recv(&mut speaker_packet)).await.unwrap().unwrap() > 36);
+        report[18..20].copy_from_slice(&speaker_packet[2..4]);
+        fixture.sync.send_to(&report, sync_source).await.unwrap();
+        // Stop on the first qualification so later valid reports cannot queue extra frames.
+        if let Ok(first_byte) = tokio::time::timeout(Duration::from_millis(50), phone.read_u8()).await {
+            let second_byte = tokio::time::timeout(Duration::from_secs(1), phone.read_u8()).await.unwrap().unwrap();
+            accepted_receipt = Some(u16::from_be_bytes([first_byte.unwrap(), second_byte]));
+            break;
+        }
+    }
+    assert_eq!(accepted_receipt, Some(crate::call_audio::OUTPUT_RECEIPT_FRAME));
+    let deadline = tokio::time::timeout(Duration::from_secs(1), phone.read_u64()).await.unwrap().unwrap();
+    assert!(deadline > crate::timing::monotonic_nanos() / 1_000_000);
+    fixture.sync.send_to(&report, sync_source).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+
+    for _ in 0..4 {
+        phone.write_all(&123i16.to_le_bytes().repeat(960)).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(500), fixture.data.recv(&mut speaker_packet)).await.unwrap().unwrap() > 36);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+    }
+    let restarted_microphone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    restarted_microphone.send_to(&packet, ("127.0.0.1", microphone_port)).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(30), phone.read_u8()).await.is_err());
+    restarted_microphone.send_to(&microphone_packet(1, 3), ("127.0.0.1", microphone_port)).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u16()).await.unwrap().unwrap(), 1916);
+    tokio::time::timeout(Duration::from_secs(1), phone.read_exact(&mut pcm)).await.unwrap().unwrap();
+    assert_eq!(pcm, (-321i16).to_le_bytes().repeat(958));
+    fixture.controller.session.control.buffered_ownership.publish(false);
+    fixture.controller.session.control.buffered_ownership.publish(true);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), phone.read_u8()).await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof);
+
+    let (teardown, body) = fixture.request("teardown:100").await;
+    assert!(!crate::call_audio::take_retry(token, 1));
+    assert_eq!(body.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").and_then(Value::as_int), Some(id));
+    let set_receiver_main_audio = |fixture: &Fixture, takes: bool| {
+        let session = &fixture.controller.session;
+        let mut fields = vec![("resourceID", Value::int(2)), ("transferType", Value::int(if takes { 1 } else { 2 }))];
+        if takes {
+            fields.extend([("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)), ("borrowConstraint", Value::int(100))]);
+        }
+        let command = Value::dict(vec![("type", Value::str("changeModes")), ("params",
+            Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))]))]);
+        let mut modes = session.resource.modes.lock();
+        modes.response(&command, &session.receiver_audio_generation).unwrap();
+        assert_eq!(modes.audio_owned(), !takes);
+        session.control.buffered_ownership.publish_with_gate(&session.resource.owned, modes.audio_owned());
+    };
+    set_receiver_main_audio(&fixture, true);
+    fixture.ack(&teardown, None).await;
+    let (idle, body) = fixture.request("modesChanged").await;
+    assert_eq!(body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[1]
+        .get("entity").and_then(Value::as_int), Some(0));
+    fixture.ack(&idle, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), fixture.peer.read_u8()).await.is_err(),
+        "a receiver Take must leave control open and defer main media SETUP until the grant returns");
+    // Keep the car's permanent grant. A speech reply can still borrow it temporarily.
+    fixture.source(Kind::Speech);
+    let (borrow, _) = fixture.request("modesChanged").await;
+    fixture.ack(&borrow, None).await;
+    let (speech, body) = fixture.request("setup:100:speechRecognition").await;
+    fixture.setup_reply(&speech, &body).await;
+    fixture.opus_packet(100).await;
+    let (end_speech, _) = fixture.request("teardown:100").await;
+    fixture.ack(&end_speech, None).await;
+    let (unborrow, _) = fixture.request("modesChanged").await;
+    fixture.ack(&unborrow, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), fixture.peer.read_u8()).await.is_err(),
+        "ending borrowed speech must not restore main media before the car returns it");
+    set_receiver_main_audio(&fixture, false);
+    let (interrupted, _) = fixture.request("setup:100:media").await;
+    fixture.controller.session.control.buffered_ownership.publish(false);
+    fixture.reject(&interrupted, 403).await;
+    assert!(tokio::time::timeout(Duration::from_millis(150), fixture.peer.read_u8()).await.is_err(),
+        "a Take while media SETUP is in flight must defer its retry until the grant returns");
+    fixture.controller.session.control.buffered_ownership.publish(true);
+    let (restore, body) = fixture.request("setup:100:media").await;
+    fixture.setup_reply(&restore, &body).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), fixture.commands.recv()).await.unwrap(), Some("pause"));
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), fixture.commands.recv()).await.unwrap(), Some("install"));
+    assert!(!crate::call_audio::take_retry(token, 2));
+    assert!(crate::call_audio::take_retry(token, 1));
+    assert!(!crate::call_audio::take_retry(token, 1));
+    fixture.stopped().await;
+    assert!(!crate::call_audio::armed(token));
+}
+
+#[tokio::test]
+async fn shared_main_microphone_requires_an_explicit_start_and_restores_media_after_acknowledged_cleanup() {
+    shared_microphone_handoff(SharedSetup::Audio).await;
+}
+
+#[tokio::test]
+async fn rejected_shared_microphone_transport_restores_media_without_tearing_down_a_missing_stream() {
+    for status in [400, 451, 461] {
+        shared_microphone_handoff(SharedSetup::Rejected(status)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_shared_microphone_setup_waits_for_the_transaction_before_teardown() {
+    shared_microphone_handoff(SharedSetup::Cancelled).await;
+}
+
+#[tokio::test]
+async fn diplay_shared_microphone_latches_the_first_authenticated_uplink_port() {
+    shared_microphone_handoff(SharedSetup::DiPlay).await;
+}
+
+#[tokio::test]
+async fn shared_microphone_start_waits_for_an_existing_media_transition() {
+    shared_microphone_handoff(SharedSetup::Busy).await;
+}
+
+#[tokio::test]
+async fn shared_microphone_recovers_after_lost_ack_and_matching_stream_absent() {
+    shared_microphone_handoff(SharedSetup::Absent).await;
+}
+
+#[tokio::test]
+async fn shared_microphone_exhausts_cleanup_when_absence_is_not_scoped() {
+    shared_microphone_handoff(SharedSetup::Unknown).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedSetup { Audio, Rejected(u16), Cancelled, DiPlay, Busy, Absent, Unknown }
+
+fn shared_input_absent(id: i64) -> Value {
+    Value::dict(vec![("status", Value::int(-6727)), ("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(100)), ("streamConnectionID", Value::int(id)), ("status", Value::int(-6727)),
+    ])]))])
+}
+
+async fn shared_microphone_handoff(outcome: SharedSetup) {
+    let probe = Arc::new(crate::mic_probe::ProbeControl::for_carwith());
+    let mut f = Fixture::with_config(|params, info| {
+        params.microphone_probe = Some(probe.clone());
+        params.pipeline.lock().main_audio_stream_type = Some(100);
+        let Value::Dict(fields) = info else { panic!("/info dictionary"); };
+        if outcome == SharedSetup::DiPlay { fields.push((Value::str("model"), Value::str("DiPlay"))); }
+        let (_, Value::Array(formats)) = fields.iter_mut().find(|(key, _)| key.as_str() == Some("audioFormats")).unwrap() else { panic!("audioFormats array"); };
+        formats.push(Value::dict(vec![
+            ("type", Value::int(100)), ("audioType", Value::str("speechRecognition")),
+            ("audioInputFormats", Value::int(16)), ("audioOutputFormats", Value::int(16)),
+        ]));
+    }).await;
+    let sink = probe.carwith.as_ref().unwrap();
+    let mut byte = [0];
+    assert!(tokio::time::timeout(Duration::from_millis(30), f.peer.read(&mut byte)).await.is_err());
+    let transition = if outcome == SharedSetup::Busy {
+        Some(f.controller.stop.main_transition.clone().lock_owned().await)
+    } else { None };
+    probe.request(true);
+    if transition.is_some() {
+        assert!(tokio::time::timeout(Duration::from_millis(50), f.peer.read(&mut byte)).await.is_err());
+    }
+    drop(transition);
+    let (m, modes) = f.request("modesChanged").await;
+    let app = &modes.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[0];
+    assert_eq!(app.get("speechMode").and_then(Value::as_int), Some(2));
+    f.ack(&m, None).await;
+    let (m, _) = f.request("teardown:100").await;
+    assert_eq!(f.commands.try_recv().unwrap(), "pause");
+    f.ack(&m, None).await;
+    let (m, setup) = f.request("setup:100:speechRecognition").await;
+    let stream = &setup.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(stream.get("input").and_then(Value::as_bool), Some(true));
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(16));
+    let id = stream.get("streamConnectionID").and_then(Value::as_int).unwrap();
+    let port = stream.get("dataPort").and_then(Value::as_int).unwrap() as u16;
+    if let SharedSetup::Rejected(status) = outcome {
+        f.reject(&m, status).await;
+    } else {
+        if matches!(outcome, SharedSetup::Cancelled | SharedSetup::Busy | SharedSetup::Absent | SharedSetup::Unknown) {
+            probe.request(false);
+            assert!(tokio::time::timeout(Duration::from_millis(30), f.peer.read(&mut byte)).await.is_err());
+        }
+        f.setup_reply(&m, &setup).await;
+    }
+
+    if matches!(outcome, SharedSetup::Audio | SharedSetup::DiPlay) {
+    let key = crate::mic_probe::input_key(&[9; 32], id as u64);
+    let packet = |kind, sequence: u8, key: &[u8;32]| {
+        let mut wire = vec![0x80, kind, 0, sequence, 0, 0, 0, 0, 0, 0, 0, 0];
+        let payload = 1234i16.to_be_bytes().repeat(512);
+        wire.extend(crate::crypto::chacha_seal(key, &crate::crypto::nonce64(u64::from(sequence)), &payload, &[0;8]));
+        wire.extend(u64::from(sequence).to_le_bytes());
+        wire
+    };
+    let address = ("127.0.0.1", port);
+    if outcome == SharedSetup::Audio {
+        f.sync.send_to(&packet(100, 1, &key), address).await.unwrap(); // Wrong sender port.
+    }
+    f.data.send_to(&packet(107, 1, &key), address).await.unwrap();
+    f.data.send_to(&packet(100, 1, &[0; 32]), address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(sink.queued_bytes(), 0);
+    let uplink = if outcome == SharedSetup::DiPlay { &f.sync } else { &f.data };
+    uplink.send_to(&packet(100, 1, &key), address).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while sink.queued_bytes() == 0 { tokio::time::sleep(Duration::from_millis(2)).await; }
+    }).await.unwrap();
+    assert_eq!(sink.queued_bytes(), 1024);
+    if outcome == SharedSetup::DiPlay {
+        f.data.send_to(&packet(100, 2, &key), address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(sink.queued_bytes(), 1024, "an established sender cannot migrate to another port");
+    }
+
+    probe.request(false);
+    assert_eq!(sink.queued_bytes(), 0);
+    if outcome == SharedSetup::Audio {
+    f.input.init(Kind::Speech, 48000, 2);
+    let mut reply = 4000i16.to_le_bytes().repeat(9_600);
+    reply.extend(2000i16.to_le_bytes().repeat(57_600));
+    assert_eq!(f.input.push(Kind::Speech, 48000, 2, &reply), super::Route::Independent);
+    f.input.stop(Kind::Speech);
+    assert_eq!(f.input.lanes[0].lock().samples.front(), Some(&4000), "preserve the start of the queued assistant reply");
+    for _ in 0..2 {
+        let (m, cleanup) = f.request("teardown:100").await;
+        let rows = cleanup.get("streams").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("streamConnectionID").and_then(Value::as_int), Some(id));
+        assert!(f.commands.try_recv().is_err());
+        f.reject(&m, 500).await;
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(150), f.peer.read(&mut byte)).await.is_err());
+    assert!(f.input.independent(Kind::Speech), "assistant reply must wait for the microphone teardown ACK");
+    f.input.media_restart();
+    }
+    }
+    if matches!(outcome, SharedSetup::Absent | SharedSetup::Unknown) {
+        let _lost_ack = f.request("teardown:100").await;
+        let (m, _) = f.request("teardown:100").await;
+        if outcome == SharedSetup::Unknown {
+            f.reject(&m, 454).await;
+            let (r, _) = f.request("teardown:100").await;
+            f.ack(&r, Some(shared_input_absent(id + 1))).await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !f.controller.session.control.is_closed() { tokio::time::sleep(Duration::from_millis(2)).await; }
+            }).await.expect("unresolved stream cleanup must end the old control channel");
+            assert!(f.commands.try_recv().is_err(), "never reopen the main stream over an unverified slot");
+            return;
+        }
+        f.ack(&m, Some(shared_input_absent(id))).await;
+    }
+    if !matches!(outcome, SharedSetup::Rejected(_) | SharedSetup::Absent) {
+        let (m, cleanup) = f.request("teardown:100").await;
+        assert_eq!(cleanup.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").and_then(Value::as_int), Some(id));
+        f.ack(&m, None).await;
+    }
+    let (m, _) = f.request("modesChanged").await;
+    f.ack(&m, None).await;
+    let (m, restored) = f.request("setup:100:media").await;
+    let stream = &restored.get("streams").unwrap().as_array().unwrap()[0];
+    assert_ne!(stream.get("streamConnectionID").and_then(Value::as_int), Some(id));
+    assert_eq!(stream.get("input").and_then(Value::as_bool), Some(false));
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(1 << 15));
+    f.setup_reply(&m, &restored).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    if outcome == SharedSetup::Audio {
+        let (m, _) = f.request("modesChanged").await;
+        f.ack(&m, None).await;
+        let (m, _) = f.request("teardown:100").await;
+        assert_eq!(f.commands.try_recv().unwrap(), "pause");
+        f.ack(&m, None).await;
+        let (m, offer) = f.request("setup:100:speechRecognition").await;
+        f.setup_reply(&m, &offer).await;
+        f.opus_packet(100).await;
+        let (m, _) = f.request("teardown:100").await;
+        f.ack(&m, None).await;
+        let (m, _) = f.request("modesChanged").await;
+        f.ack(&m, None).await;
+        let (m, offer) = f.request("setup:100:media").await;
+        f.setup_reply(&m, &offer).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    }
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn id9_unborrow_only_switches_after_usable_setup_and_then_records() {
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |p, _| {
+        p.head_unit_profile = "bmw_id9".into();
+        p.pipeline.lock().main_audio_stream_type = Some(102);
+    }).await;
+    let control = f.controller.session.control.clone();
+    let trigger = |generation| {
+        control.audio_unborrow_generation.store(generation, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+    };
+    trigger(1);
+    let (setup, _) = f.request("setup:102:media").await;
+    f.reject(&setup, 400).await;
+    trigger(2);
+    let (setup, _) = f.request("setup:102:media").await;
+    assert!(f.commands.try_recv().is_err());
+    // The 200 allocated a stream but its unusable body must not cause a type-wide TEARDOWN.
+    f.ack(&setup, None).await;
+    trigger(3);
+    let (setup, offer) = f.request("setup:102:media").await;
+    assert!(f.commands.try_recv().is_err());
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    assert!(f.commands.try_recv().is_err());
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    trigger(3);
+    let mut bytes = [0; 64];
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read(&mut bytes)).await.is_err());
+}
+
+#[tokio::test]
+async fn call_media_restore_consumes_the_same_unborrow_as_realtime_rebuild() {
+    use std::sync::atomic::Ordering;
+    let mut f = id9_aac_fixture().await;
+    let control = f.controller.session.control.clone();
+    control.buffered_ownership.publish(false);
+    let session = f.controller.session.clone();
+    let stop = f.controller.stop.clone();
+    let (commands, mut installed) = mpsc::unbounded_channel();
+    let restore = tokio::spawn(async move {
+        let mut ownership = session.control.buffered_ownership.subscribe();
+        let transition = stop.main_transition.lock().await;
+        session.restore_media_after_call(&commands, &mut ownership, &stop, transition).await
+    });
+
+    control.audio_unborrow_generation.store(1, Ordering::Release);
+    control.buffered_ownership.publish(true);
+    let (setup, offer) = f.request("setup:102:media").await;
+    control.audio_unborrow_wake.notify_one();
+    f.setup_reply(&setup, &offer).await;
+    assert!(matches!(installed.recv().await, Some(MainCommand::Install(Some(_)))));
+    assert!(restore.await.unwrap());
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err(),
+        "the return used to restore media cannot also start a realtime rebuild");
+
+    control.audio_unborrow_generation.store(2, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    let (setup, _) = f.request("setup:102:media").await;
+    f.reject(&setup, 400).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn id9_rejected_or_timed_out_record_keeps_old_sender_and_ignores_late_200() {
+    let mut f = id9_aac_fixture().await;
+    let rejected = pending_id9_record(&mut f, 1).await;
+    f.reject(&rejected, 455).await;
+    let expired = pending_id9_record(&mut f, 2).await;
+    // The peer uses real TCP sockets. Let the actual RECORD deadline expire.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let fresh = pending_id9_record(&mut f, 3).await;
+    f.ack(&expired, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), f.commands.recv()).await.is_err());
+    f.ack(&fresh, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+}
+
+async fn id9_aac_fixture() -> Fixture {
+    Fixture::with_codec(AudioCodec::Aac, |p, info| {
+        p.head_unit_profile = "bmw_id9".into();
+        p.pipeline.lock().main_audio_stream_type = Some(102);
+        let Value::Dict(fields) = info else { panic!("fixture /info must be a dictionary"); };
+        fields.push((Value::str("audioLatencies"), Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("audioType", Value::str("media")),
+            ("outputLatencyMicros", Value::int(325_000)),
+        ])])));
+    }).await
+}
+
+async fn pending_id9_record(f: &mut Fixture, generation: u64) -> RtspMessage {
+    use std::sync::atomic::Ordering;
+    f.controller.session.control.audio_unborrow_generation.store(generation, Ordering::Release);
+    f.controller.session.control.audio_unborrow_wake.notify_one();
+    let (setup, offer) = f.request("setup:102:media").await;
+    let stream = &offer.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(stream.get("audioLatencyMs").and_then(Value::as_int), Some(325));
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    assert!(f.commands.try_recv().is_err());
+    record
+}
+
+#[tokio::test]
+async fn mgu103_retires_only_failed_aac_after_rejected_unborrow_setup() {
+    let (mut f, refusal) = mgu103_recovery_fixture().await;
+    reject_mgu103_aac_replacement(&mut f, 1).await;
+    refusal.send_replace(Some(std::time::Instant::now()));
+    let (cleanup, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+    assert!(tokio::time::timeout(Duration::from_millis(40), f.peer.read_u8()).await.is_err());
+    f.ack(&cleanup, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    assert!(f.commands.try_recv().is_err());
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_keeps_old_aac_without_a_port_refusal_from_this_return() {
+    let (mut f, refusal) = mgu103_recovery_fixture().await;
+    refusal.send_replace(Some(std::time::Instant::now() - Duration::from_secs(2)));
+    reject_mgu103_aac_replacement(&mut f, 1).await;
+    assert!(tokio::time::timeout(Duration::from_millis(1600), f.peer.read_u8()).await.is_err());
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_waits_for_cleanup_ack_before_reopening_even_on_a_new_return() {
+    let (mut f, refusal) = mgu103_recovery_fixture().await;
+    reject_mgu103_aac_replacement(&mut f, 1).await;
+    refusal.send_replace(Some(std::time::Instant::now()));
+    let stream_not_found = |kind| Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(kind)), ("status", Value::int(-6727)),
+    ])]))]);
+    let (cleanup, _) = f.request("teardown:102").await;
+    let id_not_found = Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(102)), ("streamConnectionID", Value::int(42)), ("status", Value::int(-6727)),
+    ])]))]);
+    f.ack(&cleanup, Some(id_not_found)).await;
+    let (cleanup, _) = f.request("teardown:102").await;
+    f.ack(&cleanup, Some(stream_not_found(103))).await;
+    assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+    assert!(tokio::time::timeout(Duration::from_millis(120), f.peer.read_u8()).await.is_err());
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(2, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    let (cleanup, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    f.ack(&cleanup, Some(stream_not_found(102))).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_cleans_failed_replacements_before_retry_and_after_exhaustion() {
+    let (mut f, refusal) = mgu103_recovery_fixture().await;
+    reject_mgu103_aac_replacement(&mut f, 1).await;
+    refusal.send_replace(Some(std::time::Instant::now()));
+    let (cleanup, _) = f.request("teardown:102").await;
+    f.ack(&cleanup, None).await;
+    for _ in 0..2 {
+        let (setup, offer) = f.request("setup:102:media").await;
+        f.setup_reply(&setup, &offer).await;
+        let (record, _) = f.request("record").await;
+        f.reject(&record, 455).await;
+        let (cleanup, body) = f.request("teardown:102").await;
+        assert_type102_teardown(&body);
+        f.ack(&cleanup, None).await;
+    }
+    assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+    assert!(tokio::time::timeout(Duration::from_millis(150), f.peer.read_u8()).await.is_err());
+    assert!(f.commands.try_recv().is_err());
+    assert!(f.controller.session.params.pipeline.lock().rejected_audio_recovery.unwrap().cleanup_stream.is_none());
+    f.input.media_restart();
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_releases_main_transition_between_network_steps() {
+    let (mut f, refusal) = mgu103_recovery_fixture().await;
+    reject_mgu103_aac_replacement(&mut f, 1).await;
+    refusal.send_replace(Some(std::time::Instant::now()));
+    let (cleanup, _) = f.request("teardown:102").await;
+    f.ack(&cleanup, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    let transition = f.controller.stop.main_transition.clone();
+    let mut waiting = Box::pin(transition.lock_owned());
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiting).await.is_err());
+    f.reject(&record, 455).await;
+    let guard = tokio::time::timeout(Duration::from_millis(500), waiting).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(40), f.peer.read_u8()).await.is_err());
+    drop(guard);
+    let (cleanup, _) = f.request("teardown:102").await;
+    f.ack(&cleanup, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_first_replacement_defers_cleanup_for_unusable_setup_and_failed_record() {
+    for generation in 1..=2 {
+        let (mut f, _) = mgu103_recovery_fixture().await;
+        let control = f.controller.session.control.clone();
+        control.audio_unborrow_generation.store(generation, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+        let (setup, offer) = f.request("setup:102:media").await;
+        let id = offer.get("streams").unwrap().as_array().unwrap()[0].get("streamConnectionID").unwrap().as_int();
+        if generation == 1 {
+            f.ack(&setup, Some(Value::dict(vec![]))).await;
+        } else {
+            f.setup_reply(&setup, &offer).await;
+            let (record, _) = f.request("record").await;
+            f.reject(&record, 455).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(180), f.peer.read_u8()).await.is_err());
+        assert!(f.commands.try_recv().is_err(), "the old sender must stay installed");
+        let pending = f.controller.session.params.pipeline.lock().pending_aac_replacement.unwrap();
+        assert_eq!(pending.stream, id.unwrap());
+        pause_mgu103_media(&mut f).await;
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn mgu103_first_replacement_yields_between_setup_and_record() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(1, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    let (setup, offer) = f.request("setup:102:media").await;
+    let transition = f.controller.stop.main_transition.clone();
+    let mut waiting = Box::pin(transition.lock_owned());
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiting).await.is_err());
+    f.setup_reply(&setup, &offer).await;
+    let guard = tokio::time::timeout(Duration::from_millis(500), waiting).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(40), f.peer.read_u8()).await.is_err());
+    drop(guard);
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    let new_id = offer.get("streams").unwrap().as_array().unwrap()[0]
+        .get("streamConnectionID").and_then(Value::as_int).unwrap();
+    assert_ne!(new_id, 42);
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    f.input.media_stopped();
+    let (teardown, body) = f.request("teardown:102").await;
+    assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+    assert_type102_teardown(&body);
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(200), f.peer.read_u8()).await.is_err());
+    f.input.media_restart();
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_playback_or_resource_return_pauses_and_clears_pending_type102_before_setup() {
+    for returned in [false, true] {
+        let (mut f, _) = mgu103_recovery_fixture().await;
+        let control = f.controller.session.control.clone();
+        control.audio_unborrow_generation.store(1, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+        let (setup, _) = f.request("setup:102:media").await;
+        f.ack(&setup, Some(Value::dict(vec![]))).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+        if returned {
+            control.audio_unborrow_generation.store(2, Ordering::Release);
+            control.audio_unborrow_wake.notify_one();
+        } else {
+            f.input.media_restart();
+        }
+        let (teardown, body) = f.request("teardown:102").await;
+        assert_eq!(f.commands.try_recv().unwrap(), "retire rejected");
+        assert_type102_teardown(&body);
+        f.ack(&teardown, None).await;
+        let (setup, offer) = f.request("setup:102:media").await;
+        f.setup_reply(&setup, &offer).await;
+        let (record, _) = f.request("record").await;
+        f.ack(&record, None).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+        f.stopped().await;
+    }
+}
+
+fn assert_type102_teardown(body: &Value) {
+    let streams = body.get("streams").unwrap().as_array().unwrap();
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].get("type").and_then(Value::as_int), Some(102));
+    assert!(streams[0].get("streamConnectionID").is_none());
+}
+
+#[tokio::test]
+async fn mgu103_replays_one_return_after_playback_resumes() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    f.input.observe_phone_playback(false, std::time::Instant::now());
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(1, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    f.input.observe_phone_playback(true, std::time::Instant::now());
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(f.commands.recv().await, Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_ordinary_aac_pause_requires_type_ack_before_media_restore() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    let session = f.controller.session.clone();
+    session.params.pipeline.lock().observe_main_sender(None);
+    let task = tokio::spawn(async move {
+        session.retire_media().await.expect_err("single-stream reply cannot confirm type cleanup");
+        session.negotiate_media_restore(AudioCodec::Aac, 1).await
+    });
+    let (teardown, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    let single = Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+        ("type", Value::int(102)), ("streamConnectionID", Value::int(42)), ("status", Value::int(0)),
+    ])]))]);
+    f.ack(&teardown, Some(single)).await;
+    let (teardown, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    f.ack(&teardown, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    assert!(task.await.unwrap().is_some());
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_recovers_after_grant_even_when_playback_timestamp_is_already_newer() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(1, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    let (setup, _) = f.request("setup:102:media").await;
+    f.ack(&setup, Some(Value::dict(vec![]))).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    let older_play = std::time::Instant::now();
+    f.input.observe_phone_playback(true, std::time::Instant::now());
+    f.input.retry_rejected_media_on_playback_at(older_play);
+    f.input.media_granted();
+    let (cleanup, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    f.ack(&cleanup, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    f.ack(&record, None).await;
+    assert_eq!(f.commands.recv().await, Some("retire rejected"));
+    assert_eq!(f.commands.recv().await, Some("replace"));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu103_unusable_setup_preserves_the_reported_id_until_pause() {
+    for (generation, reported, status) in [(1, Some(999), 0), (2, Some(42), 0), (3, None, -6700)] {
+        let (mut f, _) = mgu103_recovery_fixture().await;
+        let control = f.controller.session.control.clone();
+        control.audio_unborrow_generation.store(generation, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+        let (setup, offer) = f.request("setup:102:media").await;
+        let offered = offer.get("streams").unwrap().as_array().unwrap()[0]
+            .get("streamConnectionID").unwrap().as_int().unwrap();
+        let reply = Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("streamConnectionID", Value::int(reported.unwrap_or(offered))),
+            ("status", Value::int(status)), ("dataPort", Value::int(i64::from(f.data.local_addr().unwrap().port()))),
+        ])]))]);
+        f.ack(&setup, Some(reply)).await;
+        assert_ne!(offered, 42);
+        assert!(tokio::time::timeout(Duration::from_millis(180), f.peer.read_u8()).await.is_err());
+        assert!(f.commands.try_recv().is_err());
+        let pending = f.controller.session.params.pipeline.lock().pending_aac_replacement.unwrap();
+        assert_eq!(pending.stream, reported.filter(|id| *id != 42).unwrap_or(offered));
+        pause_mgu103_media(&mut f).await;
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn mgu103_teardown_entry_refuses_active_and_displaced_ids_before_pause() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    let session = f.controller.session.clone();
+    for stream in [42, 999] {
+        let request = session.teardown_paused_aac(Some(stream));
+        tokio::select! {
+            result = request => assert!(result.is_err()),
+            _ = f.peer.read_u8() => panic!("type102 TEARDOWN sent while main audio was active"),
+        }
+    }
+    f.stopped().await;
+}
+
+async fn pause_mgu103_media(f: &mut Fixture) {
+    let session = f.controller.session.clone();
+    let stop = f.controller.stop.clone();
+    let (commands, mut pump) = mpsc::unbounded_channel();
+    let paused_session = session.clone();
+    let task = tokio::spawn(async move {
+        let _transition = stop.main_transition.lock().await;
+        paused_session.pause_main(&commands, &mut super::Cleanup::default(), false).await
+    });
+    let Some(MainCommand::Pause { reply, .. }) = pump.recv().await else { panic!("expected pause") };
+    session.params.pipeline.lock().observe_main_sender(None);
+    reply.send(None).ok().unwrap();
+    let (teardown, body) = f.request("teardown:102").await;
+    assert_type102_teardown(&body);
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(400), task).await.unwrap().unwrap().is_ok());
+    assert!(tokio::time::timeout(Duration::from_millis(80), f.peer.read_u8()).await.is_err());
+}
+
+#[tokio::test]
+async fn mgu103_takeover_retries_failed_type_cleanup_while_paused() {
+    let (mut f, _) = mgu103_recovery_fixture().await;
+    let session = f.controller.session.clone();
+    let old = session.params.pipeline.lock().main_audio_feedback.as_ref().unwrap().target;
+    session.params.pipeline.lock().rejected_audio_recovery = Some(crate::pipeline::RejectedAudioRecovery {
+        retired: old, cleanup_stream: Some(123),
+    });
+    let (commands, mut pump) = mpsc::unbounded_channel();
+    let stop = f.controller.stop.clone();
+    let peer_session = session.clone();
+    let task = tokio::spawn(async move {
+        let _transition = stop.main_transition.lock().await;
+        let mut cleanup = super::Cleanup::default();
+        assert!(peer_session.pause_main(&commands, &mut cleanup, false).await.is_err());
+        cleanup.retire_pending_media(&peer_session).await
+    });
+    let Some(MainCommand::Pause { reply, .. }) = pump.recv().await else { panic!("expected pause") };
+    session.params.pipeline.lock().observe_main_sender(None);
+    reply.send(None).ok().unwrap();
+    for rejected in [true, false] {
+        let (teardown, body) = f.request("teardown:102").await;
+        assert_type102_teardown(&body);
+        let mut stream = vec![("type", Value::int(102)), ("status", Value::int(0))];
+        if rejected { stream.push(("streamConnectionID", Value::int(123))); }
+        let response = Value::dict(vec![("streams", Value::array(vec![Value::dict(stream)]))]);
+        f.ack(&teardown, Some(response)).await;
+    }
+    task.await.unwrap().expect("type-level cleanup must succeed after the ID-only reply");
+    f.stopped().await;
+}
+
+async fn mgu103_recovery_fixture() -> (Fixture, tokio::sync::watch::Sender<Option<std::time::Instant>>) {
+    let f = Fixture::with_codec(AudioCodec::Aac, |p, info| {
+        let Value::Dict(fields) = info else { panic!("fixture /info must be a dictionary"); };
+        fields.push((Value::str("model"), Value::str("MGU-103-F")));
+        p.pipeline.lock().main_audio_stream_type = Some(102);
+    }).await;
+    let (refusal, observations) = tokio::sync::watch::channel(None);
+    f.controller.session.params.pipeline.lock().main_audio_feedback = Some(crate::audio_diagnostics::FeedbackSource {
+        target: crate::audio_diagnostics::ClockTarget {
+            rtsp: f.controller.session.control.trace_id(), stream_id: 42, stream_type: 102, rate: 48_000,
+        },
+        high_accuracy: false, position: std::sync::Weak::new(), port_refusal: Some(observations),
+    });
+    (f, refusal)
+}
+
+async fn reject_mgu103_aac_replacement(f: &mut Fixture, generation: u64) {
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(generation, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    // Advertised timestamp accuracy and its compatibility retry both fail.
+    for _ in 0..2 {
+        let (setup, _) = f.request("setup:102:media").await;
+        f.reject(&setup, 400).await;
+    }
+}
+
+#[tokio::test]
+async fn non_id9_profiles_rebuild_realtime_audio_unless_receiver_uses_single_record() {
+    use std::sync::atomic::Ordering;
+    use AudioCodec::{Aac, Aac441};
+    for (profile, model, manufacturer, codec, can_rebuild) in [
+        ("bmw_id6", Some("F35-NBTEvo-0716"), Some("BMW"), Aac441, false),
+        ("bmw_id6", None, None, Aac, false),
+        ("bmw_id85", Some("MGU-55"), None, Aac, true),
+        ("mercedes_mbux", Some("MB_E-P-4"), None, Aac, false),
+        ("mercedes_mbux", Some("MB_D-PP-4"), None, Aac, false),
+        ("mercedes_mbux", Some("Future model"), None, Aac, false),
+        ("mercedes_mbux", None, None, Aac, false),
+        ("auto", Some("MB_E-P-4"), None, Aac, false),
+        ("auto", None, Some("Mercedes-Benz"), Aac, false),
+        ("auto", Some("Other car"), None, Aac, true),
+    ] {
+        let mut f = Fixture::with_codec(codec, |p, info| {
+            p.head_unit_profile = profile.into();
+            p.nbt_audio_first = profile == "bmw_id6";
+            if let Value::Dict(fields) = info {
+                for (key, value) in [("model", model), ("manufacturer", manufacturer)] {
+                    if let Some(value) = value {
+                        fields.push((Value::str(key), Value::str(value)));
+                    }
+                }
+            }
+            p.pipeline.lock().main_audio_stream_type = Some(102);
+        }).await;
+        let control = f.controller.session.control.clone();
+        control.audio_unborrow_generation.store(1, Ordering::Release);
+        control.audio_unborrow_wake.notify_one();
+        if can_rebuild {
+            let (setup, offer) = f.request("setup:102:media").await;
+            f.setup_reply(&setup, &offer).await;
+            let (record, _) = f.request("record").await;
+            assert!(f.commands.try_recv().is_err());
+            f.ack(&record, None).await;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+        } else {
+            assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
+                "{profile} {model:?} must keep its existing {codec:?} stream on unborrow");
+            assert!(f.commands.try_recv().is_err());
+        }
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn speech_lease_supersedes_pending_media_record() {
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |p, _| {
+        p.head_unit_profile = "bmw_id85".into();
+        p.pipeline.lock().main_audio_stream_type = Some(102);
+    }).await;
+    let control = f.controller.session.control.clone();
+    control.audio_unborrow_generation.store(1, Ordering::Release);
+    control.audio_unborrow_wake.notify_one();
+    let (setup, offer) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &offer).await;
+    let (record, _) = f.request("record").await;
+    {
+        let mut modes = f.controller.session.resource.modes.lock();
+        let (speech, lease) = modes.speech_begin(false).unwrap();
+        assert!(modes.commit_aux(&speech));
+        let end = modes.speech_end(&lease).unwrap();
+        assert!(modes.commit_aux(&end));
+    }
+    f.ack(&record, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.commands.recv()).await.is_err());
+}
+
+#[tokio::test]
+async fn id9_take_then_return_discards_pending_record_even_when_phone_owns_audio_again() {
+    let mut f = id9_aac_fixture().await;
+    let old = pending_id9_record(&mut f, 1).await;
+    let session = &f.controller.session;
+    let mut modes = session.resource.modes.lock();
+    for transfer in [1, 2] {
+        let mut fields = vec![("resourceID", Value::int(2)), ("transferType", Value::int(transfer))];
+        if transfer == 1 {
+            fields.extend([("transferPriority", Value::int(500)), ("takeConstraint", Value::int(100)), ("borrowConstraint", Value::int(100))]);
+        }
+        let command = Value::dict(vec![("type", Value::str("changeModes")), ("params",
+            Value::dict(vec![("resources", Value::array(vec![Value::dict(fields)]))]))]);
+        modes.response(&command, &session.receiver_audio_generation).unwrap();
+        assert_eq!(modes.audio_owned(), transfer == 2);
+    }
+    drop(modes);
+    f.ack(&old, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), f.commands.recv()).await.is_err());
+    let fresh = pending_id9_record(&mut f, 2).await;
+    f.ack(&fresh, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("replace"));
+}
+
+#[tokio::test]
+async fn id9_same_address_reinvite_discards_old_record_even_with_matching_cseq() {
+    let mut old = id9_aac_fixture().await;
+    let old_record = pending_id9_record(&mut old, 1).await;
+    old.shutdown.request(false);
+    old.stopped().await;
+    let mut next = id9_aac_fixture().await;
+    let next_record = pending_id9_record(&mut next, 1).await;
+    assert_eq!(old_record.cseq(), next_record.cseq());
+    old.ack(&old_record, None).await;
+    assert!(old.commands.try_recv().is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(50), next.commands.recv()).await.is_err());
+    next.ack(&next_record, None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), next.commands.recv()).await.unwrap(), Some("replace"));
+}
+
+#[tokio::test]
+async fn buffered_failure_waiting_behind_media_restore_cannot_retire_the_restored_sender() {
+    let mut f = Fixture::with_codec(AudioCodec::BufferedAac, |_, _| {}).await;
+    let transition = f.controller.stop.main_transition.clone();
+    let restoring_media = transition.lock().await;
+    f.buffered_failure(1);
+    tokio::task::yield_now().await;
+
+    let pipeline = f.controller.session.params.pipeline.clone();
+    pipeline.lock().audio_ready = true;
+    f.input.clear_buffered_failure();
+    drop(restoring_media);
+    assert!(tokio::time::timeout(Duration::from_millis(80), f.peer.read_u8()).await.is_err(),
+        "an old sender failure must leave the restored type103 stream active");
+    assert!(pipeline.lock().audio_ready);
+
+    f.buffered_failure(2);
+    let (teardown, _) = f.request("teardown:103").await;
+    f.reject(&teardown, 500).await;
+    let (retry, _) = f.request("teardown:103").await;
+    f.reject(&retry, 500).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn failed_buffered_teardown_never_starts_a_second_main_stream() {
+    let mut f = Fixture::with_codec(AudioCodec::BufferedAac, |params, _| {
+        params.head_unit_profile = "bmw_id9".into();
+        params.audio_codec = "auto".into();
+    }).await;
+    f.buffered_failure(1);
+    let (teardown, _) = f.request("teardown:103").await;
+    f.reject(&teardown, 500).await;
+    let (retry, _) = f.request("teardown:103").await;
+    assert_ne!(teardown.cseq(), retry.cseq());
+    f.reject(&retry, 500).await;
+    assert!(tokio::time::timeout(Duration::from_millis(80), f.peer.read_u8()).await.is_err());
+    assert_eq!(f.controller.media_stream_type(), Some(103));
+    f.stopped().await;
+}
+
+#[cfg(target_os="android")]
+async fn mbux_buffered_fixture() -> Fixture {
+    let f = Fixture::with_codec(AudioCodec::BufferedAac, |p, info| {
+        p.head_unit_profile = "mercedes_mbux".into();
+        p.mbux_media_compat = true;
+        p.audio_codec = "auto".into();
+        *info = Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("audioType", Value::str("media")),
+            ("audioOutputFormats", Value::int(1 << 23)),
+        ])]))]);
+    }).await;
+    let control = &f.controller.session.control;
+    control.udp_media.set(110, true);
+    control.udp_media.set(103, true);
+    f
+}
+
+#[cfg(target_os="android")]
+#[tokio::test]
+async fn buffered_cleanup_timeout_requires_new_ack_before_102_and_preserves_active_screen() {
+    let mut f = mbux_buffered_fixture().await;
+    f.buffered_failure(1);
+    let (first, _) = f.request("teardown:103").await;
+    let (retry, _) = f.request("teardown:103").await;
+    assert_ne!(first.cseq(), retry.cseq());
+    f.ack(&first, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err());
+    assert!(f.controller.session.control.buffered_cleanup_pending.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(f.controller.media_stream_type(), Some(103));
+    f.ack(&retry, None).await;
+    let (setup, offer) = f.request("setup:102:media").await;
+    assert!(!f.media.borrow().idle(), "the screen remains an active media stream before 102 SETUP is acknowledged");
+    f.setup_reply(&setup, &offer).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err());
+    f.stopped().await;
+}
+
+#[cfg(target_os="android")]
+#[tokio::test]
+async fn buffered_cleanup_retry_reply_stays_on_its_session_during_same_address_reinvite() {
+    let mut old = mbux_buffered_fixture().await;
+    old.buffered_failure(1);
+    let (first, _) = old.request("teardown:103").await;
+    old.reject(&first, 500).await;
+    let (old_retry, _) = old.request("teardown:103").await;
+    old.shutdown.request(false);
+    old.ack(&old_retry, None).await;
+    old.stopped().await;
+    assert!(old.commands.try_recv().is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(60), old.peer.read_u8()).await.is_err());
+
+    let mut next = mbux_buffered_fixture().await;
+    next.buffered_failure(1);
+    let (first, _) = next.request("teardown:103").await;
+    next.reject(&first, 500).await;
+    let (next_retry, _) = next.request("teardown:103").await;
+    assert_eq!(old_retry.cseq(), next_retry.cseq());
+    old.ack(&old_retry, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(60), next.peer.read_u8()).await.is_err());
+    assert!(next.controller.session.control.buffered_cleanup_pending.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!next.media.borrow().idle());
+    next.ack(&next_retry, None).await;
+    let (setup, offer) = next.request("setup:102:media").await;
+    next.setup_reply(&setup, &offer).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), next.commands.recv()).await.unwrap(), Some("install"));
+    next.stopped().await;
+}
+
+#[cfg(target_os="android")]
+#[tokio::test]
+async fn failed_buffered_playback_recovers_only_main_audio_with_aac_102() {
+    let mut f = Fixture::with_codec(AudioCodec::BufferedAac, |params, info| {
+        params.head_unit_profile = "bmw_id9".into();
+        params.audio_codec = "auto".into();
+        *info = Value::dict(vec![("audioFormats", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(102)), ("audioType", Value::str("media")),
+            ("audioOutputFormats", Value::int(1 << 23)),
+        ])]))]);
+    }).await;
+    f.buffered_failure(1);
+    let (teardown, _) = f.request("teardown:103").await;
+    f.ack(&teardown, None).await;
+    let (setup, request) = f.request("setup:102:media").await;
+    f.setup_reply(&setup, &request).await;
+    assert_eq!(f.commands.recv().await, Some("install"));
+    assert_eq!(f.controller.media_stream_type(), Some(102));
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn failed_buffered_playback_uses_declared_pcm_when_no_aac_is_declared() {
+    let mut f = Fixture::with_codec(AudioCodec::BufferedAac, |params, _| {
+        params.audio_codec = "auto".into();
+    }).await;
+    f.buffered_failure(1);
+    let (teardown, _) = f.request("teardown:103").await;
+    assert!(f.commands.try_recv().is_err());
+    f.ack(&teardown, None).await;
+    let (setup, offer) = f.request("setup:100:media").await;
+    assert!(f.commands.try_recv().is_err());
+    f.setup_reply(&setup, &offer).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    assert_eq!(f.controller.media_stream_type(), Some(100));
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(), "fallback must not send another RECORD");
+    f.stopped().await;
+}
+
+#[cfg(target_os="android")]
+#[tokio::test]
+async fn failed_buffered_playback_tries_preferred_aac_then_accepts_untyped_pcm_for_detected_diplay() {
+    let media_format = |kind, bits| Value::dict(vec![
+        ("type", Value::int(kind)), ("audioType", Value::str("media")),
+        ("audioOutputFormats", Value::int(bits)),
+    ]);
+    let mut f = Fixture::with_codec(AudioCodec::BufferedAac, |params, info| {
+        params.audio_codec = "aac".into();
+        assert!(!params.desktop_receiver, "software receiver should be detected from /info only");
+        *info = Value::dict(vec![
+            ("name", Value::str("DiPlay")),
+            ("audioFormats", Value::array(vec![media_format(100, 1 << 15), media_format(102, 1 << 23)])),
+        ]);
+    }).await;
+    f.buffered_failure(1);
+    let (teardown, _) = f.request("teardown:103").await;
+    f.ack(&teardown, None).await;
+    let (aac, offer) = f.request("setup:102:media").await;
+    let stream = &offer.get("streams").unwrap().as_array().unwrap()[0];
+    let port = stream.get("controlPort").cloned();
+    f.reject(&aac, 400).await;
+    if let Some(port) = port {
+        assert_eq!(stream.get("supportsHighAccuracyTimestamps").and_then(Value::as_bool), Some(true));
+        let (retry, offer) = f.request("setup:102:media").await;
+        let stream = &offer.get("streams").unwrap().as_array().unwrap()[0];
+        assert_eq!(stream.get("controlPort"), Some(&port));
+        assert!(stream.get("supportsHighAccuracyTimestamps").is_none());
+        f.reject(&retry, 400).await;
+    }
+    let (pcm, offer) = f.request("setup:100:media").await;
+    f.setup_reply_with_type(&pcm, &offer, false).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), f.commands.recv()).await.unwrap(), Some("install"));
+    assert_eq!(f.controller.media_stream_type(), Some(100));
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(), "fallback must not send another RECORD");
+    f.stopped().await;
+}
+
+async fn speech_handoff(fail_first_restore:bool){
+    speech_handoff_fixture(Fixture::new().await, fail_first_restore, 1<<15).await;
+}
+async fn speech_handoff_fixture(mut f: Fixture, fail_first_restore:bool, media_format:i64){
+    let aac=media_format==1<<22 || media_format==1<<23;
+    let media_type=if aac {102}else{100};
+    let media_rate=if media_format==1<<11 || media_format==1<<22 {44100}else{48000};
+    let media_setup=format!("setup:{media_type}:media");
+    f.source(Kind::Speech);
+    let(m,v)=f.request("modesChanged").await;
+    let apps=v.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();assert_eq!(apps[0].get("speechMode").and_then(Value::as_int),Some(1));
+    f.ack(&m,None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("pause"));
+    let(m,_)=f.request(&format!("teardown:{media_type}")).await;f.ack(&m,None).await;
+    let(m,v)=f.request("setup:100:speechRecognition").await;f.setup_reply(&m,&v).await;
+    f.opus_packet(100).await;
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    let(m,v)=f.request("modesChanged").await;let apps=v.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();
+    assert_eq!(apps[0].get("entity").and_then(Value::as_int),Some(0));assert_eq!(apps[0].get("speechMode").and_then(Value::as_int),Some(-1));f.ack(&m,None).await;
+    if fail_first_restore {
+        let(m,_)=f.request(&media_setup).await;
+        f.peer.write_all(format!("RTSP/1.0 400 Rejected\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",m.cseq().unwrap()).as_bytes()).await.unwrap();
+    }
+    let(m,v)=f.request(&media_setup).await;
+    let stream=&v.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int),Some(media_format));
+    assert_eq!(stream.get("spf").and_then(Value::as_int),Some(if aac {1024}else{352}));
+    if aac {assert_eq!(stream.get("sr").and_then(Value::as_int),Some(media_rate));}
+    assert!(f.commands.try_recv().is_err(),"media install must wait for SETUP ACK");f.setup_reply(&m,&v).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("install"));
+    assert_eq!(f.installed_rate.load(std::sync::atomic::Ordering::Acquire),media_rate as u32);
+    assert!(!f.media.borrow().idle());
+    f.stopped().await;
+    let mut expected=vec!["modesChanged".to_owned(),format!("teardown:{media_type}"),"setup:100:speechRecognition".into(),"teardown:100".into(),"modesChanged".into(),media_setup.clone()];
+    if fail_first_restore {expected.push(media_setup);}
+    assert_eq!(f.order,expected);
+}
+#[tokio::test] async fn siri_main_stream_handoff_restores_pcm_only_after_speech_teardown_and_end_ack(){speech_handoff(false).await;}
+#[tokio::test] async fn rejected_first_media_restore_retries_without_installing_an_empty_sender(){speech_handoff(true).await;}
+
+fn speech_profile(p: &mut AirplayParams, profile: &str, carwith: bool) {
+    p.head_unit_profile=profile.into();
+    p.bmw_capabilities=profile.starts_with("bmw_");
+    p.id9_screen_bootstrap=profile=="bmw_id9";
+    p.nbt_audio_first=profile=="bmw_id6";
+    p.mbux_media_compat=profile=="mercedes_mbux";
+    p.desktop_receiver=profile=="desktop";
+    p.carwith_media_rate=carwith.then(||tokio::sync::watch::channel(None).1);
+}
+fn fixture_audio_formats(info: &mut Value) -> &mut Vec<Value> {
+    let Value::Dict(fields)=info else {panic!("fixture /info dictionary")};
+    let (_,Value::Array(rows))=fields.iter_mut().find(|(key,_)|key.as_str()==Some("audioFormats")).unwrap()
+        else {panic!("fixture audioFormats array")};
+    rows
+}
+
+#[tokio::test] async fn declared_speech_preserves_music_and_restores_both_rates_for_every_profile() {
+    for profile in ["bmw_id9","bmw_id6","mercedes_mbux","generic","desktop","remote"] {
+        for carwith in [false,true] {
+            for (codec,media_format) in [(AudioCodec::Pcm,1<<15),(AudioCodec::Pcm441,1<<11),
+                (AudioCodec::Aac,1<<23),(AudioCodec::Aac441,1<<22)] {
+                let f=Fixture::with_codec(codec, |p,info| {
+                    speech_profile(p,profile,carwith);
+                    let aac=media_format==1<<22 || media_format==1<<23;
+                    if aac {p.audio_codec="aac".into();}
+                    {
+                        let rows=fixture_audio_formats(info);
+                        rows.retain(|row|row.get("audioType").and_then(Value::as_str)!=Some("media"));
+                        rows.push(Value::dict(vec![("type",Value::int(if aac {102}else{100})),("audioType",Value::str("media")),("audioOutputFormats",Value::int(media_format))]));
+                    }
+                }).await;
+                // Also exercise a rejected first restore without another RECORD.
+                speech_handoff_fixture(f, carwith, media_format).await;
+            }
+        }
+    }
+}
+
+#[tokio::test] async fn speech_without_output_capability_stays_mixed_without_pausing_music() {
+    for profile in ["bmw_id85","bmw_id9","bmw_id6","mercedes_mbux","generic","desktop"] {
+        let mut f=Fixture::with_config(|p,info| {
+            speech_profile(p,profile,false);
+            {
+                let rows=fixture_audio_formats(info);
+                rows.retain(|row|row.get("audioType").and_then(Value::as_str)!=Some("speechRecognition"));
+            }
+        }).await;
+        f.input.init(Kind::Speech,16000,1);
+        assert_eq!(f.input.push(Kind::Speech,16000,1,&4000i16.to_le_bytes().repeat(1600)),super::Route::Mix);
+        assert!(tokio::time::timeout(Duration::from_millis(30),f.peer.read_u8()).await.is_err());
+        assert!(f.commands.try_recv().is_err());
+        f.stopped().await;
+    }
+}
+
+#[tokio::test] async fn refused_declared_speech_restores_music_before_returning_pcm_to_mix() {
+    for profile in ["bmw_id9","bmw_id6","mercedes_mbux","generic","desktop"] {
+        let mut f=Fixture::with_config(|p,_|speech_profile(p,profile,false)).await;
+        f.source(Kind::Speech);
+        let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("pause"));
+        let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+        let(m,_)=f.request("setup:100:speechRecognition").await;f.reject(&m,400).await;
+        let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+        let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+        let(m,v)=f.request("setup:100:media").await;
+        assert!(f.fallback.try_recv().is_err(),"mix must wait until media is restored");
+        f.setup_reply(&m,&v).await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("install"));
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1),f.fallback.recv()).await.unwrap(),
+            Some(crate::engine::SourceEvent::AuxFallback{kind:Kind::Speech,samples}) if !samples.is_empty()));
+        assert_eq!(f.order.iter().filter(|s|s.as_str()=="setup:100:speechRecognition").count(),1);
+        f.stopped().await;
+    }
+}
+
+fn id9_carwith(params: &mut AirplayParams, _: &mut Value) {
+    params.head_unit_profile = "bmw_id9".into();
+    params.id9_screen_bootstrap = true;
+    params.carwith_media_rate = Some(tokio::sync::watch::channel(None).1);
+}
+
+#[tokio::test] async fn navigation_uses_current_output_capability_for_every_profile_and_source() {
+    let mut f = Fixture::with_config(|p, info| {
+        id9_carwith(p, info);
+        let kinds = crate::airplay::independent_audio_kinds;
+        assert_eq!(kinds(p, info), &[Kind::Speech,Kind::Navigation]);
+        for (typ, label, field, mask) in [(100,"default","audioOutputFormats",1<<30),
+            (101,"media","audioOutputFormats",1<<30),(101,"default","audioInputFormats",1<<30),
+            (101,"default","audioOutputFormats",1<<29)] {
+            let entry = Value::dict(vec![("type",Value::int(typ)),("audioType",Value::str(label)),(field,Value::int(mask))]);
+            assert!(kinds(p,&Value::dict(vec![("audioFormats",Value::array(vec![entry]))])).is_empty());
+        }
+        p.carwith_media_rate = None;
+        assert_eq!(kinds(p, info), &[Kind::Speech,Kind::Navigation]);
+        for profile in ["bmw_id9", "bmw_id6", "mercedes_mbux", "generic", "motorcycle_generic", "desktop"] {
+            for carwith in [false, true] {
+                p.head_unit_profile = profile.into();
+                p.bmw_capabilities = profile.starts_with("bmw_");
+                p.nbt_audio_first = profile == "bmw_id6";
+                p.id9_screen_bootstrap = profile == "bmw_id9";
+                p.desktop_receiver = profile == "desktop";
+                p.carwith_media_rate = carwith.then(|| tokio::sync::watch::channel(None).1);
+                assert_eq!(kinds(p, info), &[Kind::Speech,Kind::Navigation], "profile={profile} carwith={carwith}");
+                assert!(kinds(p, &Value::dict(vec![])).is_empty());
+            }
+        }
+    }).await;
+    f.stopped().await;
+}
+
+#[tokio::test] async fn id85_phone_media_plays_independent_guidance_without_ducking_the_receiver() {
+    for (codec, diplay) in [(AudioCodec::Pcm, false), (AudioCodec::BufferedAac, false), (AudioCodec::Aac, true)] {
+        let mut f = Fixture::with_codec(codec, |_, info| {
+            if diplay {
+                let Value::Dict(fields) = info else { unreachable!() };
+                fields.push((Value::str("name"), Value::str("DiPlay")));
+            }
+        }).await;
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.ack(&teardown, None).await;
+        let mut expected = vec!["setup:101:default", "teardown:101"];
+        if codec != AudioCodec::BufferedAac {
+            let (restore, _) = f.request("unduckAudio").await;
+            f.ack(&restore, None).await;
+            expected.push("unduckAudio");
+        }
+        f.stopped().await;
+        assert!(f.commands.try_recv().is_err());
+        assert_eq!(f.order, expected);
+    }
+}
+
+#[tokio::test]
+async fn id85_realtime_aac_next_prompt_starts_while_previous_unduck_ack_is_outstanding() {
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |_, _| {}).await;
+    f.source(Kind::Navigation);
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (restore, _) = f.request("unduckAudio").await;
+
+    f.source(Kind::Navigation);
+    let (setup, body) = tokio::time::timeout(Duration::from_millis(500), f.request("setup:101:default"))
+        .await.expect("a missing compatibility ACK must not hold the next guidance prompt");
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    f.ack(&restore, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (restore, _) = f.request("unduckAudio").await;
+    f.ack(&restore, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu55_realtime_media_next_prompt_supersedes_unwritten_unduck() {
+    for codec in [AudioCodec::Aac, AudioCodec::Pcm] {
+        let mut f = Fixture::with_codec(codec, |_, info| {
+            let Value::Dict(fields) = info else { unreachable!() };
+            fields.push((Value::str("model"), Value::str("MGU-55")));
+        }).await;
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        let control = f.controller.session.control.clone();
+        let writer = control.hold_writer_for_test().await;
+        f.ack(&teardown, None).await;
+        // Keep the first byte queued beyond the receiver's overlay settle interval.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        f.source(Kind::Navigation);
+        drop(writer);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.ack(&teardown, None).await;
+        let (restore, _) = f.request("unduckAudio").await;
+        f.ack(&restore, None).await;
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn id85_realtime_aac_native_take_invalidates_retired_prompt_restore() {
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |_, _| {}).await;
+    for release in [true, false] {
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        let set_navigation = |taken| Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+            ("appStateID", Value::int(3)), ("state", Value::Bool(taken)),
+        ])]))]);
+        {
+            let mut modes = f.controller.session.resource.modes.lock();
+            assert!(modes.change(&set_navigation(true)));
+            if release { assert!(modes.change(&set_navigation(false))); }
+        }
+        f.ack(&teardown, None).await;
+        assert!(tokio::time::timeout(Duration::from_millis(300), f.peer.read_u8()).await.is_err(),
+            "retired guidance must not restore volume after a completed native take");
+    }
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn mgu55_realtime_media_restores_gain_only_after_the_navigation_overlay_releases() {
+    for codec in [AudioCodec::Aac, AudioCodec::Pcm] {
+        let mut f = Fixture::with_codec(codec, |_, info| {
+            let Value::Dict(fields) = info else { unreachable!() };
+            fields.push((Value::str("model"), Value::str("MGU-55")));
+        }).await;
+        for call_state_after_teardown in [None, Some(2), Some(0)] {
+            f.source(Kind::Navigation);
+            let (setup, body) = f.request("setup:101:default").await;
+            f.setup_reply(&setup, &body).await;
+            f.opus_packet(101).await;
+            let (teardown, _) = f.request("teardown:101").await;
+            f.ack(&teardown, None).await;
+            if let Some(phone_entity) = call_state_after_teardown {
+                let mut modes = f.controller.session.resource.modes.lock();
+                modes.set_phone_entity(2);
+                modes.set_phone_entity(phone_entity);
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(55), f.peer.read_u8()).await.is_err());
+            if call_state_after_teardown.is_some() {
+                assert!(tokio::time::timeout(Duration::from_millis(170), f.peer.read_u8()).await.is_err());
+                f.controller.session.resource.modes.lock().set_phone_entity(0);
+            } else {
+                let (restore, _) = f.request("unduckAudio").await;
+                f.ack(&restore, None).await;
+            }
+        }
+        assert!(f.commands.try_recv().is_err());
+        f.stopped().await;
+    }
+}
+
+#[tokio::test] async fn id85_live_navigation_tracks_main_ownership_in_both_directions() {
+    let mut f = Fixture::new().await;
+    f.input.init(Kind::Navigation, 48000, 2);
+    f.input.push(Kind::Navigation, 48000, 2, &4000i16.to_le_bytes().repeat(19200));
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    f.controller.session.resource.modes.lock().set_phone_entity(2);
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+    ])]);
+    assert!(tokio::time::timeout(Duration::from_millis(220), f.peer.read_u8()).await.is_err(),
+        "native call gain must stay under the receiver's control");
+    f.controller.session.resource.modes.lock().set_phone_entity(0);
+    let (duck, _) = f.request("duckAudio").await;
+    // Guidance RTP continues while the receiver is processing the command.
+    let mut packet = [0; 2048];
+    while f.data.try_recv(&mut packet).is_ok() {}
+    f.opus_packet(101).await;
+    f.ack(&duck, None).await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(4)),
+    ])]);
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    f.input.stop(Kind::Navigation);
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (restore, _) = f.request("unduckAudio").await;
+    f.ack(&restore, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test] async fn id85_navigation_confirms_volume_restore_after_teardown_and_retries_only_restore() {
+    let mut f = Fixture::with_config(|params, _| params.receiver_id = Some("bt_0200000000A5".into())).await;
+    receiver_takes_call_resources(&f, 100);
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (before, _) = f.request("unduckAudio").await;
+    f.ack(&before, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err(),
+        "PCM restore must give the head unit time to release the navigation overlay");
+    let (after, _) = f.request("unduckAudio").await;
+    f.source(Kind::Navigation);
+    assert!(tokio::time::timeout(Duration::from_millis(75), f.peer.read_u8()).await.is_err());
+    f.reject(&after, 500).await;
+    let (retry, _) = f.request("unduckAudio").await;
+    f.ack(&retry, None).await;
+    let (next_duck, _) = f.request("duckAudio").await;
+    f.ack(&next_duck, None).await;
+    let (next_setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&next_setup, &body).await;
+    f.opus_packet(101).await;
+    let (before, _) = f.request("unduckAudio").await;
+    f.ack(&before, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (after, _) = f.request("unduckAudio").await;
+    f.ack(&after, None).await;
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+    assert_eq!(f.order, ["duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio", "unduckAudio",
+        "duckAudio", "setup:101:default", "unduckAudio", "teardown:101", "unduckAudio"]);
+}
+
+#[tokio::test] async fn id85_main_audio_returns_during_receiver_duck_before_navigation_setup() {
+    let mut f = Fixture::new().await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+        ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+    ])]);
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    receiver_changes_call_resources(&f, vec![Value::dict(vec![
+        ("resourceID", Value::int(2)), ("transferType", Value::int(4)),
+    ])]);
+    f.ack(&duck, None).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+    assert!(f.commands.try_recv().is_err());
+}
+
+#[tokio::test] async fn id9_navigation_waits_for_pcm_then_restores_music_volume() {
+    let mut f = Fixture::with_config(|p,info| {
+        id9_carwith(p,info);
+        // This navigation test also checks speech mixing without a declaration.
+        fixture_audio_formats(info).retain(|row|row.get("audioType").and_then(Value::as_str)!=Some("speechRecognition"));
+    }).await;
+    f.input.init(Kind::Speech,16000,1);
+    assert_eq!(f.input.push(Kind::Speech,16000,1,&[1;640]),super::Route::Mix);
+    f.input.init(Kind::Navigation,16000,1);
+    let mut wire = [0; 512];
+    let read = tokio::time::timeout(Duration::from_millis(80), f.peer.read(&mut wire)).await;
+    assert!(read.is_err(), "unexpected RTSP bytes before navigation PCM: {read:?} {:?}", String::from_utf8_lossy(&wire));
+    navigation_duck_cycle(f).await;
+}
+
+fn generic_receiver(params: &mut AirplayParams, _: &mut Value) {
+    params.head_unit_profile = "generic".into();
+    params.bmw_capabilities = false;
+    params.carwith_media_rate = None;
+}
+
+#[tokio::test] async fn generic_self_drawn_navigation_preserves_media_and_restores_volume() {
+    navigation_duck_cycle(Fixture::with_config(generic_receiver).await).await;
+}
+
+#[tokio::test] async fn generic_navigation_without_declared_output_stays_in_media_mix() {
+    let mut f = Fixture::with_config(|p, info| {
+        generic_receiver(p, info);
+        *info = Value::dict(vec![]);
+    }).await;
+    f.input.init(Kind::Navigation, 48000, 2);
+    assert_eq!(f.input.push(Kind::Navigation, 48000, 2, &3000i16.to_le_bytes().repeat(1920)), super::Route::Mix);
+    assert!(f.fallback.try_recv().is_err(), "unsupported input already belongs to the media mix");
+    f.stopped().await;
+}
+
+#[tokio::test] async fn id9_self_drawn_navigation_uses_independent_output() {
+    navigation_duck_cycle(Fixture::with_config(|p, info| {
+        id9_carwith(p, info);
+        p.carwith_media_rate = None;
+    }).await).await;
+}
+
+async fn navigation_duck_cycle(mut f: Fixture) {
+    f.source(Kind::Navigation);
+    let(m,v)=f.request("duckAudio").await;
+    assert_eq!(v.get("params").unwrap().get("volume"),Some(&Value::real(-12.0)));
+    f.ack(&m,None).await;
+    let(m,v)=f.request("setup:101:default").await;f.setup_reply(&m,&v).await;f.opus_packet(101).await;
+    let(m,v)=f.request("unduckAudio").await;
+    assert_eq!(v.get("params").unwrap().get("volume"),Some(&Value::real(0.2)));
+    f.ack(&m,None).await;
+    let(m,_)=f.request("teardown:101").await;assert!(f.media.borrow().idle());f.ack(&m,None).await;
+    f.stopped().await;assert!(f.commands.try_recv().is_err());
+    assert_eq!(f.order,["duckAudio","setup:101:default","unduckAudio","teardown:101"]);
+}
+
+#[tokio::test]
+async fn navigation_teardown_does_not_wait_for_volume_ack_on_any_profile() {
+    for (profile, codec) in [("generic", AudioCodec::Pcm), ("bmw_id9", AudioCodec::Aac),
+        ("mercedes_mbux", AudioCodec::Aac), ("bmw_id85", AudioCodec::Pcm)] {
+        let mut f = Fixture::with_codec(codec, |params, _| params.head_unit_profile = profile.into()).await;
+        if profile == "bmw_id85" { receiver_takes_call_resources(&f, 100); }
+        f.source(Kind::Navigation);
+        let (duck, _) = f.request("duckAudio").await;
+        f.ack(&duck, None).await;
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (before, _) = f.request("unduckAudio").await;
+        let (teardown, _) = tokio::time::timeout(Duration::from_millis(700), f.request("teardown:101"))
+            .await.expect("the ordered teardown must follow the written unduck even without its ACK");
+        f.ack(&before, None).await;
+        f.ack(&teardown, None).await;
+        if profile == "bmw_id85" {
+            let (after, _) = f.request("unduckAudio").await;
+            f.ack(&after, None).await;
+        }
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn finishing_navigation_releases_an_outstanding_handoff_ack() {
+    for codec in [AudioCodec::Pcm, AudioCodec::Aac] {
+        let mut f = Fixture::with_codec(codec, |_, _| {}).await;
+        f.input.init(Kind::Navigation, 48000, 2);
+        f.input.push(Kind::Navigation, 48000, 2, &4000i16.to_le_bytes().repeat(9600));
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        receiver_changes_call_resources(&f, vec![Value::dict(vec![
+            ("resourceID", Value::int(2)), ("transferType", Value::int(3)),
+            ("transferPriority", Value::int(500)), ("unborrowConstraint", Value::int(100)),
+        ])]);
+        let (_missing_ack, _) = f.request("duckAudio").await;
+        f.input.stop(Kind::Navigation);
+        let (unduck, _) = tokio::time::timeout(Duration::from_millis(700), f.request("unduckAudio"))
+            .await.expect("finishing guidance must release the in-flight gain ACK wait");
+        f.ack(&unduck, None).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.ack(&teardown, None).await;
+        let (after, _) = f.request("unduckAudio").await;
+        f.ack(&after, None).await;
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_navigation_prompt_withdraws_the_previous_start_before_setup() {
+    for codec in [AudioCodec::Pcm, AudioCodec::Aac] {
+        let mut f = Fixture::with_codec(codec, generic_receiver).await;
+        f.source(Kind::Navigation);
+        let (old_duck, _) = f.request("duckAudio").await;
+        f.source(Kind::Navigation);
+        let (restore, _) = tokio::time::timeout(Duration::from_millis(700), f.request("unduckAudio"))
+            .await.expect("the retired prompt must restore its written duck without waiting for the old ACK");
+        f.ack(&restore, None).await;
+        let (duck, _) = f.request("duckAudio").await;
+        f.ack(&old_duck, None).await;
+        f.ack(&duck, None).await;
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (restore, _) = f.request("unduckAudio").await;
+        f.ack(&restore, None).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.ack(&teardown, None).await;
+        assert_eq!(f.order.iter().filter(|item| *item == "setup:101:default").count(), 1);
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn a_written_navigation_duck_cannot_delay_setup_for_the_full_ack_timeout() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (_missing_ack, _) = f.request("duckAudio").await;
+    let (setup, body) = tokio::time::timeout(Duration::from_millis(700), f.request("setup:101:default"))
+        .await.expect("the ordered setup should proceed after the short grace period");
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (restore, _) = f.request("unduckAudio").await;
+    f.ack(&restore, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn late_duck_refusal_received_during_setup_prevents_independent_rtp() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.reject(&duck, 403).await;
+    f.setup_reply(&setup, &body).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), f.fallback.recv()).await.unwrap().is_some());
+    assert_eq!(f.data.try_recv(&mut [0; 2048]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn teardown_ack_does_not_discard_the_successful_unduck_ack() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    f.ack(&unduck, None).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn deferred_navigation_volume_waits_for_post_call_media_install() {
+    let _guard = CALL_AUDIO_TESTS.lock().await;
+    let mut f = telephony_fixture().await;
+    f.source(Kind::Navigation);
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (navigation_teardown, _) = f.request("teardown:101").await;
+
+    let token = call_audio_token().await;
+    let (offered, mut phone) = tokio::net::UnixStream::pair().unwrap();
+    assert!(crate::call_audio::offer(token, 17, 24_000, offered.into_std().unwrap()));
+    let (pause, _) = f.request("teardown:100").await;
+    f.ack(&pause, None).await;
+    let (call, body) = f.request("setup:100:telephony").await;
+    f.setup_reply(&call, &body).await;
+    let (state, _) = f.request("modesChanged").await;
+    f.ack(&state, None).await;
+    assert_eq!(phone.read_u8().await.unwrap(), 1);
+    f.ack(&navigation_teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(165), f.peer.read_u8()).await.is_err());
+
+    drop(phone);
+    let (hangup, _) = f.request("teardown:100").await;
+    f.ack(&hangup, None).await;
+    let (state, _) = f.request("modesChanged").await;
+    f.ack(&state, None).await;
+    let (media, body) = f.request("setup:100:media").await;
+    assert!(tokio::time::timeout(Duration::from_millis(350), f.peer.read_u8()).await.is_err(),
+        "navigation recovery must wait for the call's replacement media sender");
+    f.setup_reply(&media, &body).await;
+    assert_eq!(f.commands.recv().await, Some("pause"));
+    assert_eq!(f.commands.recv().await, Some("install"));
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn lost_unduck_ack_keeps_its_cseq_without_stalling_the_next_prompt() {
+    let mut f = Fixture::with_config(|params, info| {
+        generic_receiver(params, info);
+        params.receiver_id = Some("bt_0200000000F7".into());
+    }).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (old_unduck, _) = f.request("unduckAudio").await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = tokio::time::timeout(Duration::from_millis(500), f.request("duckAudio"))
+        .await.expect("the next prompt must not wait for the retired stream's volume ACK");
+    assert!(f.controller.session.control.has_pending_reply_for_test(old_unduck.cseq().unwrap()));
+    f.ack(&old_unduck, None).await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&unduck, None).await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn lost_post_teardown_unduck_ack_does_not_stall_the_next_bmw_prompt() {
+    let mut f = Fixture::with_config(|params, _| {
+        params.receiver_id = Some("bt_0200000000F8".into());
+    }).await;
+    receiver_takes_call_resources(&f, 100);
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (first_unduck, _) = f.request("unduckAudio").await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&first_unduck, None).await;
+    f.ack(&teardown, None).await;
+    let (late_unduck, _) = f.request("unduckAudio").await;
+
+    f.source(Kind::Navigation);
+    let (duck, _) = tokio::time::timeout(Duration::from_millis(500), f.request("duckAudio"))
+        .await.expect("a late BMW post-teardown response must not stall the next prompt");
+    assert!(f.controller.session.control.has_pending_reply_for_test(late_unduck.cseq().unwrap()));
+    f.ack(&late_unduck, None).await;
+    f.ack(&duck, None).await;
+    let (setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &body).await;
+    f.opus_packet(101).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&unduck, None).await;
+    f.ack(&teardown, None).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn pending_navigation_restore_resumes_after_call_without_reconnect() {
+    for codec in [AudioCodec::Pcm, AudioCodec::Aac] {
+        let mut f = Fixture::with_codec(codec, |_, _| {}).await;
+        f.source(Kind::Navigation);
+        let (setup, body) = f.request("setup:101:default").await;
+        f.setup_reply(&setup, &body).await;
+        f.opus_packet(101).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        f.controller.session.resource.modes.lock().set_phone_entity(2);
+        f.ack(&teardown, None).await;
+        assert!(tokio::time::timeout(Duration::from_millis(180), f.peer.read_u8()).await.is_err());
+        f.controller.session.resource.modes.lock().set_phone_entity(0);
+        let (unduck, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio"))
+            .await.expect("pending media volume must recover after the call in the same session");
+        f.ack(&unduck, None).await;
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_setup_ack_retires_the_old_navigation_stream_without_using_the_new_pcm() {
+    let mut f = Fixture::with_codec(AudioCodec::Aac, |_, _| {}).await;
+    f.source(Kind::Navigation);
+    let (old_setup, body) = f.request("setup:101:default").await;
+    f.source(Kind::Navigation);
+    f.setup_reply(&old_setup, &body).await;
+    let (old_teardown, _) = f.request("teardown:101").await;
+    assert_eq!(f.data.try_recv(&mut [0; 2048]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    f.ack(&old_teardown, None).await;
+    let (new_setup, body) = f.request("setup:101:default").await;
+    f.setup_reply(&new_setup, &body).await;
+    f.opus_packet(101).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    let (restore, _) = f.request("unduckAudio").await;
+    f.ack(&restore, None).await;
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn unusable_phone_owned_navigation_setup_restores_volume_in_the_same_session() {
+    for (codec, intervening_call) in [(AudioCodec::Pcm, false), (AudioCodec::Aac, false), (AudioCodec::Aac, true)] {
+        let mut f = Fixture::with_codec(codec, |_, _| {}).await;
+        f.source(Kind::Navigation);
+        let (setup, _) = f.request("setup:101:default").await;
+        f.ack(&setup, Some(Value::dict(vec![("streams", Value::array(vec![Value::dict(vec![
+            ("type", Value::int(101)), ("dataPort", Value::int(0)),
+        ])]))]))).await;
+        let (teardown, _) = f.request("teardown:101").await;
+        if intervening_call {
+            let mut modes = f.controller.session.resource.modes.lock();
+            modes.set_phone_entity(2);
+            modes.set_phone_entity(0);
+        }
+        f.ack(&teardown, None).await;
+        assert!(tokio::time::timeout(Duration::from_millis(55), f.peer.read_u8()).await.is_err());
+        if intervening_call {
+            assert!(tokio::time::timeout(Duration::from_millis(140), f.peer.read_u8()).await.is_err());
+            assert_eq!(f.order, ["setup:101:default", "teardown:101"]);
+        } else {
+            let (restore, _) = tokio::time::timeout(Duration::from_secs(1), f.request("unduckAudio"))
+                .await.expect("teardown of a possibly allocated overlay must still restore media volume");
+            f.ack(&restore, None).await;
+            assert_eq!(f.order, ["setup:101:default", "teardown:101", "unduckAudio"]);
+        }
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(1), f.fallback.recv()).await.unwrap(),
+            Some(crate::engine::SourceEvent::AuxFallback {kind: Kind::Navigation, ..})));
+        f.stopped().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_navigation_restore_is_recovered_for_the_same_paired_receiver() {
+    for (profile, codec, receiver) in [("bmw_id85", AudioCodec::Pcm, "bt_0200000000D2"),
+        ("bmw_id85", AudioCodec::Aac, "bt_0200000000D3"), ("generic", AudioCodec::Aac, "bt_0200000000D4")] {
+        let configure = |params: &mut AirplayParams, _: &mut Value| {
+            params.head_unit_profile = profile.into();
+            params.receiver_id = Some(receiver.into());
+        };
+        let mut old = Fixture::with_codec(codec, configure).await;
+        old.source(Kind::Navigation);
+        if profile != "bmw_id85" {
+            let (duck, _) = old.request("duckAudio").await;
+            old.ack(&duck, None).await;
+        }
+        let (setup, body) = old.request("setup:101:default").await;
+        old.setup_reply(&setup, &body).await;
+        old.opus_packet(101).await;
+        if profile != "bmw_id85" { let _ = old.request("unduckAudio").await; }
+        let (teardown, _) = old.request("teardown:101").await;
+        old.ack(&teardown, None).await;
+        if profile == "bmw_id85" {
+            assert!(tokio::time::timeout(Duration::from_millis(20), old.peer.read_u8()).await.is_err());
+        } else {
+            let _ = old.request("unduckAudio").await; // Disconnect with the cleanup retry still unconfirmed.
+        }
+        old.controller.session.control.close();
+
+        let mut new = Fixture::with_codec(codec, |params, info| {
+            configure(params, info);
+            params.independent_navigation_audio = false;
+        }).await;
+        let session = new.controller.session.clone();
+        let restore = crate::aux_setup::VolumeRestore::for_session(&session.params, Kind::Navigation, None);
+        let server = async {
+            let (unduck, _) = tokio::time::timeout(Duration::from_secs(1), new.request("unduckAudio"))
+                .await.expect("rejoining the same receiver must restore an interrupted overlay");
+            new.ack(&unduck, None).await;
+        };
+        tokio::join!(restore.recover_on_reconnect(&session.control, &session.resource.modes), server);
+        new.stopped().await;
+    }
+}
+
+async fn queued_native_navigation_take(f: &Fixture) -> (Arc<RtspChannel>, TcpStream, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let (read, write) = socket.into_split();
+    let modes = f.controller.session.resource.modes.clone();
+    let reply: crate::rtsp::CommandReply = Arc::new(move |message| {
+        let command = bplist::parse(&message.body).ok()?;
+        modes.lock().response(&command, &Default::default()).map(|reply| reply.body)
+    });
+    let (event, mut inbound) = f.controller.session.control.spawn_event(read, write, Some(reply), Arc::new(|_, _| {}));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    tokio::spawn({
+        let event = event.clone();
+        async move {
+            let _writer = event.hold_writer_for_test().await;
+            let _ = locked.send(());
+            let _ = wait.await;
+        }
+    });
+    ready.await.unwrap();
+    peer.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1), inbound.recv()).await.unwrap().unwrap().cseq(), Some(1));
+    let body = bplist::encode(&Value::dict(vec![("type", Value::str("changeModes")),
+        ("params", Value::dict(vec![("appStates", Value::array(vec![Value::dict(vec![
+            ("appStateID", Value::int(3)), ("state", Value::Bool(true)),
+        ])]))]))]));
+    let mut request = format!("POST /command RTSP/1.0\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    request.extend(body);
+    peer.write_all(&request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while event.without_pending_native_navigation(|| ()).is_some() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    (event, peer, release)
+}
+
+#[tokio::test]
+async fn native_take_queued_behind_event_ack_blocks_navigation_setup_without_mixing() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
+    f.source(Kind::Navigation);
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    assert!(f.fallback.try_recv().is_err());
+    assert!(f.commands.try_recv().is_err());
+    drop(writer);
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn native_take_queued_behind_event_ack_stops_navigation_rtp_without_mixing() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.input.init(Kind::Navigation, 48000, 2);
+    assert_eq!(f.input.push(Kind::Navigation, 48000, 2, &4000i16.to_le_bytes().repeat(24_000)), super::Route::Independent);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, value) = f.request("setup:101:default").await;
+    f.setup_reply(&setup, &value).await;
+    f.opus_packet(101).await;
+    let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
+    let mut packet = [0; 2048];
+    while f.data.try_recv(&mut packet).is_ok() {}
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.data.recv(&mut packet)).await.is_err());
+    assert!(f.fallback.try_recv().is_err());
+    drop(writer);
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    f.stopped().await;
+    assert!(f.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn native_take_during_duck_ack_withdraws_navigation_setup_and_undoes_duck() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
+    f.ack(&duck, None).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    assert!(f.fallback.try_recv().is_err());
+    drop(writer);
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.peer.read_u8()).await.is_err());
+    f.stopped().await;
+}
+
+#[tokio::test]
+async fn navigation_setup_refusal_during_native_take_does_not_fall_back_to_mix() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (duck, _) = f.request("duckAudio").await;
+    f.ack(&duck, None).await;
+    let (setup, _) = f.request("setup:101:default").await;
+    let (_event, _event_peer, writer) = queued_native_navigation_take(&f).await;
+    f.reject(&setup, 403).await;
+    let (unduck, _) = f.request("unduckAudio").await;
+    f.ack(&unduck, None).await;
+    let (teardown, _) = f.request("teardown:101").await;
+    f.ack(&teardown, None).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.fallback.recv()).await.is_err());
+    drop(writer);
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.fallback.recv()).await.is_err());
+    f.stopped().await;
+    assert!(f.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn navigation_eld_only_uses_480_sample_rtp_and_drains_before_teardown() {
+    let kind = Kind::Navigation;
+    let mut f = Fixture::with_config(|params, info| {
+        let rows = fixture_audio_formats(info);
+        rows.retain(|row| row.get("type").and_then(Value::as_int) != Some(101));
+        rows.push(Value::dict(vec![("type", Value::int(101)), ("audioType", Value::str("default")),
+            ("audioOutputFormats", Value::int(1_i64<<32))]));
+        params.independent_navigation_audio = false;
+        assert!(!crate::airplay::independent_audio_kinds(params, info).contains(&Kind::Navigation));
+        params.independent_navigation_audio = true;
+    }).await;
+    let frames = 12 * 480 - 13;
+    let tone: Vec<u8> = (0..frames).flat_map(|i| {
+        let phase = std::f64::consts::TAU * 1000.0 * f64::from(i) / 48_000.0;
+        ((phase.sin() * 8000.0) as i16).to_le_bytes()
+    }).collect();
+    f.input.init(kind, 48_000, 1);
+    assert_eq!(f.input.push(kind, 48_000, 1, &tone), super::Route::Independent);
+    f.input.stop(kind);
+    let (request, body) = f.request("setup:101:default").await;
+    let stream = &body.get("streams").unwrap().as_array().unwrap()[0];
+    assert_eq!(stream.get("audioFormat").and_then(Value::as_int), Some(1_i64<<32));
+    let id = stream.get("streamConnectionID").unwrap().as_int().unwrap() as u64;
+    f.setup_reply(&request, &body).await;
+    let mut aus = Vec::new();
+    for index in 0..13u32 { // Twelve content AUs and the final analysis overlap.
+        let mut wire = [0; 8192];
+        let len = tokio::time::timeout(Duration::from_secs(1), f.data.recv(&mut wire)).await.unwrap().unwrap();
+        assert_eq!(wire[1], if index == 0 { 0xe5 } else { 101 });
+        assert_eq!(&wire[4..8], &(index * 480).to_be_bytes());
+        let au = crate::crypto::chacha_open(&crate::airplay::stream_key(&[9;32], id),
+            &crate::crypto::nonce64(u64::from(index)), &wire[12..len-8], &wire[4..12]).unwrap();
+        assert!(crate::call_aac_eld::valid_au_size(au.len()));
+        aus.push(au);
+    }
+    let (request, _) = f.request("teardown:101").await;
+    f.ack(&request, None).await;
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+    #[cfg(target_os = "android")]
+    {
+        let samples = crate::call_aac_eld::decode_navigation_test_packets(&aus);
+        let steady = &samples[3*480..10*480];
+        let amplitude = |hz: f64| {
+            let (mut cosine, mut sine) = (0.0, 0.0);
+            for (i, &sample) in steady.iter().enumerate() {
+                let phase = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                cosine += phase.cos() * f64::from(sample);
+                sine += phase.sin() * f64::from(sample);
+            }
+            2.0 * cosine.hypot(sine) / steady.len() as f64
+        };
+        let tone = amplitude(1000.0);
+        assert!(tone > 2000.0 && tone > 10.0 * amplitude(1700.0), "decoded tone amplitude {tone}");
+        eprintln!("Android decoded {} samples from {} AUs; 1 kHz tone amplitude {tone:.1}", samples.len(), aus.len());
+    }
+}
+
+#[tokio::test] async fn id9_rejected_navigation_setup_returns_pcm_to_mix_after_cleanup() {
+    navigation_setup_failure(false, id9_carwith).await;
+}
+
+#[tokio::test]
+async fn disabled_independent_navigation_routes_pcm_to_the_media_mixer() {
+    let (_sender, rate) = tokio::sync::watch::channel(Some(48_000));
+    for source_rate in [None, Some(rate)] {
+        let mut f = Fixture::with_config(|params, _| {
+            params.independent_navigation_audio = false;
+            params.carwith_media_rate = source_rate;
+        }).await;
+        assert_eq!(f.controller.session.kinds, &[Kind::Speech]);
+        f.input.init(Kind::Navigation, 48_000, 2);
+        let pcm = 3000i16.to_le_bytes().repeat(1920);
+        assert_eq!(f.input.push(Kind::Navigation, 48_000, 2, &pcm), super::Route::Mix);
+        f.input.stop(Kind::Navigation);
+        f.stopped().await;
+        assert!(f.commands.try_recv().is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(60), f.peer.read_u8()).await.is_err());
+    }
+}
+
+#[tokio::test] async fn id9_deferred_navigation_release_keeps_pcm_until_cleanup_ack() {
+    navigation_setup_failure(true, id9_carwith).await;
+}
+
+#[tokio::test] async fn generic_navigation_rejected_setup_falls_back_to_mix_once() {
+    navigation_setup_failure(false, generic_receiver).await;
+}
+
+#[tokio::test] async fn generic_navigation_waits_for_cleanup_ack_before_mixing() {
+    navigation_setup_failure(true, generic_receiver).await;
+}
+
+async fn navigation_setup_failure(reject_first_release: bool, configure: fn(&mut AirplayParams, &mut Value)) {
+    let mut f = Fixture::with_config(configure).await;
+    f.input.init(Kind::Navigation,48000,2);
+    let pcm = 3000i16.to_le_bytes().repeat(1920);
+    assert_eq!(f.input.push(Kind::Navigation,48000,2,&pcm),super::Route::Independent);
+    let (m,_) = f.request("duckAudio").await; f.ack(&m,None).await;
+    let (m,_) = f.request("setup:101:default").await; f.reject(&m,400).await;
+    let (m,_) = f.request("unduckAudio").await; f.ack(&m,None).await;
+    let (m,_) = f.request("teardown:101").await;
+    if reject_first_release {
+        f.reject(&m,503).await;
+        let (retry, _) = f.request("teardown:101").await;
+        assert!(f.fallback.try_recv().is_err(), "cannot mix before cleanup ACK");
+        f.ack(&retry,None).await;
+    } else {
+        assert!(f.fallback.try_recv().is_err(), "cannot mix before cleanup ACK");
+        f.ack(&m,None).await;
+    }
+    let event = tokio::time::timeout(Duration::from_secs(1), f.fallback.recv()).await.unwrap();
+    assert!(matches!(event,Some(crate::engine::SourceEvent::AuxFallback{kind:Kind::Navigation,samples}) if samples == vec![3000;1920]));
+    assert_eq!(f.input.push(Kind::Navigation,48000,2,&pcm),super::Route::Mix);
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+}
+
+#[tokio::test] async fn navigation_partial_cleanup_does_not_repeat_acknowledged_teardown() {
+    for rejected_setup in [false, true] {
+        let mut f = Fixture::with_config(generic_receiver).await;
+        f.input.init(Kind::Navigation, 48000, 2);
+        let pcm = 3000i16.to_le_bytes().repeat(1920);
+        assert_eq!(f.input.push(Kind::Navigation, 48000, 2, &pcm), super::Route::Independent);
+        let (m, _) = f.request("duckAudio").await; f.ack(&m, None).await;
+        let (m, v) = f.request("setup:101:default").await;
+        if rejected_setup { f.reject(&m, 400).await; }
+        else {
+            f.setup_reply(&m, &v).await;
+            f.opus_packet(101).await;
+            f.input.stop(Kind::Navigation);
+        }
+        let (m, _) = f.request("unduckAudio").await; f.reject(&m, 500).await;
+        let (m, _) = f.request("teardown:101").await; f.ack(&m, None).await;
+        assert!(f.fallback.try_recv().is_err(), "must not mix while volume cleanup is pending");
+        let (m, _) = f.request("unduckAudio").await; f.ack(&m, None).await;
+        // A second TEARDOWN may be a 404: the ACK above must remain recorded.
+        if rejected_setup {
+            let event = tokio::time::timeout(Duration::from_secs(1), f.fallback.recv()).await.unwrap();
+            assert!(matches!(event, Some(crate::engine::SourceEvent::AuxFallback { kind: Kind::Navigation, samples }) if samples == vec![3000; 1920]));
+            assert_eq!(f.input.push(Kind::Navigation, 48000, 2, &pcm), super::Route::Mix);
+        }
+        assert!(f.fallback.try_recv().is_err(), "fallback must be emitted only once");
+        assert!(f.commands.try_recv().is_err(), "navigation must never pause or reinstall music");
+        f.stopped().await;
+    }
+}
+
+#[tokio::test] async fn rejected_navigation_duck_retries_only_unduck_without_tearing_down_unallocated_stream() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (m, _) = f.request("duckAudio").await; f.reject(&m, 400).await;
+    let (m, _) = f.request("unduckAudio").await; f.reject(&m, 500).await;
+    let (m, _) = f.request("unduckAudio").await; f.ack(&m, None).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), f.fallback.recv()).await.unwrap().is_some());
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+}
+
+#[tokio::test] async fn navigation_teardown_retry_does_not_repeat_successful_volume_restore() {
+    let mut f = Fixture::with_config(generic_receiver).await;
+    f.source(Kind::Navigation);
+    let (m, _) = f.request("duckAudio").await; f.ack(&m, None).await;
+    let (m, v) = f.request("setup:101:default").await; f.setup_reply(&m, &v).await;
+    f.opus_packet(101).await;
+    let (m, _) = f.request("unduckAudio").await; f.ack(&m, None).await;
+    let (m, _) = f.request("teardown:101").await; f.reject(&m, 500).await;
+    let (m, _) = f.request("teardown:101").await; f.ack(&m, None).await;
+    assert!(f.commands.try_recv().is_err());
+    f.stopped().await;
+}
+
+#[tokio::test] async fn accepted_unusable_speech_setup_cleans_once_then_restores_media(){
+    let mut f=Fixture::new().await;f.source(Kind::Speech);
+    let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("pause"));
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    let(m,_)=f.request("setup:100:speechRecognition").await;
+    f.ack(&m,Some(Value::dict(vec![("streams",Value::array(vec![Value::dict(vec![("type",Value::int(100)),("dataPort",Value::int(0))])]))]))).await;
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    // A second TEARDOWN would be a 404 on a real receiver: expect end modes now.
+    let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+    let(m,v)=f.request("setup:100:media").await;f.setup_reply(&m,&v).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("install"));
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(1),f.fallback.recv()).await.unwrap(),Some(crate::engine::SourceEvent::AuxFallback{kind:Kind::Speech,..})));
+    f.stopped().await;
+}
+
+async fn completed_speech_before_end_ack()->Fixture {
+    let mut f=Fixture::new().await;f.source(Kind::Speech);
+    let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("pause"));
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    let(m,v)=f.request("setup:100:speechRecognition").await;f.setup_reply(&m,&v).await;f.opus_packet(100).await;
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    f
+}
+
+#[tokio::test] async fn rejected_speech_end_retries_before_releasing_the_paused_media_sender(){
+    let mut f=completed_speech_before_end_ack().await;
+    let(m,v)=f.request("modesChanged").await;
+    let first=v.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[0].clone();
+    assert_eq!(first.get("entity").and_then(Value::as_int),Some(0));
+    f.reject(&m,403).await;
+    let(m,v)=f.request("modesChanged").await;
+    assert!(f.commands.try_recv().is_err(),"end refusal must keep media paused");
+    let retried=&v.get("params").unwrap().get("appStates").unwrap().as_array().unwrap()[0];
+    assert_eq!(retried,&first,"end retry must release speech, never republish Speaking");
+    f.ack(&m,None).await;
+    let(m,v)=f.request("setup:100:media").await;f.setup_reply(&m,&v).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("install"));
+    f.stopped().await;
+    assert_eq!(f.order,["modesChanged","teardown:100","setup:100:speechRecognition","teardown:100","modesChanged","modesChanged","setup:100:media"]);
+}
+
+#[tokio::test] async fn exhausted_restore_retries_resume_on_fresh_media_restart_without_replaying_speech(){
+    let mut f=completed_speech_before_end_ack().await;
+    let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+    let mut refusals=0;
+    loop {
+        // Allow all bounded automatic recovery attempts to finish, then prove that
+        // a new source media event wakes the pending recovery independently.
+        if refusals>=2 && tokio::time::timeout(Duration::from_millis(1600),f.peer.readable()).await.is_err(){break;}
+        let(m,_)=f.request("setup:100:media").await;f.reject(&m,400).await;refusals+=1;
+        assert!(refusals<=18,"media recovery must remain bounded");
+        assert!(f.commands.try_recv().is_err(),"refused restore cannot install an empty sender");
+    }
+    assert!(refusals>=2);
+    f.input.media_restart();
+    let(m,v)=f.request("setup:100:media").await;f.setup_reply(&m,&v).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("install"));
+    assert_eq!(f.order.iter().filter(|s|s.as_str()=="setup:100:speechRecognition").count(),1,"media restart cannot replay the completed speech epoch");
+    assert_eq!(f.order.iter().filter(|s|s.as_str()=="modesChanged").count(),2,"media-only recovery cannot reclaim old speech resources");
+    f.stopped().await;
+}
+
+#[tokio::test] async fn shutdown_during_unanswered_speech_setup_reports_main_stream_for_final_teardown(){
+    let mut f=Fixture::new().await;f.source(Kind::Speech);
+    let(m,_)=f.request("modesChanged").await;f.ack(&m,None).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),f.commands.recv()).await.unwrap(),Some("pause"));
+    let(m,_)=f.request("teardown:100").await;f.ack(&m,None).await;
+    let(_unanswered,_)=f.request("setup:100:speechRecognition").await;
+    let start=tokio::time::Instant::now();
+    let pending=tokio::time::timeout(Duration::from_secs(5),f.controller.shutdown()).await.unwrap();
+    assert_eq!(pending,vec![100],"in-flight receiver allocation must survive worker cancellation into final TEARDOWN");
+    assert!(start.elapsed()>=Duration::from_secs(3));
+    assert!(f.commands.try_recv().is_err(),"shutdown must not install a replacement media sender");
+}

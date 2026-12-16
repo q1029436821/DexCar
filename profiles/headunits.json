@@ -1,0 +1,352 @@
+{
+  "version": 14,
+  "_schema": 13,
+  "updated": "2026-11-26",
+  "_comment": "DexCar 车机档案下发文件。新增车型改这里 + push 即可，App 端「从 GitHub 更新车型列表」后立即出现。字段含义见 docs/HEADUNIT-PROFILES.md；除 id/label 外都可省略（省略 = 用同 id 内置档案的值）。覆盖内置档案须达到各自要求的 schema：MGU 为12，ID6 为11，奔驰为10，ID9 为9，其余内置档案为8（旧缓存不能把内置修复顶回去）。",
+  "profiles": [
+    {
+      "id": "bmw_id85",
+      "category": "car",
+      "brandId": "bmw",
+      "brandName": "宝马 BMW",
+      "platformName": "MGU",
+      "aliases": [
+        "MGU-55",
+        "MGU-86",
+        "iDrive 7",
+        "iDrive 8",
+        "iDrive 8.5",
+        "ID7",
+        "ID8",
+        "ID8.5"
+      ],
+      "label": "BMW",
+      "model": "ID7-ID8.5",
+      "notes": "由车机发起无线 CarPlay，按 MGU 流程从蓝牙交接到 Wi-Fi。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": false,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "useScreenResourceLifecycle": true,
+      "fallbackAirplayPorts": [
+        7000,
+        7001,
+        7100,
+        17000
+      ],
+      "pairingHint": "在 iDrive 打开「移动设备 → 连接新设备」，选择手机名称并按提示确认。",
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false
+    },
+    {
+      "id": "bmw_id6",
+      "category": "car",
+      "brandId": "bmw",
+      "brandName": "宝马 BMW",
+      "platformName": "NBT Evo",
+      "aliases": [
+        "iDrive 6"
+      ],
+      "label": "BMW ID6",
+      "model": "NBT Evo",
+      "notes": "按 NBT Evo 的声明协商音频，音频与主屏就绪后激活会话。",
+      "verified": true,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": false,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": false,
+      "requireAirplayActivation": true,
+      "useScreenResourceLifecycle": true,
+      "nbtAudioFirst": true,
+      "pairingHint": "适用于 NBT Evo，先在车机确认 Apple CarPlay 授权；MGU 和 IDC23 请使用各自配置。"
+    },
+    {
+      "id": "bmw_id9",
+      "category": "car",
+      "brandId": "bmw",
+      "brandName": "宝马 BMW",
+      "platformName": "IDC23",
+      "aliases": [
+        "iDrive 9"
+      ],
+      "label": "BMW ID9",
+      "model": "IDC23（ID9）",
+      "notes": "支持 IPv6 端点，主屏与 HID 就绪后激活会话。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": false,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false,
+      "useScreenResourceLifecycle": true,
+      "mbuxScreenBootstrap": false,
+      "id9ScreenBootstrap": true,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "touchDisplay": null,
+      "pairingHint": "先在车机确认 Apple CarPlay 授权，等待车机发起连接。"
+    },
+    {
+      "id": "generic",
+      "category": "general",
+      "label": "通用配置",
+      "model": "任意车机 / 未知车型",
+      "notes": "适用于未单独适配的车型。优先通过 mDNS 发现端点，找不到时尝试 7000 端口。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "pairingHint": "如果找不到「连接新设备」，请在车机的「移动设备」或「手机互联」菜单里查找。",
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false
+    },
+    {
+      "id": "winplay",
+      "category": "receiver",
+      "aliases": [
+        "Windows",
+        "DiPlay"
+      ],
+      "label": "WinPlay",
+      "model": "PC AirPlay 接收端",
+      "notes": "控制端口优先采用 mDNS 公告，接收端校验手机真实蓝牙 MAC。",
+      "verified": true,
+      "validatesDeviceId": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "fallbackAirplayPorts": [
+        17000,
+        7000
+      ],
+      "touchDisplay": "2732x794",
+      "pairingHint": "先在 WinPlay 点「开始接收」，再让手机连（它不监听时连不上）",
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false
+    },
+    {
+      "id": "audi_mib3",
+      "category": "car",
+      "brandId": "audi",
+      "brandName": "奥迪 Audi",
+      "platformName": "MIB3",
+      "label": "Audi MIB3",
+      "model": "MMI 6318 / 9310 / 3315",
+      "notes": "保留蓝牙控制链路，支持通过 mDNS 发现端点和处理晚到的 0x4301。",
+      "verified": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "fallbackAirplayPorts": [
+        7000,
+        7001,
+        7100,
+        17000
+      ],
+      "pairingHint": "在 MMI 中选择 Apple CarPlay 并确认手机；接受蓝牙与 Wi-Fi 提示，等待车机完成邀请",
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true
+    },
+    {
+      "id": "volkswagen_mib",
+      "category": "car",
+      "brandId": "volkswagen",
+      "brandName": "大众 Volkswagen",
+      "platformName": "MIB",
+      "vehicleModels": [
+        "ID.7",
+        "帕萨特 2025"
+      ],
+      "aliases": [
+        "Passat 2025"
+      ],
+      "label": "大众 Volkswagen",
+      "model": "VW4131 / VW4211（ID.7 / 帕萨特 2025）",
+      "notes": "选定目标车机后，保持蓝牙和车机 Wi-Fi，等待本轮 CarPlay 邀请。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "advertiseOnCurrentWifi": true,
+      "requireFreshCtrlInvite": true,
+      "fallbackAirplayPorts": [
+        7000,
+        7001,
+        7100,
+        17000
+      ],
+      "pairingHint": "先完成系统蓝牙配对，在「目标车机」选定这台大众车机；首次请手动连接车机 Wi-Fi，并在车机确认 Apple CarPlay。"
+    },
+    {
+      "id": "citroen_generic",
+      "category": "car",
+      "brandId": "citroen",
+      "brandName": "雪铁龙 Citroën",
+      "platformName": "My Citroën / Marelli",
+      "vehicleModels": [
+        "凡尔赛 C5 X"
+      ],
+      "aliases": [
+        "Citroen",
+        "C5X",
+        "CARLINE_1"
+      ],
+      "label": "雪铁龙 Citroën 通用",
+      "model": "无线 CarPlay",
+      "notes": "参考凡尔赛 C5 X 连接日志。保留蓝牙，等待车机激活；未提供控制端口时尝试 7000。",
+      "verified": false,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false,
+      "useScreenResourceLifecycle": false,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "touchDisplay": "",
+      "pairingHint": "先完成手机蓝牙配对并在 DexCar 启动连接，再从车机的 Apple CarPlay 或 Mirror Screen 中选择这台手机。"
+    },
+    {
+      "id": "mercedes_mbux",
+      "category": "car",
+      "brandId": "mercedes",
+      "brandName": "奔驰 Mercedes-Benz",
+      "platformName": "MBUX",
+      "label": "奔驰 Mercedes-Benz",
+      "model": "MBUX（MB_D-PP / MB_E-P）",
+      "notes": "保留蓝牙，画面和音频按车机声明协商，整轮会话只发送一次 RECORD。",
+      "verified": true,
+      "validatesDeviceId": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": false,
+      "sendTransportIdentifier": true,
+      "replyPowerUpdates": true,
+      "dropProfilesBeforeIap2": false,
+      "allowOutboundIap2": true,
+      "abortWhenCarPlayWindowClosed": false,
+      "preferMdnsAirplay": true,
+      "requireAirplayActivation": true,
+      "advertiseOnCurrentWifi": false,
+      "requireFreshCtrlInvite": false,
+      "useScreenResourceLifecycle": true,
+      "mbuxScreenBootstrap": false,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "touchDisplay": "",
+      "pairingHint": "在车机确认 Apple CarPlay，并按提示连接车机 Wi-Fi。"
+    },
+    {
+      "id": "mrkoo_m11pro",
+      "category": "car",
+      "brandId": "mrkoo",
+      "brandName": "mrkoo",
+      "platformName": "M11PRO",
+      "aliases": [
+        "M11PRO",
+        "mrkoo_m11pro",
+        "Toyota_446f",
+        "雷凌 9 寸"
+      ],
+      "label": "M11PRO（雷凌 9 寸）",
+      "model": "mrkoo M11PRO 1280x720",
+      "notes": "雷凌加装的 9 英寸屏：只收 H.264；蓝牙只承载 iAP2，不断开 HFP/A2DP。",
+      "verified": true,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "dropProfilesBeforeIap2": false,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "pairingHint": "首次要在车机里把本机选成 CarPlay 手机"
+    }
+  ],
+  "versionedProfiles": [
+    {
+      "id": "motorcycle_generic",
+      "category": "motorcycle",
+      "brandId": "alienrider",
+      "brandName": "突破者 AlienRider",
+      "vehicleModels": [
+        "M2PRO"
+      ],
+      "aliases": [
+        "BREAK OUT"
+      ],
+      "label": "通用摩托车",
+      "minVersionCode": 10716
+    },
+    {
+      "id": "toyota_wildlander",
+      "category": "car",
+      "brandId": "toyota",
+      "brandName": "丰田 Toyota",
+      "platformName": "航盛",
+      "vehicleModels": [
+        "威兰达"
+      ],
+      "aliases": [
+        "WILDLANDER",
+        "Hangsheng"
+      ],
+      "label": "丰田 Toyota",
+      "model": "威兰达（航盛）",
+      "notes": "适用于威兰达航盛 T1-5500。等待车机发送本轮 CarPlay 端点或邀请后连接。",
+      "verified": false,
+      "sendCarPlayAvailability": true,
+      "openEaSessions": true,
+      "sendTransportIdentifier": true,
+      "requireAirplayActivation": true,
+      "fallbackAirplayPorts": [
+        7000
+      ],
+      "pairingHint": "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。",
+      "minVersionCode": 10741
+    }
+  ]
+}

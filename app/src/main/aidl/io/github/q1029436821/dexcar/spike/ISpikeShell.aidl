@@ -1,0 +1,110 @@
+// SPIKE-P0：跑在 Shizuku UserService 进程（shell UID）里的最小接口。
+// 只做「建一块能托管别人 App 的公共虚拟屏」+「把触摸按 displayId 注入进去」。
+package io.github.q1029436821.dexcar.spike;
+
+import android.os.ParcelFileDescriptor;
+import android.os.SharedMemory;
+import android.view.Surface;
+import android.view.MotionEvent;
+import io.github.q1029436821.dexcar.spike.ICallAudioRoute;
+import io.github.q1029436821.dexcar.spike.IMapCardTouchAdmission;
+
+interface ISpikeShell {
+    /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
+    String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name, int refreshHz);
+
+    String releaseDisplay();
+
+    /** P2：只释放指定 display（D1 首页与 D2 地图同时存在时用）。 */
+    String releaseDisplayById(int displayId);
+
+    String status();
+
+    /**
+     * 物理主屏硬件断电/点亮（scrcpy -S 同款）：系统仍认为亮屏，不锁屏/不进 Doze，
+     * 独立显示组的虚拟屏继续渲染。返回是否成功。
+     */
+    boolean setPhysicalScreenPower(boolean on);
+
+    /** 实时流式注入单条 DOWN(0)/UP(1)/MOVE(2)/CANCEL(3) 事件（异步模式，跟手拖动用）。 */
+    String motion(int displayId, int action, int x, int y, long downTimeMs);
+
+    /** 单击。返回 "OK <耗时µs>" 或 "ERR ..."。 */
+    String tap(int displayId, int x, int y);
+
+    /** 单指拖动。 */
+    String swipe(int displayId, int x1, int y1, int x2, int y2, int durationMs);
+
+    /** 双指缩放（两指沿水平方向对称开合）。 */
+    String pinch(int displayId, int cx, int cy, int fromRadius, int toRadius, int steps);
+
+    /** 输入通道是否可用（反射注入是否成功）。 */
+    String inputState();
+
+    /** Shell REMOTE_SUBMIX playback capture, 48 kHz stereo PCM16, bound to the caller's life. */
+    ParcelFileDescriptor startAudioCapture(IBinder owner);
+    void stopAudioCapture();
+    String audioCaptureStatus();
+    /** Keep the task/display alive while switching between the card texture and full-screen encoder. */
+    String updateDisplaySurface(int displayId, in Surface surface, int width, int height, int dpi);
+    /** 有界经典可发现；owner 死亡、显式停止或独立计时到期后结束。 */
+    String startBluetoothDiscoverable(IBinder owner, String token, int seconds);
+    String stopBluetoothDiscoverable(String token);
+    /** Select only this app's active local-only Wi-Fi request, using shell NETWORK_SETTINGS. */
+    String startWifiSelection(IBinder owner, String token, String ssid, String bssid, int uid, int protocolFrequency);
+    String stopWifiSelection(String token);
+
+    /** Release stale projection displays, retaining only the named map and detaching its surface. */
+    String prepareProjection(String retainedMapName);
+
+    /** Preserve the complete card gesture, including cancellation and any available pointers. */
+    String touchEvent(int displayId, in MotionEvent event);
+
+    /** 在指定副屏注入一次鼠标右键（长按转换用）。 */
+    String secondaryClick(int displayId, int x, int y);
+
+    /** 右键分阶段第一步：鼠标 hover 定位，不按键（CarUiCaster 在等待期间可让请求失效）。 */
+    String mouseHover(int displayId, int x, int y);
+
+    /** 右键分阶段第二步：在已 hover 位置立即按下/抬起右键，不含悬停等待。 */
+    String secondaryClickButton(int displayId, int x, int y);
+
+    /** 鼠标左键单击（DeX 桌面/任务栏只接受鼠标事件，注入触摸会被 Launcher 忽略）。 */
+    String mouseClick(int displayId, int x, int y);
+
+    /** [0]=MEDIA excluding navigation UID, [1]=navigation UID only; one policy, two PCM sinks. */
+    ParcelFileDescriptor[] startSplitAudioCapture(IBinder owner, int navigationUid);
+
+    String consoleKey(int displayId, int keyCode, int metaState);
+    String readDisplayImePolicy(int displayId);
+
+    /** Copy only the focused native AMap card's UID-owned layers into the caller's bounded RGBA buffer. */
+    int[] captureInstrumentMap(IBinder owner, int displayId, int width, int height,
+                               int maxWidth, int maxHeight, in SharedMemory pixels);
+
+    ParcelFileDescriptor openCallAudio(IBinder owner, long token, long offer, String callId, int rate, ICallAudioRoute route);
+    void closeCallAudio(long token);
+    /** Lease, retry key, first diagnostic sequence, then sanitized diagnostics after the given cursor. */
+    String[] pollCallAudioIdentity(boolean verify, long publishedThrough);
+    String callAudioStatus();
+
+    /** Read-only check for one exact SSID. */
+    boolean hasSavedWifiWithAutojoin(String ssid);
+    boolean isWifiStationJoiningOrConnected(String ssid);
+    String callAudioOfferStatus(long token, long offer);
+    void revokeCallAudio(long token, long offer);
+    boolean setCallOutputJournal(in ParcelFileDescriptor journal, int bootCount);
+    boolean hasCallOutputJournal();
+    boolean attachCallAudioBroker(IBinder broker);
+    /** Watches the app process, independently of the Shizuku daemon binder. */
+    boolean attachHost(IBinder host);
+    /** Capture identity plus main-page status, status alone, or ["focused", parentUniqueId] for focus without pixels. */
+    String[] observeCarWithMap();
+    int[] captureCarWithMap(IBinder owner, in String[] identity,
+                           int maxWidth, int maxHeight, in SharedMemory pixels);
+    /** Media pipe includes a byte count and CLOCK_MONOTONIC sample timestamp per block. */
+    ParcelFileDescriptor[] startTimedAudioCapture(IBinder owner, int navigationUid);
+
+    /** Consult the app after acquiring the shell display lock and just before injection. */
+    String touchMapCard(int displayId, in MotionEvent event, IMapCardTouchAdmission admission);
+}
