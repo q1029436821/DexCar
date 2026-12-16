@@ -31,15 +31,42 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     internal val registration = registrations.incrementAndGet()
-    fun endpointGeneration() = Iap2EndpointGeneration(registration,
-        publisher = { !endpointPublicationRevoked }, current = { !localStopRequested })
+    // Optional ownership check for queued endpoints, including DETECT successors.
+    @Volatile private var endpointOwner: (() -> Boolean)? = null
+    fun bindEndpointOwner(current: () -> Boolean) { endpointOwner = current }
+    // DETECT restarts authentication on the same socket, not the AirPlay re-pair budget.
+    private val pairingRecovery = AtomicBoolean()
+    fun endpointGeneration() = Iap2EndpointGeneration(registration, pairingRecovery = pairingRecovery,
+        publisher = { !endpointPublicationRevoked },
+        current = { !localStopRequested && firstPairTargetIsCurrent && endpointOwner?.invoke() != false },
+        firstPairCurrent = { firstPairTargetIsCurrent })
+    // ctrl may arrive before any endpoint is published. Snapshot the same
+    // logical link as the control reader, even across DETECT on this socket.
+    @Volatile var endpointSource = endpointGeneration()
+        private set
+    fun restartEndpointSource() {
+        endpointSource.retire()
+        endpointSource = endpointGeneration()
+    }
+    @Volatile private var firstPairTarget: (() -> Boolean)? = null
+    fun bindFirstPairTarget(isCurrent: () -> Boolean) { firstPairTarget = isCurrent }
+    val firstPairTargetIsCurrent: Boolean get() = firstPairTarget?.invoke() != false
+    fun completeFirstPair(): Boolean {
+        val target = firstPairTarget ?: return false
+        if (!target() || localStopRequested || endedByIo) return false
+        firstPairTarget = null
+        return true
+    }
+    fun requireFirstPairTarget() {
+        if (!firstPairTargetIsCurrent) throw InterruptedIOException("RFCOMM 目标已切换")
+    }
     @Volatile private var endpointPublicationRevoked = false
     fun revokeEndpointPublication() { endpointPublicationRevoked = true }
     @Volatile var socketClosed = false
         private set
 
     private enum class End { STOPPING, LOCAL, IO }
-    private enum class HudAdmission { ADMITTED, READ_PENDING, REVOKED }
+    private enum class GuardedAdmission { ADMITTED, READ_PENDING, REVOKED }
     private data class IoState(val end: End? = null, val writeCommitted: Boolean = false, val readPending: Boolean = false)
     private val io = AtomicReference(IoState())
     private val closingSocket = AtomicBoolean()
@@ -150,22 +177,45 @@ internal class RfcommTransport<S : Closeable>(
     }
 
     /** One writer under the channel lock. A stop may close the socket while write is blocked. */
-    fun writeOutputFrom(engine: Iap2LinkEngine, stream: () -> OutputStream): Int =
-        writeOutput(engine, prepare = { stream()::write })
+    fun writeOutputFrom(engine: Iap2LinkEngine, silentDetectAllowed: (() -> Boolean)? = null,
+                        stream: () -> OutputStream): Int =
+        writeOutput(engine, silentDetectAllowed, prepare = { stream()::write })
 
     fun writeOutput(engine: Iap2LinkEngine, write: (ByteArray) -> Unit): Int =
         writeOutput(engine, prepare = { write })
 
-    private fun writeOutput(engine: Iap2LinkEngine, prepare: () -> (ByteArray) -> Unit): Int {
+    private fun writeOutput(engine: Iap2LinkEngine, silentDetectAllowed: (() -> Boolean)? = null,
+                            prepare: () -> (ByteArray) -> Unit): Int {
         val containsMfi = engine.outputContainsMfi
         val frames = engine.pendingMfiResults()
         val synchronization = engine.pendingSynchronizationWrite()
         val writes = engine.takeSocketWrites()
-        val hudStart = writes.singleOrNull { it.hudFirst }
+        val bootstrapFrames = engine.takeBootstrapOutput()
+        val guardedStart = writes.singleOrNull { it.hudFirst || it.rfcommControlFirst }
         val bytes = engine.takeOutput()
         if (bytes.isEmpty()) return 0
-        val write = prepare()
-        val prefixSize = hudStart?.offset ?: bytes.size
+        requireFirstPairTarget()
+        if (silentDetectAllowed != null && bytes.contentEquals(Iap2LinkEngine.MARKER)) {
+            // Preparing the stream can race with the reader or a control invitation.
+            if (!silentDetectAllowed() || io.get().let { it.end != null || it.readPending }) return 0
+            val write = prepare()
+            if (admitGuardedWrite() != GuardedAdmission.ADMITTED) return 0
+            try {
+                requireFirstPairTarget()
+                if (!silentDetectAllowed() || io.get().let { it.end != null || it.readPending }) return 0
+                write(bytes)
+                return bytes.size
+            } finally {
+                finishWrite()
+            }
+        }
+        val write = try {
+            prepare()
+        } catch (error: IOException) {
+            engine.reportBootstrapWrite(bootstrapFrames, "write_failed")
+            throw error
+        }
+        val prefixSize = guardedStart?.offset ?: bytes.size
         if (prefixSize != 0) {
             val prefix = if (prefixSize == bytes.size) bytes else bytes.copyOfRange(0, prefixSize)
             val writePrefix: () -> Unit = {
@@ -173,16 +223,16 @@ internal class RfcommTransport<S : Closeable>(
                 write(prefix)
                 if (synchronization != 0L) completedSynchronization = synchronization
             }
-            if (!containsMfi) {
-                writeInterruptibly(writePrefix)
-            } else {
-                try {
-                    writeMfi(writePrefix)
-                } catch (error: IOException) {
-                    val status = if (localStopRequested || Thread.currentThread().isInterrupted) "cancelled" else "write_failed"
-                    frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM $status ${it.label}") }
-                    throw error
-                }
+            // The bootstrap CSMs are ordinary control packets, all in the unguarded prefix.
+            try {
+                if (containsMfi) writeMfi(writePrefix) else writeInterruptibly(writePrefix)
+            } catch (error: IOException) {
+                val status = if (localStopRequested || Thread.currentThread().isInterrupted) "cancelled" else "write_failed"
+                frames.forEach { engine.mfiLog?.invoke("MFi RFCOMM $status ${it.label}") }
+                engine.reportBootstrapWrite(bootstrapFrames, status)
+                throw error
+            }
+            if (containsMfi) {
                 frames.forEach {
                     it.onWritten?.invoke()
                     engine.mfiLog?.invoke("MFi RFCOMM written ${it.label}")
@@ -190,29 +240,49 @@ internal class RfcommTransport<S : Closeable>(
             }
             val writtenAt = System.nanoTime() / 1_000_000
             writes.filter { it.offset < prefixSize }.forEach { engine.socketWriteFinished(it.ticket, writtenAt) }
+            engine.reportBootstrapWrite(bootstrapFrames, "written")
         }
-        if (hudStart != null) {
-            var admission = HudAdmission.REVOKED
+        if (guardedStart?.rfcommControlFirst == true) {
+            val packet = bytes.copyOfRange(prefixSize, bytes.size)
+            val admission = if (engine.canStartRfcommGuardedWrite(guardedStart.ticket))
+                admitGuardedWrite() else GuardedAdmission.REVOKED
+            if (admission != GuardedAdmission.ADMITTED) {
+                engine.socketWriteFinished(guardedStart.ticket, null, sourceRevoked = admission != GuardedAdmission.READ_PENDING)
+                return prefixSize
+            }
+            try {
+                if (io.get().end != null) throw InterruptedIOException("RFCOMM 已结束")
+                requireFirstPairTarget()
+                write(packet)
+                engine.socketWriteFinished(guardedStart.ticket, System.nanoTime() / 1_000_000)
+            } finally {
+                finishWrite()
+            }
+        } else if (guardedStart != null) {
+            var admission = GuardedAdmission.REVOKED
             val stamp = HudSourceWrites.acquireIfCurrent {
-                if (!engine.canStartRfcommHudWrite(hudStart.ticket)) return@acquireIfCurrent false
-                admission = admitHudWrite()
-                admission == HudAdmission.ADMITTED
+                if (!engine.canStartRfcommGuardedWrite(guardedStart.ticket)) return@acquireIfCurrent false
+                admission = admitGuardedWrite()
+                admission == GuardedAdmission.ADMITTED
             }
             if (stamp == 0L) {
-                engine.socketWriteFinished(hudStart.ticket, null, sourceRevoked = admission != HudAdmission.READ_PENDING)
+                engine.socketWriteFinished(guardedStart.ticket, null, sourceRevoked = admission != GuardedAdmission.READ_PENDING)
                 return prefixSize
             }
             try {
                 try {
                     // The first byte orders source publication against submission. Release
                     // that lock before writing the rest of the frame to the blocking stream.
-                    writeFirstHudByte { write(byteArrayOf(bytes[prefixSize])) }
+                    writeFirstHudByte {
+                        requireFirstPairTarget()
+                        write(byteArrayOf(bytes[prefixSize]))
+                    }
                 } finally {
                     HudSourceWrites.release(stamp)
                 }
                 if (localStopRequested) throw InterruptedIOException("RFCOMM HUD 已取消")
                 write(bytes.copyOfRange(prefixSize + 1, bytes.size))
-                engine.socketWriteFinished(hudStart.ticket, System.nanoTime() / 1_000_000)
+                engine.socketWriteFinished(guardedStart.ticket, System.nanoTime() / 1_000_000)
             } finally {
                 finishWrite()
             }
@@ -220,12 +290,12 @@ internal class RfcommTransport<S : Closeable>(
         return bytes.size
     }
 
-    private fun admitHudWrite(): HudAdmission {
-        if (io.get().end != null || Thread.currentThread().isInterrupted) return HudAdmission.REVOKED
+    private fun admitGuardedWrite(): GuardedAdmission {
+        if (io.get().end != null || Thread.currentThread().isInterrupted) return GuardedAdmission.REVOKED
         // The reader has bytes but is waiting for the channel lock held by this writer.
-        if (commitWrite(yieldToReader = true)) return HudAdmission.ADMITTED
+        if (commitWrite(yieldToReader = true)) return GuardedAdmission.ADMITTED
         val state = io.get()
-        return if (state.end == null && state.readPending) HudAdmission.READ_PENDING else HudAdmission.REVOKED
+        return if (state.end == null && state.readPending) GuardedAdmission.READ_PENDING else GuardedAdmission.REVOKED
     }
 
     private fun writeFirstHudByte(write: () -> Unit) {
@@ -257,6 +327,7 @@ internal class RfcommTransport<S : Closeable>(
         if (!commitWrite()) throw InterruptedIOException("RFCOMM 已结束")
         try {
             if (io.get().end != null) throw InterruptedIOException("RFCOMM 已结束")
+            requireFirstPairTarget()
             write()
         } finally {
             finishWrite()
@@ -267,7 +338,8 @@ internal class RfcommTransport<S : Closeable>(
     private fun commitWrite(yieldToReader: Boolean = false): Boolean {
         while (!Thread.currentThread().isInterrupted) {
             val state = io.get()
-            if (state.end != null || state.writeCommitted || (yieldToReader && state.readPending)) return false
+            if (state.end != null || state.writeCommitted || (yieldToReader && state.readPending) ||
+                !firstPairTargetIsCurrent) return false
             if (io.compareAndSet(state, state.copy(writeCommitted = true))) return true
         }
         return false
@@ -410,7 +482,21 @@ internal class RfcommConnections<S : Closeable> {
         reportedIdentity = null
         session.set(owner)
         current.set(owner)
+        pending.compareAndSet(owner, null)
         awaitingHandshake.remove(owner)
+    }
+
+    /** Ordered with retirement and restricted to the socket that supplied the active AirPlay route. */
+    @Synchronized fun completeFirstPair(registration: Long): Boolean =
+        session.get()?.takeIf { it.registration == registration }?.completeFirstPair() == true
+
+    /** Revoke the old producer and release admission before its blocking socket close. */
+    @Synchronized fun retireSupersededFirstPair(): RfcommTransport<S>? {
+        val owner = session.get()?.takeUnless { it.firstPairTargetIsCurrent } ?: return null
+        owner.revokeEndpointPublication()
+        owner.markLocalStop()
+        forget(owner)
+        return owner
     }
 
     @Synchronized fun captureClose(includeWaiting: Boolean = true,

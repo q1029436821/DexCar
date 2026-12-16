@@ -14,11 +14,15 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.MotionEvent
 import android.view.Surface
 import io.github.q1029436821.dexcar.BuildConfig
+import io.github.q1029436821.dexcar.carui.AmapEntry
+import io.github.q1029436821.dexcar.carui.MapPresentation
+import io.github.q1029436821.dexcar.carui.amapStartArguments
 import java.lang.reflect.Method
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -61,6 +65,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
     private val appContext: Context? get() = hostContext.context
+
+    override fun divertedPlaybackCounts(): IntArray {
+        val context = appContext ?: return intArrayOf()
+        val uid = context.applicationInfo.uid
+        if (android.os.Binder.getCallingUid() != uid) return intArrayOf()
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            val audio = checkNotNull(context.getSystemService(android.media.AudioManager::class.java))
+            io.github.q1029436821.dexcar.yadea.HeadsetPlayback.divertedCounts(audio, uid)
+        } catch (_: Exception) {
+            intArrayOf()
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
     private val callAudioLifetime = CallAudioServiceLifetime()
     private val idle = ShellServiceIdle(SystemClock.elapsedRealtime(), IDLE_TIMEOUT_MS)
     private val idleExecutor = Executors.newSingleThreadScheduledExecutor { task ->
@@ -242,6 +262,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    override fun isWifiSelectionAwaitingChoice(token: String): Boolean =
+        android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid && wifiSelection.isAwaitingChoice(token)
+
     override fun hasSavedWifiWithAutojoin(ssid: String): Boolean {
         if (android.os.Binder.getCallingUid() != appContext?.applicationInfo?.uid) return false
         val identity = android.os.Binder.clearCallingIdentity()
@@ -264,6 +287,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     override fun stopBluetoothDiscoverable(token: String): String {
         val identity = android.os.Binder.clearCallingIdentity()
         return try { bluetoothDiscovery.stop(token) }
+        finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun renewBluetoothDiscoverable(token: String): String {
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try { bluetoothDiscovery.renew(token) }
         finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
@@ -300,6 +329,45 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         } finally { android.os.Binder.restoreCallingIdentity(identity) }
     }
 
+    @Synchronized override fun startWechatSplitCapture(owner: IBinder, navigationUid: Int, wechatUid: Int,
+                                                       offer: IWechatAudioOffer): Array<ParcelFileDescriptor>? {
+        val context = appContext ?: return null
+        if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
+            Build.VERSION.SDK_INT < 37 || Process.myUid() != 2000 || wechatUid < 10000) return null
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            if (context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid != wechatUid) return null
+            playbackAudio.stop()
+            splitPlaybackAudio.stop()
+            splitCaptureRequested = true
+            splitPlaybackAudio.start(context, owner, navigationUid, timedMedia = true,
+                wechat = WechatCallAudio(context, wechatUid, offer, ::acceptsCallAudio))
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    private fun wechatWindow(caller: String, answer: Boolean, guard: IWechatClickGuard?): Boolean {
+        val context = appContext ?: return false
+        val uid = android.os.Binder.getCallingUid()
+        if (uid != context.applicationInfo.uid || uid !in 10000..99999 ||
+            Process.myUid() != 2000 || !acceptsCallAudio()) return false
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            WechatVoiceWindow.inspect(caller, answer, guard)
+        } finally {
+            android.os.Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    override fun findWechatVoiceWindow(caller: String) = wechatWindow(caller, false, null)
+
+    override fun clickWechatVoiceButton(caller: String, answer: Boolean, guard: IWechatClickGuard) =
+        wechatWindow(caller, answer, guard)
+
+    override fun setWechatIncoming(owner: IBinder, incoming: Boolean) {
+        if (acceptsCallAudio() && android.os.Binder.getCallingUid() == appContext?.applicationInfo?.uid)
+            splitPlaybackAudio.setWechatIncoming(owner, incoming)
+    }
+
     @Synchronized override fun stopAudioCapture() {
         val identity = android.os.Binder.clearCallingIdentity()
         try {
@@ -311,6 +379,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun audioCaptureStatus(): String = if (splitCaptureRequested) splitPlaybackAudio.status else playbackAudio.status
+
+    @Synchronized override fun requestPlaybackMediaRefresh(owner: IBinder, admission: IPlaybackMediaRefreshAdmission): Boolean =
+        if (splitCaptureRequested) splitPlaybackAudio.requestMediaRefresh(owner, admission)
+        else playbackAudio.requestMediaRefresh(owner, admission)
 
     // Both Shizuku constructor paths run after ActivityThread.systemMain().
     private fun packageContextForCaller(packageName: String, callerUid: Int): Context? {
@@ -336,7 +408,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     /**
-     * DeX 副屏走 [VirtualDisplayConfig]，把合成刷新率钉在 60Hz。
+     * DeX 副屏走 [VirtualDisplayConfig]，把合成刷新率钉在请求值。
      * 只设编码器 KEY_FRAME_RATE 不会限制 VirtualDisplay：默认会按 120Hz 出重复帧，
      * 编码码率和发热翻倍而有效画面不变（S24+ 实测 20s 2296 帧 / 114.8fps）。
      */
@@ -347,12 +419,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         width: Int,
         height: Int,
         dpi: Int,
-        surface: Surface,
+        surface: Surface?,
         flags: Int,
         dexPublic: Boolean,
         refreshHz: Int,
     ): VirtualDisplay? {
-        if (dexPublic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (dexPublic && surface != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val config = VirtualDisplayConfig.Builder(name, width, height, dpi)
                 .setSurface(surface)
                 .setFlags(flags)
@@ -374,7 +446,6 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         refreshHz: Int,
     ): String {
         val ctx = appContext ?: return "ERR 没有 Context"
-        if (surface == null) return "ERR surface=null"
         // 关键：Android 17 的 DisplayManagerService 会校验 packageName 与调用 uid 的包列表。
         // UserService 的 uid 是 shell(2000)，Context 却是宿主 App 的（io.github.q1029436821.dexcar）→
         //   SecurityException: packageName must match the owner uid
@@ -401,9 +472,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             // cardeck 2026-10-23 实测：虚拟屏必须进自己的 DisplayGroup，否则物理主屏
             // 断电/锁屏时整组跟着 OFF（车机侧表现为黑屏/冻结）。OWN_DISPLAY_GROUP 要求
             // TRUSTED（shell 已具备）；ALWAYS_UNLOCKED 另有权限，部分 ROM 不给，故三级降级。
-            val ownGroup = 1 shl 11
-            val alwaysUnlocked = 1 shl 12
-            // DeX 走 Dextop 验证过的 OEM_MANAGED 组合：public/trusted + OWN_CONTENT_ONLY。
+            val ownGroup = SpikeShell.OWN_DISPLAY_GROUP_FLAG
+            val alwaysUnlocked = SpikeShell.ALWAYS_UNLOCKED_DISPLAY_FLAG
+            // DeX 走 OEM_MANAGED 组合：public/trusted + OWN_CONTENT_ONLY。
             // 不要 OWN_FOCUS / OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED：三星把这类副屏当成
             // 普通虚拟屏，DeX 的 SecondaryLauncher 反而不会接管。
             val ownContentOnly = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
@@ -453,8 +524,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             displayCreationFlags[vd.display.displayId] = candidate
                             // Trusted secondary displays still default to FALLBACK_DISPLAY on some ROMs.
                             // Set this before launching any activity so search keyboards join the encoded display.
-                            val ime = ShellDisplayIme.configure(vd.display.displayId, candidate and trusted != 0)
-                            val grantedFlags = runCatching { "0x${vd.display.flags.toString(16)}" }.getOrDefault("unknown")
+                            val flagsGranted = runCatching { vd.display.flags }.getOrNull()
+                            val ime = ShellDisplayWindow.configureIme(vd.display, flagsGranted)
+                            val grantedFlags = flagsGranted?.let { "0x${it.toString(16)}" } ?: "unknown"
                             val failures = failedCandidates.joinToString(" | ").ifEmpty { "none" }
                             val msg = "OK id=${vd.display.displayId} flags=0x${candidate.toString(16)} package=$pkg " +
                                 "refresh=${if (dexPublic) "${refreshHz}Hz" else "default"} ime=$ime " +
@@ -488,6 +560,29 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         "OK released=$had"
     }
 
+    override fun restoreProjectionDisplayPower(owner: IBinder, displayId: Int): String = synchronized(lock) {
+        // Keep release and surface detachment serialized with the per-display request.
+        if (displayId <= 0 || !owner.isBinderAlive || !displayLease.owns(owner)) return@synchronized "stale"
+        val vd = displays[displayId] ?: return@synchronized "missing"
+        runCatching {
+            val target = vd.display
+            if (!target.isValid || target.displayId != displayId || vd.surface?.isValid != true ||
+                (target.name != "dexcar-d1" && !target.name.startsWith("dexcar-map-"))) return@synchronized "inactive"
+            if (target.state != Display.STATE_OFF) return@synchronized "already_changed"
+            // This is deliberately display-scoped. Never use a device wake or a global power fallback.
+            val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val instance = api.getMethod("getInstance").invoke(null)
+            val identity = android.os.Binder.clearCallingIdentity()
+            val result = try {
+                api.getMethod("requestDisplayPower", Integer.TYPE, Integer.TYPE)
+                    .invoke(instance, displayId, Display.STATE_ON)
+            } finally {
+                android.os.Binder.restoreCallingIdentity(identity)
+            }
+            "accepted=$result"
+        }.getOrElse { "failed=${(it.cause ?: it).javaClass.simpleName}" }
+    }
+
     override fun updateDisplaySurface(displayId: Int, surface: Surface?, width: Int, height: Int, dpi: Int): String = synchronized(lock) {
         val vd = displays[displayId] ?: return@synchronized "ERR display=$displayId missing"
         runCatching {
@@ -497,7 +592,12 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 displaySizes[displayId] = size
             }
             vd.surface = surface
-            "OK display=$displayId ${width}x$height surface=${surface != null}"
+            // A resized or reused map display can return to the ROM's default keyboard policy.
+            val ime = if (surface != null && vd.display.name.startsWith("dexcar-map-")) {
+                val grantedFlags = runCatching { vd.display.flags }.getOrNull()
+                " ime=${ShellDisplayWindow.configureIme(vd.display, grantedFlags, checkFirst = true)}"
+            } else ""
+            "OK display=$displayId ${width}x$height surface=${surface != null}$ime"
         }.getOrElse { "ERR ${it.message}" }
     }
 
@@ -511,9 +611,18 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         displays.remove(displayId)
         displaySizes.remove(displayId)
         displayCreationFlags.remove(displayId)
+        mapTouches.remove(displayId)
         mouseHoveringDisplays.remove(displayId)
         if (display === vd) display = displays.values.lastOrNull()
         "OK released=${vd != null} remaining=${displays.size}"
+    }
+
+    override fun closeMediaCardDisplay(displayId: Int): String = synchronized(lock) {
+        val owned = displays[displayId] ?: return@synchronized "OK released=false"
+        if (owned.display.name != SpikeShell.MEDIA_CARD_DISPLAY_NAME) return@synchronized "ERR not a media display"
+        val mode = ShellDisplayWindow.destroyContentOnRemoval(displayId)
+        if (mode != "destroy") return@synchronized "UNSUPPORTED contentOnRemoval=$mode"
+        "${releaseDisplayById(displayId)} contentOnRemoval=$mode"
     }
 
     override fun prepareProjection(retainedMapName: String): String = synchronized(lock) {
@@ -665,20 +774,27 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private var setDisplayIdMethod: Method? = null
     private var inputError: String = "未初始化"
 
-    override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayIme.read(displayId)
+    override fun readDisplayImePolicy(displayId: Int): String = ShellDisplayWindow.readIme(displayId)
 
-    override fun observeCarWithMap(): Array<String>? {
+    override fun observeCarWithMap() = observeNativeMap(io.github.q1029436821.dexcar.session.CarWithSourceProvider.Xiaomi.packageName)
+    override fun observeCarPlusMap() = observeNativeMap(io.github.q1029436821.dexcar.session.CarWithSourceProvider.Oppo.packageName)
+
+    override fun observeSystemCarLifeMap(ownerPackage: String): Array<String>? =
+        if (ownerPackage in io.github.q1029436821.dexcar.session.StartupRequirements.SYSTEM_MAP_PACKAGES) observeNativeMap(ownerPackage) else null
+
+    private fun observeNativeMap(owner: String): Array<String>? {
         val ctx = appContext ?: return null
         if (android.os.Binder.getCallingUid() != ctx.applicationInfo.uid ||
             android.os.Process.myUid() !in listOf(0, 2000)) return null
         val token = android.os.Binder.clearCallingIdentity()
-        return try { ShellCarWithMap.observe(ctx) } catch (_: Exception) { null }
+        return try { ShellCarWithMap.observe(ctx, owner) } catch (_: Exception) { null }
         catch (_: LinkageError) { null }
         finally { android.os.Binder.restoreCallingIdentity(token) }
     }
 
-    override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, maxWidth: Int,
-                                   maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
+    override fun captureCarWithMap(owner: IBinder, identity: Array<String>?, areaWidth: Int,
+                                    areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                    pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -687,8 +803,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                 android.os.Process.myUid() !in listOf(0, 2000)) return null
             val token = android.os.Binder.clearCallingIdentity()
             try {
-                ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, maxWidth, maxHeight, memory,
-                    allowUnfocusedMap = true) {
+                ShellInstrumentMap.capture(ctx, source.id, source.width, source.height, areaWidth, areaHeight,
+                    fillBackground, cropLeft, memory,
+                    source = source) {
                     owner.isBinderAlive && ShellCarWithMap.matches(ctx, source)
                 }
             } catch (_: Exception) { null }
@@ -698,7 +815,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun captureInstrumentMap(owner: IBinder, displayId: Int, width: Int, height: Int,
-                                      maxWidth: Int, maxHeight: Int, pixels: android.os.SharedMemory?): IntArray? {
+                                      areaWidth: Int, areaHeight: Int, fillBackground: Boolean, cropLeft: Int,
+                                      pixels: android.os.SharedMemory?): IntArray? {
         if (pixels == null) return null
         return pixels.use { memory ->
             val ctx = appContext ?: return null
@@ -711,7 +829,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     val vd = displays[displayId] ?: return null
                     vd to (vd.surface ?: return null)
                 }
-                ShellInstrumentMap.capture(ctx, displayId, width, height, maxWidth, maxHeight, memory) {
+                ShellInstrumentMap.capture(ctx, displayId, width, height, areaWidth, areaHeight, fillBackground, cropLeft, memory) {
                     synchronized(lock) {
                         val size = displaySizes[displayId]
                         val actual = android.graphics.Point()
@@ -770,6 +888,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     override fun touchEvent(displayId: Int, event: MotionEvent): String = injectTouchEvent(displayId, event)
+
 
     /**
      * 三星 DeX 的桌面右键：先用鼠标 hover 定位，再注入 secondary button 的 down/up。
@@ -888,10 +1007,30 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         return MouseButtonSequence.reply(outcome)
     }
 
-    override fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission?): String =
-        injectTouchEvent(displayId, event) { admission?.isCurrent() == true }
 
-    private fun injectTouchEvent(displayId: Int, event: MotionEvent, isCurrent: (() -> Boolean)? = null): String = synchronized(lock) {
+    override fun startAmapActivity(displayId: Int, layout: Int, entry: Int, admission: IMapCardTouchAdmission?): String {
+        val scene = MapPresentation.entries.firstOrNull { it.mode == layout } ?: return "ERR invalid map layout"
+        val target = AmapEntry.entries.getOrNull(entry) ?: return "ERR invalid AMap entry"
+        if (admission == null) return "ERR map activity admission missing"
+        fun mapDisplay() = displays[displayId]?.display?.takeIf { it.isValid && it.name == "dexcar-map-amap" }
+        val expected = synchronized(lock) { mapDisplay() } ?: return "ERR map display missing"
+        val identity = android.os.Binder.clearCallingIdentity()
+        return try {
+            ShellAmapActivity.start(amapStartArguments(displayId, scene, target)) {
+                synchronized(lock) { mapDisplay() === expected && admission.isCurrent() }
+            }
+        } catch (error: Exception) {
+            "ERR map activity ${error.cause?.message ?: error.message}"
+        } finally { android.os.Binder.restoreCallingIdentity(identity) }
+    }
+
+    override fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission?): String {
+        if (admission != null) return injectTouchEvent(displayId, event, admission)
+        event.recycle()
+        return "ERR map input admission missing"
+    }
+
+    private fun injectTouchEvent(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission? = null): String = synchronized(lock) {
         if (!displays.containsKey(displayId)) {
             event.recycle()
             return@synchronized "ERR display=$displayId missing"
@@ -901,8 +1040,25 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return@synchronized "ERR $inputError"
         }
         event.source = InputDevice.SOURCE_TOUCHSCREEN
-        // This is the service's unmarshalled copy; sendAsync recycles it after injection.
-        if (sendAsync(displayId, event, isCurrent)) "OK" else "ERR $inputError"
+        if (admission == null) {
+            // The legacy caller passes an unguarded event. sendAsync owns its unmarshalled copy.
+            return@synchronized if (sendAsync(displayId, event)) "OK" else "ERR $inputError"
+        }
+        try {
+            setDisplayIdMethod!!.invoke(event, displayId)
+            val state = mapTouches.getOrPut(displayId) { ShellMapTouchState() }
+            val sent = state.dispatch(admission.asBinder(), event.downTime, event.actionMasked, admission::isCurrent) {
+                // Resolve gesture edges before releasing the display lock. Moves stay asynchronous
+                // on the resolved stream, and are drained by the terminal edge before handoff.
+                val mode = if (event.actionMasked == MotionEvent.ACTION_MOVE) 0 else 1
+                injectMethod!!.invoke(inputManager, event, mode) != false
+            }
+            if (sent) "OK" else "ERR map input retired or rejected"
+        } catch (error: Exception) {
+            "ERR map input ${error.javaClass.simpleName}: ${error.message}"
+        } finally {
+            event.recycle()
+        }
     }
 
     override fun consoleKey(displayId: Int, keyCode: Int, metaState: Int): String = synchronized(lock) {
@@ -921,17 +1077,14 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }.getOrElse { "ERR ${it.javaClass.simpleName}" }
     }
 
-    private fun sendAsync(displayId: Int, event: MotionEvent, isCurrent: (() -> Boolean)? = null): Boolean {
+    private fun sendAsync(displayId: Int, event: MotionEvent): Boolean {
         if (!ensureInput()) return false
         return try {
             setDisplayIdMethod!!.invoke(event, displayId)
             // 0 = INJECT_INPUT_EVENT_MODE_ASYNC：立即返回，不阻塞触摸线程
-            sendIfMapCardLayoutCurrent(isCurrent) {
-                val result = injectMethod!!.invoke(inputManager, event, 0)
-                val ok = result !is Boolean || result
-                if (!ok) inputError = "inject 返回 false (display=$displayId)"
-                ok
-            }
+            val ok = injectMethod!!.invoke(inputManager, event, 0) != false
+            if (!ok) inputError = "inject 返回 false (display=$displayId)"
+            ok
         } catch (t: Throwable) {
             inputError = "${t.javaClass.simpleName}: ${t.message}"
             Log.w(TAG, "inject(async) 失败: $t")
@@ -1039,7 +1192,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         if (inputManager != null && injectMethod != null && setDisplayIdMethod != null) return true
         // 服务刚起来时 appContext / InputManager 偶尔还没就绪；连续重试，
         // 避免一次瞬时失败后整段触摸都报 “未初始化”。
-        repeat(3) { attempt ->
+        repeat(3) {
             inputError = "未初始化"
             val ctx = appContext
             if (ctx == null) {
@@ -1149,13 +1302,14 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private companion object {
         private const val TAG = "DexCar-SpikeShell"
         private const val IDLE_TIMEOUT_MS = 3 * 60_000L
-        /** DeX 虚拟屏的合成刷新率；必须与编码器 60fps 对齐，避免 120Hz 重复帧。 */
+        /** DeX 虚拟屏的合成刷新率默认值（实际由调用方传 refreshHz 对齐编码器）。 */
         private const val DEX_REFRESH_RATE_HZ = 60f
         private val lock = Any()
         private var display: VirtualDisplay? = null
         private val displays = LinkedHashMap<Int, VirtualDisplay>()
         private val displaySizes = LinkedHashMap<Int, Triple<Int, Int, Int>>()
         private val displayCreationFlags = LinkedHashMap<Int, Int>()
+        private val mapTouches = mutableMapOf<Int, ShellMapTouchState<IBinder>>()
         /** 已成功注入过 HOVER_ENTER、系统侧指针仍处于 hovering 的 display；只在 lock 内读写。 */
         private val mouseHoveringDisplays = HashSet<Int>()
         private val displayLease = DisplayOwnerLease<IBinder>(lock) {
@@ -1168,6 +1322,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             displays.clear()
             displaySizes.clear()
             displayCreationFlags.clear()
+            mapTouches.clear()
             mouseHoveringDisplays.clear()
             display = null
         }

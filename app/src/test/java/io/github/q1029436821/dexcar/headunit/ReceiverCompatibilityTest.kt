@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReceiverCompatibilityTest {
+    @Test fun nbtEvoSuggestionOnlyAppliesToMismatchedBmwProfiles() {
+        for (id in listOf("bmw_id85", "bmw_id9")) {
+            assertTrue(ReceiverCompatibility.suggestBmwId6(id, "F34-NBTEvo-0716"))
+            assertTrue(ReceiverCompatibility.suggestBmwId6(id, "BMW NBT-EVO"))
+            for (model in listOf(null, "NBT", "MGU-55", "IDC23", "BMW"))
+                assertFalse(ReceiverCompatibility.suggestBmwId6(id, model))
+        }
+        for (id in listOf(null, "bmw_id6", "winplay", "generic", HeadUnitProfiles.MOTORCYCLE_ID))
+            assertFalse(ReceiverCompatibility.suggestBmwId6(id, "F34-NBTEvo-0716"))
+    }
+
     @Test fun motorcycleKeepsTheMguProtocolAndSkipsBluetoothHandoff() {
         val bmw = HeadUnitProfiles.BMW_ID85
         val motorcycle = HeadUnitProfiles.builtin.single { it.label == "通用摩托车" }
@@ -27,7 +38,7 @@ class ReceiverCompatibilityTest {
         assertTrue(id9.screenResourceLifecycleEnabled(false))
         assertFalse(id9.mbuxScreenBootstrap)
         assertTrue(id9.id9ScreenBootstrap)
-        HeadUnitProfiles.builtin.filter { it.id != id9.id }.forEach { assertFalse(it.id9ScreenBootstrap) }
+        assertEquals(setOf(id9, HeadUnitProfiles.WIRELESS_BOX), HeadUnitProfiles.builtin.filter { it.id9ScreenBootstrap }.toSet())
         assertFalse(ReceiverCompatibility.useBmwBootstrap(id9.id, "BMW IDC23"))
         assertTrue(ReceiverCompatibility.useBmwBootstrap(HeadUnitProfiles.BMW_ID85.id, "BMW MGU"))
         assertFalse(id9.dropProfilesBeforeIap2)
@@ -47,13 +58,6 @@ class ReceiverCompatibilityTest {
         assertEquals(listOf(17000,7000), HeadUnitProfiles.WINPLAY.fallbackAirplayPorts)
     }
 
-    @Test fun replacedMercedesProfileDisablesTheOldMbuxBootstrap() {
-        assertFalse(HeadUnitProfiles.MERCEDES_MBUX.mbuxScreenBootstrap)
-        assertTrue(HeadUnitProfiles.MERCEDES_MBUX.screenResourceLifecycleEnabled(false))
-        HeadUnitProfiles.builtin.filter { it.id != "mercedes_mbux" }.forEach {
-            assertFalse(it.id, it.mbuxScreenBootstrap)
-        }
-    }
     @Test fun desktopAudioCompatibilityRequiresDesktopProfileOrCurrentIdentity() {
         assertTrue(ReceiverCompatibility.isDesktopReceiver("winplay", null))
         assertTrue(ReceiverCompatibility.isDesktopReceiver("bmw_id85", "WinPlay receiver"))

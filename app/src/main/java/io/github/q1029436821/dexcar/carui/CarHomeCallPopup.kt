@@ -1,6 +1,5 @@
 package io.github.q1029436821.dexcar.carui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -34,9 +32,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun CarHomeCallPopup(activity: CarHomeActivity, modifier: Modifier = Modifier) {
-    val updates = remember(activity) { CarCallPopup.updates(activity) }
-    val initial = remember(activity) { CarCallPopup.current(activity) }
+internal fun CarHomeCallPopup(home: CarHomeWindow, modifier: Modifier = Modifier) {
+    val updates = remember(home) { CarCallPopup.updates(home.context) }
+    val initial = remember(home) { CarCallPopup.current(home.context) }
     val current by updates.collectAsState(initial = initial)
     val popup = current ?: return
     val layout by CarDisplayLayout.state.collectAsState()
@@ -51,25 +49,25 @@ internal fun CarHomeCallPopup(activity: CarHomeActivity, modifier: Modifier = Mo
             contentAlignment = Alignment.TopCenter) {
             Column(
                 Modifier.widthIn(max = 360.dp).fillMaxWidth(0.92f)
-                    .background(Color(0xFF171B24), RoundedCornerShape(20.dp))
+                    .carGlass(20.dp, CarGlass.Popup)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(popup.title, color = Color(0xFFD6DFEF), style = MaterialTheme.typography.titleMedium)
-                Text(popup.caller, color = Color.White, style = MaterialTheme.typography.headlineSmall,
+                Text(carString(popup.titleRes), color = CarMuted, style = MaterialTheme.typography.titleMedium)
+                Text(popup.callerLabel ?: carString(popup.fallbackLabelRes), color = CarInk, style = MaterialTheme.typography.headlineSmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     for (action in popup.actions) {
                         key(popup, action) {
                             Button(
-                                onClick = { popup.dispatch(activity, action, activity::ownsCallPopup) },
+                                onClick = { popup.dispatch(home.context, action, home::ownsCallPopup) },
                                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).then(
                                     if (popup.actions.first() == action) Modifier.focusRequester(firstAction) else Modifier,
                                 ),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(action.color),
                                     contentColor = Color.White),
-                            ) { Text(action.label) }
+                            ) { Text(carString(popup.actionLabel(action))) }
                         }
                     }
                 }

@@ -40,7 +40,7 @@ class CarBluetoothReceiver : BroadcastReceiver() {
         }
         val app = context.applicationContext
         // 每次都读开关：进程可能刚被广播冷启动，无内存缓存可依赖
-        val shouldForward = SettingsStore.autoConnect || DexCarRepo.hasCurrentSession
+        val shouldForward = DexCarRepo.hasCurrentSession || (SettingsStore.autoConnect && !SettingsStore.standbyPaused)
 
         val device = deviceOf(intent)
         if (device == null) {

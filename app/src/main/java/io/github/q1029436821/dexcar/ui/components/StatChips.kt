@@ -1,7 +1,6 @@
 package io.github.q1029436821.dexcar.ui.components
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Security
@@ -28,7 +26,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
@@ -36,6 +33,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.q1029436821.dexcar.R
 import io.github.q1029436821.dexcar.core.AudioStats
 import io.github.q1029436821.dexcar.core.PipelineDiagnostics
 import io.github.q1029436821.dexcar.core.SessionSnapshot
@@ -44,7 +42,6 @@ import io.github.q1029436821.dexcar.ui.theme.AmberWarning
 import io.github.q1029436821.dexcar.ui.theme.ElectricCyan
 import io.github.q1029436821.dexcar.ui.theme.MintGreen
 import io.github.q1029436821.dexcar.ui.theme.MonoMetric
-import io.github.q1029436821.dexcar.ui.theme.StrokeGlass
 import io.github.q1029436821.dexcar.ui.theme.SurfaceInset
 import io.github.q1029436821.dexcar.ui.theme.TextSecondary
 import java.util.Locale
@@ -102,9 +99,7 @@ private fun StatChip(
     Row(
         modifier = modifier
             .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(SurfaceInset.copy(alpha = 0.65f))
-            .border(1.dp, StrokeGlass, RoundedCornerShape(16.dp))
+            .liquidSurface(16.dp, SurfaceInset.copy(alpha = 0.58f), accent.copy(alpha = 0.24f))
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -146,7 +141,7 @@ private fun VideoChip(video: VideoStats, modifier: Modifier = Modifier) {
     val idle = video.fps <= 0
     val accent = if (idle) TextSecondary else ElectricCyan
     val value = if (idle) {
-        "未推流"
+        stringResource(R.string.phone_no_stream)
     } else {
         buildString {
             append(video.fps).append(" fps")
@@ -159,7 +154,7 @@ private fun VideoChip(video: VideoStats, modifier: Modifier = Modifier) {
         }
     }
     StatChip(
-        label = "视频",
+        label = stringResource(R.string.phone_video),
         value = value,
         accent = accent,
         leadingIcon = Icons.Rounded.Videocam,
@@ -171,10 +166,10 @@ private fun VideoChip(video: VideoStats, modifier: Modifier = Modifier) {
 @Composable
 private fun AudioChip(audio: AudioStats, pipeline: PipelineDiagnostics, modifier: Modifier = Modifier) {
     val (accent, state) = when {
-        !pipeline.active -> TextSecondary to "待机"
-        audio.ducking -> AmberWarning to "导航闪避中"
-        audio.playing -> MintGreen to "播放中"
-            else -> TextSecondary to "待机"
+        !pipeline.active -> TextSecondary to stringResource(R.string.phone_standby)
+        audio.ducking -> AmberWarning to stringResource(R.string.phone_ducking_for_navigation)
+        audio.playing -> MintGreen to stringResource(R.string.phone_playing)
+            else -> TextSecondary to stringResource(R.string.phone_standby)
     }
     val value = buildString {
         if (pipeline.active && pipeline.audioReady && pipeline.audioCodec.isNotEmpty()) {
@@ -183,7 +178,7 @@ private fun AudioChip(audio: AudioStats, pipeline: PipelineDiagnostics, modifier
         } else append(state)
     }
     StatChip(
-        label = "音频",
+        label = stringResource(R.string.phone_audio),
         value = value,
         accent = accent,
         leadingIcon = Icons.Rounded.Navigation,
@@ -204,9 +199,9 @@ private fun ShizukuChip(
     StatChip(
         label = "Shizuku",
         value = when {
-            ready -> "增强已启用 · 静默入网、真实蓝牙 MAC"
+            ready -> stringResource(R.string.phone_shizuku_enhanced_mode)
             !degradedHint.isNullOrBlank() -> degradedHint
-            else -> "未启用 · 点此设置"
+            else -> stringResource(R.string.phone_off_tap_to_set_up)
         },
         accent = if (ready) MintGreen else TextSecondary,
         leadingIcon = Icons.Rounded.Security,

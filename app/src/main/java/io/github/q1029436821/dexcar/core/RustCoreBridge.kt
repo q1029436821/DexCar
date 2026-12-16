@@ -26,6 +26,9 @@ object RustCoreBridge {
      * 保证不走手机流量；返回 Linux FD（已 detach），失败返回 -1。
      */
     interface SocketProvider {
+        fun pairingRecoveryPending(): Boolean = false
+        fun pairingRecoveryAllowed(begin: Boolean, wifiIapId: Long): Boolean = false
+        fun pairingRecoveryBluetooth(): Boolean = false
         fun openTcpFd(host: String, port: Int, timeoutMs: Int): Int
         /** port=0 binds an ephemeral, network-scoped receive socket without connecting a peer. */
         fun openUdpFd(host: String, port: Int): Int
@@ -39,12 +42,14 @@ object RustCoreBridge {
         fun onState(state: String, detail: String)
 
         fun verifyMfiSap(certificate: ByteArray, transcript: ByteArray, signature: ByteArray): Boolean =
-            io.github.q1029436821.dexcar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature)
+            io.github.q1029436821.dexcar.iap2.Mfi3AccessoryVerifier.verifySap(certificate, transcript, signature, ::onLog)
 
         fun onLog(line: String)
-        fun onCarWithReopen(attempt: Long, startup: Boolean) {}
+        fun onQueuedMediaDiagnostic(line: String, eventWallMs: Long) = onLog(line)
+        fun onCarWithReopen(attempt: Long, startup: Boolean, ticket: Long) {}
         fun onPipeline(json: String) {}
         fun onEventChannel(rtsp: Long, uptime: Long, cause: String, videoTcp: String) {}
+        fun onCarLifeMedia(json: String) {}
         fun onCarWithNavigation(token: Long, json: String) {
             io.github.q1029436821.dexcar.navigation.CarWithNavigation.receive(token, json)
         }
@@ -57,7 +62,12 @@ object RustCoreBridge {
         fun onReceiverUi(kind: String, payload: String) {}
         /** Consumer media usage, or a CarConsoleKey event when the projected source is the local UI. */
         fun onMediaKey(usage: Int) {}
+        fun prepareMediaKey(usage: Int): () -> Unit = { onMediaKey(usage) }
+        /** Called at native receipt, before the input queue; running the result delivers it later. */
+        fun prepareMediaKeyInput(usage: Int): Runnable = prepareMediaKey(usage).let { action -> Runnable { action() } }
         fun onReceiverAudioTake(taken: Boolean) {}
+        /** CarWith PCM16. An empty buffer clears the lane, except channels=1 drains TTS. */
+        fun onM2ProAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray) {}
         /** Voice button routed to the phone assistant only for the self-rendered source. */
         fun onVoiceAssistant() {}
         /** Authenticated type107 PCM16 mono, scoped to one capture; empty/end closes its pipe. */
@@ -77,8 +87,10 @@ object RustCoreBridge {
             io.github.q1029436821.dexcar.iap2.WifiIap2Bridge.start(id, deviceId, deviceName, profileId)
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0,
-            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true): Boolean =
-            io.github.q1029436821.dexcar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis, eventChannel)
+            receivedAtMillis: Long = System.nanoTime() / 1_000_000, eventChannel: Boolean = true,
+            standalone: Boolean = false, replyGeneration: Long = -1L): Boolean =
+            io.github.q1029436821.dexcar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck, receivedAtMillis,
+                eventChannel, standalone, replyGeneration)
         fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
             io.github.q1029436821.dexcar.navigation.HudSourceWrites.acquireIfCurrent {
                 io.github.q1029436821.dexcar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
@@ -98,7 +110,8 @@ object RustCoreBridge {
      */
     interface TouchListener {
         /** Android action with any pointer index and ordered [id, x, y] triples. */
-        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, action: Int, pointers: IntArray)
+        fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
+                         action: Int, pointers: IntArray)
     }
 
     external fun nativeTouchGrantCurrent(engineGeneration: Long, screenGrant: Long): Boolean
@@ -108,6 +121,7 @@ object RustCoreBridge {
     fun setTouchListener(listener: TouchListener?) = nativeSetTouchListener(listener)
 
     external fun nativeInitLogger()
+    external fun nativeFlushMediaDiagnosticsForExport()
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
@@ -154,6 +168,11 @@ object RustCoreBridge {
     external fun nativePrepareCarWith(configJson: String, owner: Long, cachedWidth: Int, cachedHeight: Int,
                                       validator: CarWithCanvasValidator?): Boolean
     external fun nativeStopCarWith(owner: Long)
+    external fun nativeCarWithInitialLaunchFinished(owner: Long)
+    external fun nativeCarWithNeedsInitialEntry(owner: Long): Boolean
+    external fun nativeCarWithReopenCurrent(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithSubmitReopen(owner: Long, ticket: Long): Boolean
+    external fun nativeCarWithFinishReopen(owner: Long, ticket: Long)
 
     // JNI asks only when a cached or live receiver viewport becomes available.
     private fun resolveCarWithSourceMode(width: Int, height: Int, fps: Int): IntArray {
@@ -175,6 +194,15 @@ object RustCoreBridge {
 
     external fun nativeStartYadeaSource(configJson: String, owner: Long, width: Int, height: Int, fps: Int,
                                         confirmed: Boolean, listener: YadeaSourceListener): Boolean
+    external fun nativePackNv21(
+        y: java.nio.ByteBuffer, yBase: Int,
+        u: java.nio.ByteBuffer, uBase: Int,
+        v: java.nio.ByteBuffer, vBase: Int,
+        left: Int, top: Int, width: Int, height: Int,
+        yRowStride: Int, yPixelStride: Int,
+        uRowStride: Int, uPixelStride: Int,
+        vRowStride: Int, vPixelStride: Int,
+    ): ByteArray?
     external fun nativeYadeaTouch(owner: Long, action: Int, x: Int, y: Int): Boolean
     external fun nativeYadeaRequestKeyFrame(owner: Long)
 
@@ -194,7 +222,7 @@ object RustCoreBridge {
     external fun nativeCanKeepWifiSession(): Boolean
     external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
         hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean,
-        hudReplayRoute: Long, hudReplayComponent: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
+        hudReplayRoute: Long, hudReplayComponent: Int, hudReplayManeuverIndex: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?
@@ -203,7 +231,7 @@ object RustCoreBridge {
     external fun nativeWifiIap2DestinationCurrent(id: Long, generation: Long): Boolean
     external fun nativeWifiIap2NavigationConfirmed(id: Long, generation: Long, route: Long): Boolean
     external fun nativeWifiIap2NavigationGrant(id: Long, generation: Long, route: Long): Long
-    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int): Boolean
+    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int, maneuverIndex: Int): Boolean
     external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
@@ -217,21 +245,24 @@ object RustCoreBridge {
     /** Bounded claim for a new playback action; the core preserves receiver constraints. */
     external fun nativeRequestAudioOwnership(): Boolean
     external fun nativeNotifyMediaPlayback(playing: Boolean): Boolean
+    external fun nativeNotifyMediaBoundary(): Boolean
 
     /** 投喂一帧 H.264（Annex B，本机 MediaCodec 编码输出）。[ptsUs] 为微秒时间戳。 */
     external fun nativePushVideoFrame(data: ByteArray, ptsUs: Long)
 
     /** Explicit actual codec: 0=H.264, 1=HEVC; Annex B access unit. */
-    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int)
+    external fun nativePushVideoFrameWithCodec(data: ByteArray, ptsUs: Long, codec: Int,
+                                               traceId: Long, engineToken: Long)
 
     /** 投喂画面新尺寸（对齐 AirPlay VideoConfig）。 */
-    external fun nativeSetVideoSize(width: Int, height: Int)
+    external fun nativeSetVideoSize(width: Int, height: Int, engineToken: Long)
 
     /** 投喂一包 PCM（16-bit 小端交错；本机采集的音频）。 */
     external fun nativePushAudioPcm(pcm: ShortArray, rate: Int, channels: Int, captureNanos: Long)
 
     /** UID-isolated navigation utterances, independent from continuous media PCM. */
     external fun nativeStartNavigationAudio(rate: Int, channels: Int)
+    external fun nativeSetCarRingtone(state: Long): Boolean
     external fun nativeCallAudioArmed(token: Long): Boolean
     external fun nativeOfferCallAudio(token: Long, attempt: Long, rate: Int, socketFd: Int): Boolean
     external fun nativeTryCallOutputJournalLock(fd: Int): Boolean
@@ -241,6 +272,9 @@ object RustCoreBridge {
     external fun nativeTakeCallAudioResult(token: Long, attempt: Long): Int
     external fun nativePushNavigationAudioPcm(pcm: ShortArray, rate: Int, channels: Int)
     external fun nativeStopNavigationAudio()
+    external fun nativeResetNavigationAudio()
+    external fun nativeBeginNavigationRoute()
+    external fun nativeEndNavigationRoute()
 
     /** Rust 侧是否在运行（诊断）。 */
     external fun nativeIsRunning(): Boolean

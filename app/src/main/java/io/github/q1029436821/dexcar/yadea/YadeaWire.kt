@@ -62,18 +62,24 @@ internal object YadeaWire {
         val dimensions = ByteBuffer.wrap(payload)
         val width = dimensions.short.toInt() and 0xFFFF
         val height = dimensions.short.toInt() and 0xFFFF
-        val fps = payload[7].unsigned()
+        val reportedFps = payload[7].unsigned()
         return YadeaDisplay(
             width.takeIf { it in 320..4096 } ?: fallbackDisplay.width,
             height.takeIf { it in 160..2160 } ?: fallbackDisplay.height,
-            fps.takeIf { it in 1..30 } ?: fallbackDisplay.fps,
-            negotiated = width in 320..4096 && height in 160..2160 && fps in 1..30,
+            reportedFps.takeIf { it in 1..120 }?.coerceAtMost(30) ?: fallbackDisplay.fps,
+            negotiated = width in 320..4096 && height in 160..2160 && reportedFps in 1..30,
             imageFormat = payload[4].unsigned(),
             capabilities = payload[6].unsigned(),
         )
     }
 
-    fun forEachImageDatagram(jpeg: ByteArray, sequence: Int, capturedAtMs: Long, send: (ByteArray) -> Unit) {
+    fun forEachImageDatagram(
+        jpeg: ByteArray,
+        sequence: Int,
+        capturedAtMs: Long,
+        canSend: () -> Boolean = { true },
+        send: (ByteArray) -> Unit,
+    ): Boolean {
         val crc = imageCrc(jpeg)
         var offset = 0
         while (offset < jpeg.size) {
@@ -88,18 +94,25 @@ internal object YadeaWire {
                 putInt(capturedAtMs.toInt())
                 put(jpeg, offset, count)
             }
+            if (!canSend()) return false
             send(datagram)
             offset += count
         }
+        return true
+    }
+
+    private val crcTable = IntArray(256) { index ->
+        var value = index
+        repeat(8) {
+            value = (value ushr 1) xor (if (value and 1 == 1) 0xA001 else 0)
+        }
+        value
     }
 
     private fun imageCrc(jpeg: ByteArray): Int {
         var crc = 0xFFFF
         for (byte in jpeg) {
-            crc = crc xor byte.unsigned()
-            repeat(8) {
-                crc = (crc ushr 1) xor (if (crc and 1 == 1) 0xA001 else 0)
-            }
+            crc = (crc ushr 8) xor crcTable[(crc xor byte.unsigned()) and 0xFF]
         }
         return crc
     }

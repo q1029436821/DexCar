@@ -2,6 +2,7 @@ package io.github.q1029436821.dexcar.navigation
 
 import android.os.SystemClock
 import io.github.q1029436821.dexcar.core.CarWithInstrumentMap
+import io.github.q1029436821.dexcar.core.StatusStrings
 import io.github.q1029436821.dexcar.session.DexCarRepo
 import org.json.JSONObject
 
@@ -11,18 +12,23 @@ internal object CarWithNavigation {
     private var nextLogAt = 0L
 
     fun prepareConfig(json: String): String {
-        CarWithInstrumentMap.invalidate()
-        return JSONObject(json).put("carwith_navigation_token", HudSourceWrites.publish(state::begin))
+        val token = HudSourceWrites.publish {
+            CarWithInstrumentMap.invalidate()
+            state.begin()
+        }
+        return JSONObject(json).put("carwith_navigation_token", token)
             .put("carwith_navigation_enabled", DexCarRepo.carWithHudNavigationAllowed).toString()
     }
 
-    fun clear() { CarWithInstrumentMap.invalidate(); HudSourceWrites.publish(state::clear) }
+    fun clear() = HudSourceWrites.publish {
+        CarWithInstrumentMap.invalidate()
+        state.clear()
+    }
 
     fun receive(sourceToken: Long, json: String) {
         if (!state.accepts(sourceToken)) return
         if (json == "{\"reset\":true}") {
-            CarWithInstrumentMap.invalidate()
-            if (HudSourceWrites.publish { state.reset(sourceToken) }) DexCarRepo.log("HUD: CarWith route=source_reset")
+            if (HudSourceWrites.publish { state.reset(sourceToken, CarWithInstrumentMap::invalidate) }) DexCarRepo.log("HUD: CarWith route=source_reset")
             return
         }
         val update = if (DexCarRepo.carWithHudNavigationAllowed && json != "null") runCatching {
@@ -54,11 +60,16 @@ internal object CarWithNavigation {
         }
     }
 
-    fun snapshot(): NavigationCue? = if (DexCarRepo.carWithHudNavigationAllowed) {
+    fun snapshot(forHud: Boolean = false): NavigationCue? = if (DexCarRepo.carWithHudNavigationAllowed) {
         val now = SystemClock.elapsedRealtime()
         val useLinkTrip = DexCarRepo.carLifeLinkTripAllowed
-        val link = if (useLinkTrip) AmapLinkNavigation.clusterRoute(now) else null
-        state.snapshot(now, link)?.copy(requiresCompleteTrip = useLinkTrip)
+        val continuity = DexCarRepo.carWithBmwHudTripContinuityAllowed
+        val cue = if (DexCarRepo.carPlusLinkTripAllowed) {
+            state.carPlusSnapshot(now, AmapLinkNavigation.carPlusTrip(now, forHud), continuity)
+        } else {
+            state.snapshot(now, if (useLinkTrip) AmapLinkNavigation.clusterRoute(now, forHud) else null, continuity)
+        }
+        cue?.copy(usesMatchedTrip = useLinkTrip)
     } else null
 
     fun ownedRouteGeneration(): Long? = state.ownedRouteGeneration(SystemClock.elapsedRealtime())
@@ -67,12 +78,12 @@ internal object CarWithNavigation {
 internal object CarWithCueMapper {
     // CarLife TurnKind and CP maneuver types are DIFFERENT enums. Unknowns have no arrow.
     private val turns = mapOf(
-        1 to (3 to "直行"), 2 to (50 to "向右前方行驶"), 3 to (2 to "右转"),
-        4 to (48 to "向右后方转弯"), 5 to (4 to "掉头"), 6 to (47 to "向左后方转弯"),
-        7 to (1 to "左转"), 8 to (49 to "向左前方行驶"),
-        9 to (6 to "进入环岛"), 10 to (7 to "驶出环岛"),
-        11 to (13 to "靠左行驶"), 12 to (14 to "靠右行驶"),
-        23 to (11 to "开始导航"), 24 to (12 to "前往目的地"),
+        1 to NavigationTurn.STRAIGHT, 2 to NavigationTurn.SLIGHT_RIGHT, 3 to NavigationTurn.RIGHT,
+        4 to NavigationTurn.SHARP_RIGHT, 5 to NavigationTurn.UTURN, 6 to NavigationTurn.SHARP_LEFT,
+        7 to NavigationTurn.LEFT, 8 to NavigationTurn.SLIGHT_LEFT,
+        9 to NavigationTurn.ROUNDABOUT_ENTER, 10 to NavigationTurn.ROUNDABOUT_EXIT,
+        11 to NavigationTurn.KEEP_LEFT, 12 to NavigationTurn.KEEP_RIGHT,
+        23 to NavigationTurn.START, 24 to NavigationTurn.DESTINATION,
     )
 
     fun map(action: Int, turn: Int?, distance: Long?, road: String): NavigationCue? {
@@ -83,27 +94,52 @@ internal object CarWithCueMapper {
         if (turn == null) return null
         val mapped = turns[turn]
         val nextRoad = road.replace('\u0000', ' ').trim().take(100)
-        val instruction = listOfNotNull(mapped?.second, nextRoad.takeIf(String::isNotEmpty)).joinToString(" ")
-        return NavigationCue(instruction, mapped?.first, distance,
-            nextRoad = nextRoad, sourceName = "CarWith")
+        val instruction = listOfNotNull(mapped?.canonical, nextRoad.takeIf(String::isNotEmpty)).joinToString(" ")
+        return NavigationCue(instruction, mapped?.wireType, distance,
+            nextRoad = nextRoad, sourceName = "CarWith", generatedTurnLabel = mapped?.label)
     }
 }
 
 internal object NavigationSources {
+    // A debug test drive never owns the projected map or a live route.
+    internal val preview = java.util.concurrent.atomic.AtomicReference<((Long) -> NavigationCue?)?>()
+
     fun snapshot(): NavigationCue? {
         // Local map guidance must survive when a receiver has no HUD subscription/support.
         if (!DexCarRepo.hudNavigationAllowed) return null
-        if (DexCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.snapshot()
-        val now = SystemClock.elapsedRealtime()
-        return AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+        val simulation = if (io.github.q1029436821.dexcar.BuildConfig.DEBUG) preview.get() else null
+        val live = when {
+            DexCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot(forHud = true)
+            DexCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
+            else -> {
+                val now = SystemClock.elapsedRealtime()
+                AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+            }
+        }
+        val cue = if (simulation == null) live else {
+            val simulated = if (live == null && ownedRouteGeneration() == null)
+                simulation(SystemClock.elapsedRealtime()) else null
+            if (simulated == null) preview.compareAndSet(simulation, null)
+            live ?: simulated
+        } ?: return null
+        val resources = DexCarRepo.applicationResources ?: return cue
+        return cue.withDisplayInstruction(StatusStrings(resources::getString))
     }
 
     fun ownedRouteGeneration(): Long? {
         if (!DexCarRepo.hudNavigationAllowed) return null
+        if (DexCarRepo.googleHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (DexCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
-    fun clear() { AmapNavigation.clear(); AmapLinkNavigation.clear(); CarWithNavigation.clear(); AmapLinkProbe.stop() }
+    fun clear() {
+        if (io.github.q1029436821.dexcar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
+        AmapNavigation.clear()
+        GoogleNavigation.clear()
+        AmapLinkNavigation.clear()
+        CarWithNavigation.clear()
+        AmapLinkProbe.stop()
+    }
 }

@@ -5,9 +5,11 @@ import io.github.q1029436821.dexcar.iap2.CarPlayEndpoint
 import io.github.q1029436821.dexcar.iap2.Iap2EndpointGeneration
 import io.github.q1029436821.dexcar.iap2.Iap2Messages
 import io.github.q1029436821.dexcar.net.BluetoothHotspot
+import io.github.q1029436821.dexcar.net.CarWifiJoinPolicy
 import io.github.q1029436821.dexcar.net.CarWifiRequestIdentity
 import io.github.q1029436821.dexcar.net.CtrlInvitation
 import io.github.q1029436821.dexcar.net.CtrlInvitationInbox
+import io.github.q1029436821.dexcar.net.CtrlNetworkProof
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -22,6 +24,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun shortWaitLeavesRecoveryOpenAndFreshCredentialsTakePriorityOverRejoin() =
+        kotlinx.coroutines.test.runTest {
+            val hotspot = checkNotNull(BluetoothHotspot.fromPeer("AA:BB:CC:DD:EE:01", "CAR-WIFI"))
+            val old = CarWifiRequestIdentity(hotspot.ssid, "old-passphrase")
+            val inbox = CarHotspotReconnect.EndpointInbox(
+                nowMillis = { testScheduler.currentTime }, hasFreshCredentials = { it.canRequestHotspot(hotspot) })
+            val replay = CarPlayEndpoint(hotspot.ssid, old.passphrase, 0, null, null, null, emptyList(), null,
+                bluetoothHotspot = hotspot)
+            assertNull(inbox.awaitReplacementCredentials(old, 12_000, waitUntilMillis = 2_500))
+            assertFalse(inbox.offer(replay))
+            assertTrue(inbox.canRetryLostHotspot())
+            val replacement = replay.copy(passphrase = "new-passphrase")
+            assertTrue(inbox.offer(replacement))
+            assertFalse(inbox.canRetryLostHotspot())
+            assertSame(replacement, inbox.awaitReplacementCredentials(old, 12_000))
+        }
+
     @Test fun cachedHotspotRejectsAnSsidAlsoRememberedForADifferentCar() {
         val peer = "AA:BB:CC:DD:EE:01"
         val other = "AA:BB:CC:DD:EE:02"
@@ -94,6 +113,73 @@ class CarHotspotReconnectTest {
             current.copy(bluetoothHotspot = BluetoothHotspot.fromPeer("10:11:22:33:44:56", cached.ssid))))
     }
 
+    @Test fun matchingLiveCredentialsPreserveOnlyAnAlreadySubmittedCompatibleRequest() {
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val join = CarHotspotReconnect.CachedJoin(receiver, cached)
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, cached.ssid))
+        val report = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiSecurityType = 2, wifiChannel = 149)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        assertFalse(join.canReuse(report))
+        join.markSubmitted(null, CarWifiJoinPolicy.frequency(149))
+        assertTrue(inbox.offer(report))
+        assertEquals(report, inbox.poll())
+        assertTrue(join.canReuse(checkNotNull(inbox.latestFreshCredentials())))
+        assertFalse(join.canReuse(report.copy(wifiChannel = 157)))
+        assertFalse(join.canReuse(report.copy(passphrase = "new-passphrase")))
+        assertFalse(join.canReuse(report.copy(wifiSecurityType = 4)))
+    }
+
+    @Test fun lateExactApCanCompleteAnAlreadySubmittedSsidOnlyRequest() {
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val join = CarHotspotReconnect.CachedJoin(receiver, cached)
+        val bssid = "02:11:22:33:44:EE"
+        val otherAp = "02:11:22:33:44:FF"
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, cached.ssid, bssid))
+        val report = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiSecurityType = 2, wifiChannel = 149)
+
+        join.markSubmitted(null, null)
+        assertTrue(join.canReuse(report))
+        assertFalse(join.matchesAssociatedAp(report, null))
+        assertFalse(join.matchesAssociatedAp(report, otherAp))
+        assertTrue(join.matchesAssociatedAp(report, bssid))
+
+        join.markSubmitted(bssid, CarWifiJoinPolicy.frequency(149))
+        assertTrue(join.matchesAssociatedAp(report, null))
+        assertFalse(join.matchesAssociatedAp(report, otherAp))
+        join.markSubmitted(otherAp, null)
+        assertFalse(join.canReuse(report))
+    }
+
+    @Test fun finalCachedRequestAdmissionLetsTheSystemCtrlAndCurrentCredentialsWin() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        val ctrlLock = Any()
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        acl.connected(receiver, 1_000)
+        val trigger = checkNotNull(attempt.candidate(receiver, 1_000))
+        acl.onDisconnect(receiver, profileDrop = false, observedAt = 3_781, retainForBmwWifiHandoff = true)
+        var requests = 0
+        fun submit(systemJoined: Boolean = false, ctrlPending: Boolean = false): Boolean =
+            inbox.submitCachedWifi(ctrlLock, { !systemJoined && !ctrlPending && inbox.latestFreshCredentials() == null }) {
+                attempt.submit(trigger, 9_000) { requests++ }
+            }
+        assertFalse(submit(systemJoined = true))
+        assertFalse(submit(ctrlPending = true))
+        val source = Iap2EndpointGeneration()
+        val report = CarPlayEndpoint("car", "password", 0, null, null, null, emptyList(), null, sourceGeneration = source)
+        assertTrue(inbox.offer(report))
+        assertFalse(submit())
+        assertEquals(0, requests)
+        assertSame(report, inbox.poll())
+        assertFalse(submit())
+        source.retire()
+        assertTrue(submit())
+        assertFalse(submit())
+        assertEquals(1, requests)
+    }
+
     @Test fun channelOnlyUpdateRetriesAnUnfinishedJoinForTheSameHotspot() {
         val hotspot = checkNotNull(BluetoothHotspot.fromPeer("10:11:22:33:44:55", "CAR-WIFI"))
         val old = CarPlayEndpoint(hotspot.ssid, "passphrase", 0, null, null, null, emptyList(), null,
@@ -116,6 +202,28 @@ class CarHotspotReconnectTest {
         assertNull(inbox.receive(1_000, changes))
         assertEquals(start, testScheduler.currentTime)
         changes.close()
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun acknowledgedCtrlInviteWakesEndpointWaitWithoutCreatingAnEndpoint() = kotlinx.coroutines.test.runTest {
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        val invitations = CtrlInvitationInbox<String, String, CtrlInvitation<String>> { _, _ ->
+            inbox.signalStateChanged()
+        }
+        val epoch = checkNotNull(invitations.select("network"))
+        invitations.advertise(epoch)
+        val waiter = async(start = CoroutineStart.UNDISPATCHED) { inbox.receive(1_000) }
+        val start = testScheduler.currentTime
+        val invite = CtrlInvitation("192.168.1.1", start, epoch, null)
+        val receipt = checkNotNull(invitations.accept(epoch))
+        assertTrue(invitations.beginAcknowledgement(receipt))
+        invitations.acknowledge(receipt, "local", invite)
+        testScheduler.runCurrent()
+        assertFalse(waiter.isCompleted)
+        invitations.addresses(epoch, setOf("local"))
+        assertSame(invite, invitations.latest.get())
+        assertNull(waiter.await())
+        assertEquals(start, testScheduler.currentTime)
     }
 
     @Test fun onlyAutomaticCacheRestoreGivesSavedSystemWifiAnAssociationWindow() {
@@ -249,6 +357,41 @@ class CarHotspotReconnectTest {
         assertFalse(allows(1_008))
     }
 
+    @Test fun pairedBmwAclDropKeepsOneCachedJoinThroughSystemAutojoinGrace() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        val attempt = CarHotspotReconnect.RestoreAttempt(acl)
+        val epoch = ProjectionTargetEpoch()
+        val projection = io.github.q1029436821.dexcar.settings.ProjectionTarget.CarPlay
+        val source = epoch.observeAcl(receiver, 1_000)
+        acl.connected(receiver, 1_000, source)
+        val start = checkNotNull(epoch.captureServiceStart(projection, 1, source = source))
+        val trigger = checkNotNull(attempt.candidate(receiver, 1_010))
+        val edge = checkNotNull(trigger.acl)
+
+        // Observed on a paired car, the ACL was gone in 2,781 ms.
+        assertTrue(acl.onDisconnect(receiver, profileDrop = false, observedAt = 3_781,
+            retainForBmwWifiHandoff = true))
+        epoch.retireAcl(receiver)
+        assertTrue(epoch.allowsServiceStart(start, projection, automaticRequest = 1, currentPeer = receiver,
+            retainedAcl = { acl.matchesWake(it, 3_782) }))
+        assertEquals(5_219L, CarHotspotReconnect.systemAutojoinWaitMillis(edge, 3_781, savedAutojoin = true))
+        assertTrue(attempt.submit(trigger, 9_000))
+        assertTrue(acl.isCurrent(edge, 21_000))
+        assertNull(attempt.candidate(receiver, 21_000))
+        assertFalse(acl.isCurrent(edge, 31_001))
+    }
+
+    @Test fun pairedBmwAclDisconnectAfterTheRestoreWindowClearsTheOldWake() {
+        val acl = CarHotspotReconnect.AclTrigger()
+        acl.connected(receiver, 1_000)
+        val edge = checkNotNull(acl.candidate(receiver, 1_000))
+        assertTrue(acl.onDisconnect(receiver, profileDrop = false, observedAt = 31_001,
+            retainForBmwWifiHandoff = true))
+        assertFalse(acl.isCurrent(edge, 31_001))
+        acl.connected(receiver, 31_002)
+        assertEquals(31_002L, acl.candidate(receiver, 31_002)?.observedAt)
+    }
+
     @Test
     fun expiredOrClearedAclCannotWakeCachedWifi() {
         val acl = CarHotspotReconnect.AclTrigger()
@@ -349,6 +492,104 @@ class CarHotspotReconnectTest {
             replacementAllowed = true) { true })
     }
 
+    @Test fun firstPairingCanPublishAfterTheOnlyBluetoothReportHasBeenConsumed() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "NEW-BMW", "AA:BB:CC:DD:EE:03"))
+        val proof = CtrlNetworkProof<String>()
+        val inbox = CarHotspotReconnect.EndpointInbox(
+            hasFreshCredentials = { it.canRequestHotspot(hotspot) },
+            onFreshCredentialsEnqueued = { proof.revoke() },
+        )
+        val endpoint = CarPlayEndpoint(hotspot.ssid, "new-passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot)
+        assertTrue(inbox.offer(endpoint))
+        assertSame(endpoint, inbox.poll())
+        val credentialRevision = checkNotNull(inbox.ctrlRevisionFor(endpoint, proof::revision))
+        proof.select("network")
+        val publication = CarHotspotReconnect.BoundCtrlPublication(endpoint, "network", credentialRevision)
+        fun publish(observedSsid: String?, observedBssid: String?, queriedSsid: String? = observedSsid,
+                    queriedBssid: String? = observedBssid): Boolean {
+            if (!publication.isCurrent("network", hotspot)) return false
+            val revision = inbox.ctrlRevisionFor(endpoint) {
+                proof.revisionForBoundCredentials("network", publication.credentialRevision)
+            } ?: return false
+            return KnownCarNetworkPolicy.bmwPublishedApMatches(
+                hotspot.ssid, hotspot.bssid, queriedSsid, queriedBssid, null, observedSsid, observedBssid,
+            ) &&
+                proof.confirm("network", revision, hotspot.peer)
+        }
+
+        val oldRevision = proof.revision()
+        proof.revokeObservation("network")
+        assertFalse(publish("OLD-BMW", "AA:BB:CC:DD:EE:04", hotspot.ssid, hotspot.bssid))
+        assertFalse(proof.confirm("network", oldRevision, hotspot.peer))
+        assertNull(proof.ticket("network"))
+        assertNull(inbox.poll())
+        assertTrue(publish(hotspot.ssid, hotspot.bssid))
+        val ticket = proof.ticket("network")
+        assertEquals(hotspot.peer, ticket?.receiver)
+
+        // The AP can also change while the original registration is still completing.
+        proof.revokeObservation("network")
+        assertFalse(proof.isCurrent(ticket))
+        assertFalse(publish(hotspot.ssid, "AA:BB:CC:DD:EE:04"))
+        assertTrue(publish(hotspot.ssid, hotspot.bssid))
+        assertEquals(hotspot.peer, proof.ticket("network")?.receiver)
+    }
+
+    @Test fun pendingBoundCtrlPublicationExpiresOnNetworkPeerOrCredentialChange() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "BMW"))
+        val otherPeer = checkNotNull(BluetoothHotspot.fromPeer("AA:BB:CC:DD:EE:02", hotspot.ssid))
+        val generation = Iap2EndpointGeneration()
+        val endpoint = CarPlayEndpoint(hotspot.ssid, "old-passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, sourceGeneration = generation)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.canRequestHotspot(hotspot) })
+        assertTrue(inbox.offer(endpoint))
+        assertSame(endpoint, inbox.poll())
+        val publication = CarHotspotReconnect.BoundCtrlPublication(endpoint, "network", 1L)
+        assertTrue(publication.isCurrent("network", hotspot))
+        assertFalse(publication.isCurrent("replacement-network", hotspot))
+        assertFalse(publication.isCurrent("network", otherPeer))
+        assertTrue(inbox.offer(endpoint.copy(passphrase = "new-passphrase")))
+        assertNull(inbox.ctrlRevisionFor(endpoint) { 2L })
+        generation.retire()
+        assertFalse(publication.isCurrent("network", hotspot))
+    }
+
+    @Test fun provisionalCachedWifiCanReverifyTheSameRouteAfterShortLivedApConflict() {
+        val proof = CtrlNetworkProof<Int>()
+        val handoff = CarHotspotReconnect.Handoff<Any, Int>()
+        val request = Any()
+        val network = 4
+        val ssid = "BMW"
+        val bssid = "12:34:56:78:90:AB"
+        val binding = CarHotspotReconnect.Handoff.CtrlBinding(request, network, receiver, ssid, bssid, proof.revision())
+        assertTrue(handoff.begin(request, receiver))
+        handoff.bind(request, network, binding)
+        proof.select(network)
+        fun publish(queriedSsid: String, monitorSsid: String): Boolean {
+            val current = handoff.provisionalCtrlBinding ?: return false
+            val revision = proof.revisionForBoundCredentials(current.network, current.credentialRevision) ?: return false
+            return KnownCarNetworkPolicy.bmwPublishedApMatches(
+                current.ssid, current.bssid, queriedSsid, bssid, null, monitorSsid, bssid,
+            ) && proof.confirm(current.network, revision, current.receiver)
+        }
+
+        assertTrue(publish(ssid, ssid))
+        val firstTicket = proof.ticket(network)
+        proof.revokeObservation(network)
+        assertFalse(proof.isCurrent(firstTicket))
+        assertNull(handoff.discoveryToken()) // Other networks cannot take over during a provisional bind.
+        assertFalse(publish(ssid, "Home"))
+        assertNull(proof.ticket(network))
+        assertTrue(publish(ssid, ssid))
+        assertSame(binding, handoff.provisionalCtrlBinding)
+        proof.revoke(network)
+        assertFalse(publish(ssid, ssid))
+        handoff.confirm(network)
+        assertNull(handoff.provisionalCtrlBinding)
+        assertTrue(handoff.canCommitDiscovery(handoff.discoveryToken()))
+    }
+
     @Test fun newCredentialsRevokeCtrlBeforeTheyCanBeTakenFromTheInbox() {
         val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "CAR-WIFI"))
         val proof = io.github.q1029436821.dexcar.net.CtrlNetworkProof<String>()
@@ -356,6 +597,10 @@ class CarHotspotReconnectTest {
         val revision = proof.revision()
         assertTrue(proof.confirm("network", revision))
         val oldTicket = proof.ticket("network")
+        val invitation = io.github.q1029436821.dexcar.net.CtrlInvitation("192.168.1.1", 0,
+            io.github.q1029436821.dexcar.net.CtrlInvitationInbox.Epoch("network"), null,
+            proofIsCurrent = { proof.isCurrent(oldTicket) })
+        assertTrue(invitation.isOn("network"))
         val inbox = CarHotspotReconnect.EndpointInbox(
             onFreshCredentialsEnqueued = { proof.revoke() },
             hasFreshCredentials = { it.canRequestHotspot(hotspot) },
@@ -368,6 +613,8 @@ class CarHotspotReconnectTest {
         assertEquals(next, inbox.poll())
         assertNull(inbox.ctrlRevisionFor(old, proof::revision))
         assertEquals(proof.revision(), inbox.ctrlRevisionFor(next, proof::revision))
+        assertTrue(proof.confirm("network", proof.revision()))
+        assertFalse(invitation.isOn("network"))
     }
 
     @Test fun nativeAdoptionAndCredentialPublicationShareOneCommitLock() = runBlocking {

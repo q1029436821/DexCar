@@ -12,7 +12,10 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Surface
+import io.github.q1029436821.dexcar.core.MainScreenFirstFrame
+import io.github.q1029436821.dexcar.core.MapProjectionStatistics
 import io.github.q1029436821.dexcar.core.RustCoreBridge
 
 /**
@@ -33,11 +36,15 @@ class SpikeCaster(
     private val tag: String = "S3",
     val preferredCodec: VideoCodec = VideoCodec.H264,
     val receiverRateLimited: Boolean = false,
-    private val independentOutput: ((ByteArray, Long) -> Unit)? = null,
+    private val independentOutput: ((ByteArray, Long, VideoCodec) -> Unit)? = null,
     val encoderMode: VideoEncoderMode = VideoEncoderMode.PLATFORM,
+    engineToken: Long = 0L,
+    private val projectionTimestamps: Boolean = false,
 ) {
 
     private val lock = Any()
+    private val frameAdmission = VideoFrameAdmission(engineToken)
+    internal val videoEngineToken get() = frameAdmission.binding.engineToken
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
@@ -52,16 +59,16 @@ class SpikeCaster(
     private val csdFromConfig = java.io.ByteArrayOutputStream()
     private val csdFromFormat = java.io.ByteArrayOutputStream()
 
-    private var frames = 0L
-    private var bytesTotal = 0L
-    private var bytesAtStats = 0L
-    private var framesAtStats = 0L
-    private var statsAtNs = System.nanoTime()
-    private var startedAtNs = 0L
-    private var awaitingKeyFrame = true
-    private var sourceFrames = 0L
-    private var sourceFramesAtStats = 0L
-    private var sourceFps = 60.0
+    private val outputStatistics = VideoOutputStatistics()
+    @Volatile internal var mapProjectionStatistics: MapProjectionStatistics? = null
+    @Volatile internal var encodedFrameCount = 0L
+        private set
+    @Volatile internal var firstEncodedAtMs = 0L
+        private set
+    @Volatile internal var firstFrameTrace: MainScreenFirstFrame? = null
+        private set
+    private var loggedTraceKey = false
+    private data class FirstKeyLog(val trace: MainScreenFirstFrame, val ptsUs: Long, val bytes: Int, val uptimeMs: Long)
     private var lastPtsUs = 0L
     private var ptsUnitWarned = false
 
@@ -81,8 +88,40 @@ class SpikeCaster(
     /** P2：切源时暂停/恢复推帧；暂停期间仍排空编码器，恢复时先请求关键帧。 */
     fun setPushing(enabled: Boolean) {
         synchronized(lock) {
-            if (enabled && !pushing) awaitingKeyFrame = true
+            if (pushing != enabled) {
+                if (!enabled) mapProjectionStatistics?.stop()
+                val mapRun = if (enabled) mapProjectionStatistics?.start(videoEngineToken) else null
+                outputStatistics.setActive(mapRun?.startedAtNs ?: System.nanoTime(), enabled)
+                resetOutputTiming()
+            }
+            if (enabled && !pushing) frameAdmission.requireKeyFrame()
             pushing = enabled
+        }
+    }
+
+    internal fun traceFirstFrame(trace: MainScreenFirstFrame?) = synchronized(lock) {
+        firstFrameTrace = trace
+        loggedTraceKey = false
+    }
+
+    internal fun rebindVideoEngine(engineToken: Long, trace: MainScreenFirstFrame?) = synchronized(lock) {
+        traceFirstFrame(trace)
+        // Self-rendered virtual displays and the fullscreen compositor use a monotonic
+        // surface timestamp. A callback already queued by MediaCodec can start after this bind.
+        val mapRun = if (pushing) mapProjectionStatistics?.start(engineToken) else null
+        val rebindAtNs = mapRun?.startedAtNs ?: System.nanoTime()
+        outputStatistics.start(rebindAtNs, pushing)
+        resetOutputTiming()
+        if (independentOutput != null) return@synchronized
+        // Publish the canvas before any keyframe can enter the replacement engine.
+        if (pushing) RustCoreBridge.nativeSetVideoSize(width, height, engineToken)
+        frameAdmission.requireKeyFrame(engineToken, earliestPresentationUs = rebindAtNs / 1_000)
+        if (pushing) requestSyncFrame()
+    }
+
+    internal fun reportVideoSize(expectedEngineToken: Long = videoEngineToken) {
+        if (independentOutput == null && expectedEngineToken != 0L && videoEngineToken == expectedEngineToken) {
+            RustCoreBridge.nativeSetVideoSize(width, height, expectedEngineToken)
         }
     }
 
@@ -205,7 +244,7 @@ class SpikeCaster(
             synchronized(lock) {
                 csdFromConfig.reset()
                 csdFromFormat.reset()
-                awaitingKeyFrame = true
+                frameAdmission.requireKeyFrame()
             }
             try {
                 enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -234,18 +273,19 @@ class SpikeCaster(
             thread = ht
             ht.start()
             val handler = Handler(ht.looper)
-            enc.setCallback(callback, handler)
+            enc.setCallback(callback(selected), handler)
             enc.start()
 
-            codec = enc
-            inputSurface = surface
-            thread = ht
-            startedAtNs = System.nanoTime()
-            statsAtNs = startedAtNs
-            running = true
+            synchronized(lock) {
+                codec = enc
+                inputSurface = surface
+                thread = ht
+                outputStatistics.start(System.nanoTime(), pushing)
+                running = true
+            }
 
             // 先对齐画布，再出帧（send_config 由帧里的 SPS/PPS 触发）
-            if (independentOutput == null) RustCoreBridge.nativeSetVideoSize(width, height)
+            if (pushing) reportVideoSize()
             val msg = "编码器启动：${width}x${height}@${fps} ${bitrate / 1000}kbps " +
                 "surface=${surface.isValid} encoder=${enc.name}"
             SpikeReport.add(tag, msg)
@@ -258,6 +298,11 @@ class SpikeCaster(
     fun stop() {
         val wasRunning = running
         running = false
+        val output = synchronized(lock) {
+            val now = System.nanoTime()
+            outputStatistics.setActive(now, false)
+            outputStatistics.total(now)
+        }
         val retiredCodec = codec
         codec = null
         runCatching { retiredCodec?.stop() }
@@ -269,12 +314,10 @@ class SpikeCaster(
         thread = null
 
         if (!wasRunning) return
-        val secs = (System.nanoTime() - startedAtNs) / 1e9
-        val avgFps = if (secs > 0) frames / secs else 0.0
         SpikeReport.add(
             tag,
-            "停止：frames=$frames 时长=${"%.1f".format(secs)}s 平均fps=${"%.1f".format(avgFps)} " +
-                "总字节=$bytesTotal 延迟=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
+            "停止：frames=${output.frames} 推流时长=${"%.1f".format(output.seconds)}s 平均fps=${"%.1f".format(output.fps)} " +
+                "总字节=${output.bytes} 延迟=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
                 "帧间隔=${SpikeReport.stats(ring(gaps, gapIdx))}µs",
         )
     }
@@ -287,26 +330,48 @@ class SpikeCaster(
         return out
     }
 
-    private val callback = object : MediaCodec.Callback() {
+    internal fun deliverEncodedFrame(payload: ByteArray, ptsUs: Long, encodedCodec: VideoCodec,
+                                     trace: MainScreenFirstFrame? = null, engineToken: Long = videoEngineToken) {
+        if (independentOutput != null) independentOutput.invoke(payload, ptsUs, encodedCodec)
+        else {
+            RustCoreBridge.nativePushVideoFrameWithCodec(payload, ptsUs, encodedCodec.wireId,
+                trace?.id ?: 0L, engineToken)
+        }
+    }
+
+    private fun callback(encodedCodec: VideoCodec) = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
             // Surface 输入模式下不应出现；出现就还回去，别让编码器卡住输入队列
             runCatching { codec.getInputBuffer(index)?.clear() }
         }
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            val frameBinding = frameAdmission.binding
+            val mapStats = mapProjectionStatistics
+            val mapRun = mapStats?.currentRun
+            var firstKey: FirstKeyLog? = null
             try {
                 if (codec !== this@SpikeCaster.codec) return
                 if (info.size > 0) {
                     val buf = codec.getOutputBuffer(index)
                     if (buf != null) {
+                        val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                        // Account for map output before a buffer copy can straddle a session change.
+                        val matchingProjectionSubmission = !config && mapStats != null && synchronized(lock) {
+                            mapRun != null && codec === this@SpikeCaster.codec && pushing &&
+                                mapProjectionStatistics === mapStats && mapStats.encodedFrame(mapRun, info.presentationTimeUs)
+                        }
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
                         val data = ByteArray(info.size)
                         buf.get(data)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                        if (config) {
                             synchronized(lock) { csdFromConfig.write(data) }
                             SpikeReport.add(tag, "codec-config ${data.size}B")
-                        } else if (pushing) {
+                        } else {
+                            if (encodedFrameCount == 0L) firstEncodedAtMs = SystemClock.uptimeMillis()
+                            encodedFrameCount++
+                            if (!pushing) return
                             val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                             val prefix = if (key) synchronized(lock) {
                                 when {
@@ -319,14 +384,26 @@ class SpikeCaster(
                             }
                             val payload = if (prefix != null) prefix + data else data
                             val now = System.nanoTime()
-                            sourceFrames++
                             // Never discard encoded reference frames. Rate limiting belongs before encoding.
                             synchronized(lock) {
-                                if (pushing && (!awaitingKeyFrame || key)) {
-                                    awaitingKeyFrame = false
-                                    if (independentOutput != null) independentOutput.invoke(payload, info.presentationTimeUs)
-                                    else RustCoreBridge.nativePushVideoFrameWithCodec(payload, info.presentationTimeUs, actualCodec.wireId)
-                                    onFrame(info.presentationTimeUs, payload.size, now)
+                                if (codec === this@SpikeCaster.codec && pushing) {
+                                    if (!frameAdmission.admit(frameBinding, key, info.presentationTimeUs)) {
+                                        if (frameAdmission.takeReplacementSync(frameBinding, key, info.presentationTimeUs)) {
+                                            requestSyncFrame()
+                                        }
+                                        return@synchronized
+                                    }
+                                    val trace = if (key && independentOutput == null) firstFrameTrace else null
+                                    if (trace != null && !loggedTraceKey) {
+                                        loggedTraceKey = true
+                                        firstKey = FirstKeyLog(trace, info.presentationTimeUs, payload.size, SystemClock.uptimeMillis())
+                                    }
+                                    deliverEncodedFrame(payload, info.presentationTimeUs, encodedCodec, trace, frameBinding.engineToken)
+                                    // Codec repeats are delivered output even when no new map composition produced them.
+                                    if (mapProjectionStatistics === mapStats &&
+                                        (mapStats == null || mapRun != null && mapStats.currentRun === mapRun)) {
+                                        onFrame(info.presentationTimeUs, payload.size, now, matchingProjectionSubmission)
+                                    }
                                 }
                             }
                         }
@@ -336,6 +413,7 @@ class SpikeCaster(
                 SpikeReport.add(tag, "输出帧处理异常 ${t.javaClass.simpleName}: ${t.message}")
             } finally {
                 runCatching { codec.releaseOutputBuffer(index, false) }
+                firstKey?.let { it.trace.log("encoder_key", "ptsUs=${it.ptsUs} bytes=${it.bytes} codec=$encodedCodec", it.uptimeMs) }
             }
         }
 
@@ -360,11 +438,10 @@ class SpikeCaster(
         }
     }
 
-    private fun onFrame(ptsUs: Long, size: Int, nowNs: Long) {
+    private fun onFrame(ptsUs: Long, size: Int, nowNs: Long, matchingProjectionSubmission: Boolean) {
         var statsLine: String? = null
         synchronized(lock) {
-            frames++
-            bytesTotal += size
+            if (projectionTimestamps && !outputStatistics.acceptsPresentation(ptsUs, matchingProjectionSubmission)) return
             val latUs = nowNs / 1000 - ptsUs
             latencies[latIdx++ % latencies.size] = latUs
             if (!ptsUnitWarned && latUs < -1_000_000) {
@@ -375,21 +452,21 @@ class SpikeCaster(
                 gaps[gapIdx++ % gaps.size] = ptsUs - lastPtsUs
             }
             lastPtsUs = ptsUs
-            val now = System.nanoTime()
-            if (now - statsAtNs >= 1_000_000_000L) {
-                val secs = (now - statsAtNs) / 1e9
-                sourceFps = (sourceFrames - sourceFramesAtStats) / secs
-                sourceFramesAtStats = sourceFrames
-                val fpsNow = (frames - framesAtStats) / secs
-                val kbps = (bytesTotal - bytesAtStats) * 8.0 / secs / 1000.0
-                statsLine = "fps=${"%.1f".format(fpsNow)} frames=$frames kbps=${kbps.toInt()} " +
-                    "lat=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
+            val period = outputStatistics.record(System.nanoTime(), size)
+            if (period != null) {
+                val projection = if (projectionTimestamps) "engine=$videoEngineToken " else ""
+                statsLine = "fps=${"%.1f".format(period.fps)} frames=${outputStatistics.frames} kbps=${period.kbps.toInt()} " +
+                    "${projection}lat=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
                     "gap=${SpikeReport.stats(ring(gaps, gapIdx))}µs"
-                statsAtNs = now
-                framesAtStats = frames
-                bytesAtStats = bytesTotal
             }
         }
         statsLine?.let { SpikeReport.add(tag, it) }
+    }
+
+    private fun resetOutputTiming() {
+        lastPtsUs = 0L
+        latIdx = 0
+        gapIdx = 0
+        ptsUnitWarned = false
     }
 }

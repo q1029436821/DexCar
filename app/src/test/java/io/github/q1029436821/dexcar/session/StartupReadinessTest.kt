@@ -4,6 +4,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StartupReadinessTest {
+    @Test fun coldAclWakeWaitsOnlyForShizukuWithoutAllowingAnUnverifiedSession() {
+        val cold = ready.copy(shizukuReady = false)
+        assertTrue(cold.waitingOnlyForShizuku)
+        assertTrue(cold.canForwardWake)
+        assertFalse(cold.automaticReady)
+        assertFalse(cold.manualReady)
+        for (blocked in listOf(cold.copy(overlayAllowed = false), cold.copy(wifiEnabled = false),
+            cold.copy(bluetoothEnabled = false), cold.copy(locationEnabled = false),
+            cold.copy(missingPermissions = listOf("permission")))) {
+            assertFalse(blocked.canForwardWake)
+        }
+        assertTrue(ready.canForwardWake)
+        assertTrue(cold.copy(source = "system_carlife").automaticReady)
+        assertTrue(cold.copy(source = "carwith", carWithInstalled = true).automaticReady)
+    }
+
+    @Test fun grantLossAloneRetainsStandbyButNeverAllowsAConnection() {
+        val pending = ready.copy(shizukuReady = false)
+        for (radio in listOf(true, false)) {
+            val snapshot = pending.copy(bluetoothEnabled = radio)
+            assertTrue(snapshot.waitingForStandbyGrant)
+            assertFalse(snapshot.automaticReady)
+            assertFalse(snapshot.manualReady)
+            assertEquals(radio, snapshot.canForwardWake)
+            assertFalse(snapshot.copy(overlayAllowed = false).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(missingPermissions = listOf("nearby")).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(wifiEnabled = false).waitingForStandbyGrant)
+            assertFalse(snapshot.copy(source = "carwith").waitingForStandbyGrant)
+        }
+        assertFalse(ready.waitingForStandbyGrant)
+    }
+
     private val ready = StartupReadiness(source = "car_ui", shizukuReady = true, overlayAllowed = true)
 
     @Test fun firstInstallMustChooseSourceEvenWithPermissionsAndShizuku() {
@@ -23,6 +55,23 @@ class StartupReadinessTest {
         assertTrue(carWith.manualReady)
         assertTrue(carWith.automaticReady)
         assertFalse(carWith.copy(carWithInstalled = false, shizukuReady = true).manualReady)
+    }
+
+    @Test fun oppoCarPlusUsesExistingCarWithSelectionWithoutShizuku() {
+        val oppo = ready.copy(source = "carwith", shizukuReady = false, carPlusInstalled = true)
+        assertTrue(oppo.manualReady)
+        assertTrue(oppo.automaticReady)
+        assertFalse(oppo.copy(source = "car_ui").manualReady)
+        assertEquals("Car+", oppo.carWithSourceProvider?.label)
+        assertEquals("com.oplus.ocar/com.oplus.ocar.CarlifeActivity", oppo.carWithSourceProvider?.component)
+    }
+
+    @Test fun xiaomiKeepsItsOriginalLabelAndEntryWhenBothProvidersAreEnabled() {
+        val xiaomi = ready.copy(source = "carwith", carWithInstalled = true, carPlusInstalled = true)
+        assertEquals("CarWith", xiaomi.carWithSourceProvider?.label)
+        assertEquals("com.miui.carlink/com.miui.carlink.castfwk.usb.CarlifeAdbActivity",
+            xiaomi.carWithSourceProvider?.component)
+        assertNull(xiaomi.copy(carWithInstalled = false, carPlusInstalled = false).carWithSourceProvider)
     }
 
     @Test fun systemCarLifeDoesNotRequireXiaomiPackageOrShizuku() {

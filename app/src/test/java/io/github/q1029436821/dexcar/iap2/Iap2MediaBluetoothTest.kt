@@ -14,6 +14,50 @@ import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 
 class Iap2MediaBluetoothTest {
+    @Test fun bluetoothSeekIsRevokedAsSoonAsTheLinkGenerationChangesBeforeTheWorkerResets() {
+        val channel = Channel(subscribeEarly = true)
+        val requests = mutableListOf<() -> Boolean>()
+        val keys = mutableListOf<() -> Boolean>()
+        val session = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, verifyAccessory = ::fixtureProof,
+            nowPlayingProvider = { Iap2NowPlaying(title = "same", canSeek = true) },
+            onGuardedMediaKey = { _, current -> keys += current },
+            onSeek = { _, _, current -> requests += current })
+        session.run(10_000)
+        channel.queue += Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 1000))
+        var restarts = 0
+        channel.onIdleRead = {
+            if (restarts++ == 0) {
+                assertTrue(requests.single()())
+                assertTrue(keys.single()())
+                channel.linkGeneration++ // The main-thread request can run before pumpIncomingForever resets.
+                assertFalse(requests.single()())
+                assertFalse(keys.single()())
+            } else {
+                assertFalse(requests.single()())
+                assertFalse(keys.first()())
+                assertTrue(keys.last()())
+                channel.open = false
+            }
+        }
+        session.pumpIncomingForever()
+    }
+
+    @Test fun bluetoothSeekAfterAuthenticationIsRevokedByStop() {
+        val channel = Channel(subscribeEarly = true)
+        val state = Iap2NowPlaying(title = "seekable", status = 2, canSeek = true, durationMs = 60000)
+        val seeks = mutableListOf<Triple<Long, Iap2NowPlayingTrack, () -> Boolean>>()
+        val session = Iap2SenderSession(channel, {}, onEndpoint = {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof,
+            onSeek = { position, track, current -> seeks += Triple(position, track, current) })
+        session.run(10_000)
+        channel.queue += Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 25000)) + Iap2Csm.encode(0x5002) +
+            Iap2Csm.encode(0x5003, Iap2Csm.u32(0, 30000))
+        channel.endWhenEmpty = true
+        session.pumpIncomingForever()
+        assertEquals(25000L, seeks.single().first)
+        assertFalse(seeks.single().third())
+    }
     @Test fun id85SkipsInvalidInitialAndLateIdentificationWithoutReplacingCapabilities() {
         val invalid = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "bad-model") +
             Iap2Csm.u16(7, 0x5702) + Iap2Csm.u16(7, 0x4300))
@@ -36,7 +80,10 @@ class Iap2MediaBluetoothTest {
         val endpoints = mutableListOf<CarPlayEndpoint>()
         val sender = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add, profile = HeadUnitProfiles.WINPLAY,
             nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
-        assertEquals("fixture-pass", sender.run(10_000).passphrase)
+        val legacy = sender.run(10_000)
+        assertEquals("fixture-pass", legacy.passphrase)
+        assertTrue(legacy.legacyWifiConfiguration)
+        assertTrue(endpoints.any { it.ssid == "fixture-ap" && it.legacyWifiConfiguration })
         channel.queue += Iap2Csm.encode(0x4301, Iap2Csm.group(1, Iap2Csm.string(3, "192.168.5.2")) +
             Iap2Csm.u32(2, 7000)) + Iap2Csm.encode(0x4301, Iap2Csm.group(1,
             Iap2Csm.string(0, "fixture-ap"), Iap2Csm.string(1, "fixture-pass"), Iap2Csm.u8(4, 4))) + Iap2Csm.encode(0x4301,
@@ -48,6 +95,8 @@ class Iap2MediaBluetoothTest {
         assertEquals(4, endpoints.last().wifiSecurityType)
         assertEquals(0, endpoints.last().airPlayPort)
         assertTrue(endpoints.last().ipAddresses.isEmpty())
+        assertFalse(endpoints.last().legacyWifiConfiguration)
+        assertFalse(endpoints.last().matchesLive5703)
         assertTrue(endpoints.none { it.passphrase == "wrong-password" })
     }
     private val descriptor=byteArrayOf(5,12,9,1,0xa1.toByte(),1,0x15,0,0x25,2,9,0,9,0xb5.toByte(),9,0xb6.toByte(),0x75,8,0x95.toByte(),1,0x81.toByte(),0,0xc0.toByte())
@@ -65,8 +114,9 @@ class Iap2MediaBluetoothTest {
             Iap2Csm.param(7, byteArrayOf(0x57, 2, 0xea.toByte(), 0)) +
             Iap2Csm.group(10, Iap2Csm.u8(0, 8), Iap2Csm.string(1, "com.bmw.carplay")) +
             Iap2Csm.group(0x12, Iap2Csm.u16(0, 1), Iap2Csm.u8(2, 1)))
-    private fun identity(serial:Boolean=false)=Iap2Csm.encode(0x1d01,
+    private fun identity(serial:Boolean=false, manufacturer: String? = null)=Iap2Csm.encode(0x1d01,
         Iap2Csm.string(0,"BMW-test")+Iap2Csm.string(1,"MGU-fixture")+
+        (manufacturer?.let { Iap2Csm.string(2, it) } ?: byteArrayOf())+
         Iap2Csm.param(6,byteArrayOf(0x57,3,0x68,0,0x68,2,0x68,3)+(if(serial) byteArrayOf(0xaa.toByte(),6) else byteArrayOf()))+
         Iap2Csm.param(7,byteArrayOf(0x57,2))+
         Iap2Csm.group(0x12,Iap2Csm.u16(0,1),Iap2Csm.u8(2,1)))
@@ -79,7 +129,8 @@ class Iap2MediaBluetoothTest {
         var controlVersion: Int? = null, val silentChallenge: Boolean = false,
         val wifiReply:ByteArray=wifiCredentials("fixture-ap"),
         val signChallenge: ((ByteArray) -> ByteArray)? = null,
-        val duringChallenge: ByteArray = byteArrayOf()) : Iap2LinkChannel {
+        val duringChallenge: ByteArray = byteArrayOf(),
+        val afterChallenge: ByteArray = byteArrayOf()) : Iap2LinkChannel {
         val queue=ArrayDeque<ByteArray>()
         val sent=mutableListOf<Int>()
         val updates=mutableListOf<Iap2Csm.Frame>()
@@ -88,6 +139,7 @@ class Iap2MediaBluetoothTest {
         val maneuverInstructions = mutableListOf<String>()
         var time=1_000_000L
         var onIdleRead: (() -> Unit)? = null
+        var onControlSent: ((Int) -> Unit)? = null
         var open=true
         var endWhenEmpty=false
         override var linkGeneration = 0L
@@ -100,7 +152,17 @@ class Iap2MediaBluetoothTest {
         }
         override fun peerMaxControlPayload()=65525
         override val peerControlVersion get() = controlVersion
+        override var fileTransferVersion: Int? = null
+        val files = mutableListOf<ByteArray>()
+        override fun sendFileTransfer(bytes: ByteArray): Boolean {
+            assertTrue("Artwork must follow metadata after authentication", updates.isNotEmpty())
+            return files.add(bytes)
+        }
         override fun close(){closeCount++;open=false}
+        override fun sendRequestAtBoundary(bytes: ByteArray, awaitAck: Boolean, mfi: Boolean): Long? {
+            val pending = queue.sumOf { it.size.toLong() }
+            return super.sendRequestAtBoundary(bytes, awaitAck, mfi)?.let { pending }
+        }
         override fun recvControl(timeoutMillis:Long):ByteArray? {
             if(queue.isNotEmpty())return queue.removeFirst()
             time+=timeoutMillis*1_000_000
@@ -136,11 +198,12 @@ class Iap2MediaBluetoothTest {
                         else Iap2Csm.encode(0xaa01,certificateBody)
                     0xaa02->if (!silentChallenge) {
                         val signature = signChallenge?.invoke(Iap2Csm.parseParams(frame.body).single().value)
-                        queue += duringChallenge + Iap2Csm.encode(0xaa03, signature?.let { Iap2Csm.param(0, it) } ?: signatureBody)
+                        queue += duringChallenge + Iap2Csm.encode(0xaa03, signature?.let { Iap2Csm.param(0, it) } ?: signatureBody) + afterChallenge
                     }
                     0x4e0b -> afterGreetings?.let { queue += it }
                     0x5702 -> if (wifiReply.isNotEmpty()) queue += wifiReply
                 }
+                onControlSent?.invoke(frame.messageId)
             }
             return open
         }
@@ -151,6 +214,14 @@ class Iap2MediaBluetoothTest {
             Iap2Csm.group(10, Iap2Csm.u8(0, 1), Iap2Csm.string(1, "de.bmw.a4a.pairing")))
 
     @Test fun aFragmentedRouteStopBlocksHudBeforeDispatchAndAResubscribeRestoresIt() {
+        checkFragmentedRouteStop(Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42)))
+    }
+
+    @Test fun aFragmentedEmptyRouteStopAlsoBlocksBluetoothHudUntilResubscribed() {
+        checkFragmentedRouteStop(Iap2Csm.encode(0x5203))
+    }
+
+    private fun checkFragmentedRouteStop(stop: ByteArray) {
         for (splitAt in 1..Iap2Csm.HEADER_BYTES) {
             val identity = Iap2Csm.encode(0x1d01,
                 Iap2Csm.string(1, "MGU-fixture") +
@@ -158,10 +229,9 @@ class Iap2MediaBluetoothTest {
                     Iap2Csm.param(7, byteArrayOf(0x57, 2, 0x52, 1, 0x52, 2)))
             val channel = Channel(identificationExchange = identity)
             val subscribe = Iap2Csm.encode(0x5200, Iap2Csm.u16(0, 42))
-            val stop = Iap2Csm.encode(0x5203, Iap2Csm.u16(0, 42))
             val prefix = stop.copyOf(splitAt)
             val resume = stop.copyOfRange(splitAt, stop.size) + Iap2Csm.encode(0x4154)
-            var cue = NavigationCue("first maneuver", 2, 100)
+            var cue = NavigationCue("first maneuver", 2, 100, remainingDistanceMeters = 3500, estimatedArrivalEpochSeconds = 2_000_000)
             var pauseReads = 0
             val incoming = object : Iap2LinkChannel by channel {
                 override fun recvControl(timeoutMillis: Long): ByteArray? {
@@ -260,6 +330,7 @@ class Iap2MediaBluetoothTest {
             Triple(1, appsIdentification(), null),
             Triple(1, legacyBmwIdentification("MGU-48-P"), "fixture-ap"),
             Triple(2, legacyBmwIdentification("MGU-55-BMW"), "fixture-ap"),
+            Triple(2, legacyBmwIdentification("MGU-86-BMW"), "fixture-ap"),
         )
         for ((version, identity, ssid) in cases) {
             for (valid in listOf(true, false)) {
@@ -327,6 +398,306 @@ class Iap2MediaBluetoothTest {
         channel.endWhenEmpty = true
         assertThrows(java.io.IOException::class.java) { session.pumpIncomingForever() }
         assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), channel.sent.drop(originalMessages))
+    }
+
+    private fun cronyIdentification() = Iap2Csm.encode(0x1d01,
+        Iap2Csm.string(0, "CITROEN_CAR") + Iap2Csm.string(1, "Crony 1.2") +
+            Iap2Csm.string(2, "Visteon Electronics India Private Limited") +
+            Iap2Csm.u16(6, 0x5703) +
+            Iap2Csm.param(7, byteArrayOf(0x4e, 9, 0x4e, 12, 0x4e, 13, 0x4e, 14, 0x57, 2)))
+
+    private class CronyAccessory {
+        val keys = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        fun sign(challenge: ByteArray): ByteArray = Signature.getInstance("NONEwithECDSAinP1363Format").run {
+            initSign(keys.private)
+            update(challenge)
+            sign()
+        }
+    }
+
+    @Test fun cronyV1VerifiesBeforeIdentificationOnFirstPairAndReconnectThenAcceptsWifiWithout4301() {
+        val profile = HeadUnitProfiles.builtin.single { it.id == "citroen_visteon" }
+        val accessory = CronyAccessory()
+        for (paired in listOf(false, true)) {
+            val channel = Channel(identificationExchange = cronyIdentification(), controlVersion = 1, signChallenge = accessory::sign)
+            val sender = Iap2SenderSession(channel, {}, profile = profile, pairedReceiver = paired,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                verifyAccessory = { error("unexpected compatibility authentication") })
+            val endpoint = sender.run(10_000)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
+            for (id in listOf(0xaa00, 0xaa05, 0x5702, 0x4300, 0x4e0e)) {
+                assertEquals(channel.sent.toString(), 1, channel.sent.count { it == id })
+            }
+            assertEquals("fixture-ap", endpoint.ssid)
+        }
+    }
+
+    @Test fun cronyV1UsesOnlyTheRequestedIdentityEvenAcrossAFragmentedChallengeRead() {
+        val accessory = CronyAccessory()
+        val early = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "pre-auth") + Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        fun checkIdentity(before: ByteArray = byteArrayOf(), after: ByteArray = byteArrayOf(), tail: ByteArray = byteArrayOf()) {
+            val models = mutableListOf<String?>()
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                duringChallenge = before, afterChallenge = after, identificationExchange = tail + cronyIdentification())
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                onIdentification = { models += it.model })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals(listOf("Crony 1.2"), models)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(5))
+        }
+        checkIdentity(before = early)
+        checkIdentity(after = early)
+        for (split in 1 until early.size) {
+            checkIdentity(after = early.copyOf(split), tail = early.copyOfRange(split, early.size))
+        }
+        checkIdentity(tail = Iap2Csm.encode(0x1d01))
+    }
+
+    @Test fun cronyV1KeepsTheFirstSolicitedFrameAfterQueuedPreAuthFragments() {
+        val accessory = CronyAccessory()
+        val early = Iap2Csm.encode(0x1d01, Iap2Csm.string(1, "queued") + Iap2Csm.u16(6, 0x5703) + Iap2Csm.u16(7, 0x5702))
+        val actual = cronyIdentification()
+        for (split in listOf(0, 1, 5, 6, early.lastIndex, early.size)) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                afterChallenge = early.copyOf(2),
+                identificationExchange = (if (split == 0) byteArrayOf() else early.copyOfRange(split, early.size)) + actual.copyOf(1))
+            channel.onControlSent = { id ->
+                when (id) {
+                    0xaa02 -> channel.queue += early.copyOfRange(2, early.size)
+                    0xaa05 -> if (split > 0) channel.queue += early.copyOf(split)
+                    0x1d00 -> channel.queue += actual.copyOfRange(1, actual.size)
+                }
+            }
+            val models = mutableListOf<String?>()
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public },
+                onIdentification = { models += it.model })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals("split=$split", listOf("Crony 1.2"), models)
+            assertEquals(1, channel.sent.count { it == 0x1d02 })
+        }
+    }
+
+    @Test fun cronyV1IgnoresOldChallengeResponseBeforeNewChallengeAfterRestart() {
+        val first = CronyAccessory()
+        val second = CronyAccessory()
+        var checks = 0
+        lateinit var oldResponse: ByteArray
+        val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+            signChallenge = { challenge ->
+                if (checks == 1) first.sign(challenge).also {
+                    oldResponse = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, it))
+                } else second.sign(challenge)
+            })
+        channel.onControlSent = { id ->
+            if (id == 0xaa05 && checks == 1) {
+                channel.linkGeneration++
+            } else if (id == 0xaa00 && checks == 1) {
+                channel.queue += oldResponse
+            }
+        }
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) first.keys.public else second.keys.public
+            })
+        val endpoint = sender.run(10_000)
+        assertEquals(second.keys.public, endpoint.sourceGeneration?.mfiKey())
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa05, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(8))
+    }
+
+    private fun restartedCrony(
+        accessory: CronyAccessory,
+        first: CronyAccessory = accessory,
+        replies: (old: ByteArray, current: ByteArray) -> List<ByteArray>,
+    ): Pair<Channel, Iap2SenderSession> {
+        var checks = 0
+        lateinit var old: ByteArray
+        val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+            signChallenge = { (if (checks == 1) first else accessory).sign(it) })
+        channel.onControlSent = { id ->
+            if (id == 0xaa02) {
+                val reply = channel.queue.removeFirst()
+                if (checks == 1) {
+                    old = reply
+                    channel.linkGeneration++
+                } else {
+                    channel.queue.addAll(replies(old, reply))
+                }
+            }
+        }
+        return channel to Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) first.keys.public else accessory.keys.public
+            })
+    }
+
+    @Test fun cronyV1LateRejectionBeforeNewCertificateCannotEndOrAuthenticateTheNewLink() {
+        val accessory = CronyAccessory()
+        for (mode in listOf("valid", "silence", "bad_signature", "explicit_rejection", "first_link")) {
+            val channel = Channel(controlVersion = 1, identificationExchange = cronyIdentification(),
+                signChallenge = accessory::sign)
+            channel.onControlSent = { id ->
+                if (id == 0xaa02 && channel.linkGeneration == 0L) {
+                    channel.queue.clear()
+                    channel.linkGeneration++
+                } else if (id == 0xaa00 && (channel.linkGeneration > 0 || mode == "first_link")) {
+                    val cert = channel.queue.removeFirst()
+                    val body = if (mode == "explicit_rejection") Iap2Csm.u8(0, 1) else byteArrayOf()
+                    val failure = Iap2Csm.encode(0xaa04, body)
+                    channel.queue += failure.copyOfRange(0, 3)
+                    channel.queue += failure.copyOfRange(3, failure.size) +
+                        if (mode == "silence") byteArrayOf() else cert
+                } else if (id == 0xaa02 && mode == "bad_signature") {
+                    val reply = channel.queue.removeFirst()
+                    reply[reply.lastIndex] = (reply.last().toInt() xor 1).toByte()
+                    channel.queue += reply
+                }
+            }
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public })
+            if (mode == "valid") {
+                assertEquals("fixture-ap", sender.run(10_000).ssid)
+                assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa05, 0x1d00), channel.sent.take(6))
+            } else {
+                assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+                assertFalse(0xaa05 in channel.sent || 0x1d00 in channel.sent)
+                assertEquals(when (mode) {
+                    "first_link" -> listOf(0xaa00)
+                    "bad_signature" -> listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04)
+                    else -> listOf(0xaa00, 0xaa02, 0xaa00)
+                }, channel.sent)
+            }
+        }
+    }
+
+    @Test fun cronyV1LateSignedReplyAfterRestartCannotConsumeTheNewChallenge() {
+        val accessory = CronyAccessory()
+        for (first in listOf(accessory, CronyAccessory())) {
+            val (channel, sender) = restartedCrony(accessory, first) { old, current ->
+                listOf(old.copyOf(5), old.copyOfRange(5, old.size) + current)
+            }
+            assertEquals(accessory.keys.public, sender.run(10_000).sourceGeneration?.mfiKey())
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(7))
+        }
+    }
+
+    @Test fun cronyV1LateRejectionAfterRestartStillRequiresFreshProofWithinOriginalDeadline() {
+        val accessory = CronyAccessory()
+        val rejected = Iap2Csm.encode(0xaa04)
+        val (channel, sender) = restartedCrony(accessory) { old, current -> listOf(rejected, old + current) }
+        assertEquals(accessory.keys.public, sender.run(10_000).sourceGeneration?.mfiKey())
+        assertEquals(1, channel.sent.count { it == 0xaa05 })
+        assertFalse(0xaa04 in channel.sent)
+
+        val (silent, waiting) = restartedCrony(accessory) { _, _ -> listOf(rejected) }
+        val start = silent.time
+        var repeated = false
+        silent.onIdleRead = {
+            if (!repeated && silent.time - start >= 1_000_000_000L) {
+                repeated = true
+                silent.queue += rejected
+            }
+        }
+        assertThrows(java.io.IOException::class.java) { waiting.run(10_000) }
+        assertTrue(repeated)
+        assertTrue(silent.time - start <= 3_000_000_000L)
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02), silent.sent)
+    }
+
+    @Test fun peerRejectionIsFinalWithoutAnEarlierVisteonChallengeOnThisSocket() {
+        val accessory = CronyAccessory()
+        for (profile in listOf(HeadUnitProfiles.CITROEN_VISTEON, HeadUnitProfiles.BMW_ID85)) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign,
+                duringChallenge = Iap2Csm.encode(0xaa04), identificationExchange = cronyIdentification())
+            if (profile == HeadUnitProfiles.BMW_ID85) {
+                channel.onControlSent = { id ->
+                    if (id == 0xaa02 && channel.linkGeneration == 0L) {
+                        channel.queue.clear()
+                        channel.linkGeneration++
+                    }
+                }
+            }
+            val start = channel.time
+            val sender = Iap2SenderSession(channel, {}, profile = profile, pairedReceiver = true,
+                nanoTime = { channel.time }, verifyHardwareCertificate = { accessory.keys.public })
+            assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+            assertEquals(start, channel.time)
+            assertEquals(if (profile == HeadUnitProfiles.BMW_ID85) 2 else 1, channel.sent.count { it == 0xaa02 })
+            assertFalse(0xaa05 in channel.sent || 0x1d00 in channel.sent)
+        }
+    }
+
+    @Test fun cronyV1BadProofAfterRestartIsFatalEvenWhenGoodProofFollows() {
+        val accessory = CronyAccessory()
+        for (invalid in listOf(ByteArray(64), accessory.sign(ByteArray(32)))) {
+            val bad = Iap2Csm.encode(0xaa03, Iap2Csm.param(0, invalid))
+            val (channel, sender) = restartedCrony(accessory) { old, current ->
+                listOf(Iap2Csm.encode(0xaa04) + old + bad + current)
+            }
+            val start = channel.time
+            assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+            assertEquals(start, channel.time)
+            assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04), channel.sent)
+        }
+        val (channel, sender) = restartedCrony(accessory) { old, _ -> listOf(old) }
+        assertThrows(java.io.IOException::class.java) { sender.run(10_000) }
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa00, 0xaa02, 0xaa04), channel.sent)
+    }
+
+    @Test fun cronyV1RestartRetiresMatchedRepliesBeforeTheyCanEndOrIdentifyTheNewLink() {
+        val accessory = CronyAccessory()
+        for (resetAt in listOf("AA04 peer_rejected", "AA03 signature=verified", "MATCH phase=IDENTIFICATION id=0x1d01")) {
+            val channel = Channel(controlVersion = 1, signChallenge = accessory::sign, identificationExchange = cronyIdentification())
+            channel.onControlSent = { id ->
+                if (id == 0xaa02 && channel.linkGeneration == 0L && resetAt.startsWith("AA04")) {
+                    channel.queue.clear()
+                    channel.queue += Iap2Csm.encode(0xaa04)
+                }
+            }
+            val identified = mutableListOf<Long>()
+            val sender = Iap2SenderSession(channel, { line ->
+                if (channel.linkGeneration == 0L && resetAt in line) channel.linkGeneration++
+            }, profile = HeadUnitProfiles.CITROEN_VISTEON, nanoTime = { channel.time },
+                verifyHardwareCertificate = { accessory.keys.public }, onIdentification = { identified += channel.linkGeneration })
+            assertEquals("fixture-ap", sender.run(10_000).ssid)
+            assertEquals(resetAt, listOf(1L), identified)
+            assertEquals(2, channel.sent.count { it == 0xaa00 })
+            assertEquals(1, channel.sent.count { it == 0x1d02 })
+            assertEquals(if (resetAt.startsWith("MATCH")) 2 else 1, channel.sent.count { it == 0xaa05 })
+        }
+    }
+
+    @Test fun cronyV1RestartsAuthenticationIfLinkResetsDuringCertificateVerification() {
+        val accessory = CronyAccessory()
+        val channel = Channel(controlVersion = 1, signChallenge = accessory::sign, identificationExchange = cronyIdentification())
+        var checks = 0
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.CITROEN_VISTEON,
+            pairedReceiver = true, nanoTime = { channel.time }, verifyHardwareCertificate = {
+                if (++checks == 1) channel.linkGeneration++
+                accessory.keys.public
+            })
+        assertEquals("fixture-ap", sender.run(10_000).ssid)
+        assertEquals(2, checks)
+        assertEquals(listOf(0xaa00, 0xaa00, 0xaa02, 0xaa05, 0x1d00, 0x1d02), channel.sent.take(6))
+    }
+
+    @Test fun cronyV1RejectsBadSignatureAndOtherControlVersionsAndMarelliKeepIdentificationFirst() {
+        val crony = HeadUnitProfiles.builtin.single { it.id == "citroen_visteon" }
+        val bad = Channel(controlVersion = 1, certificateBody = Iap2Csm.param(0,
+            TestDerFixtures.mfi3()),
+            signatureBody = Iap2Csm.param(0, ByteArray(64)))
+        assertThrows(java.io.IOException::class.java) {
+            Iap2SenderSession(bad, {}, profile = crony, nanoTime = { bad.time }).run(10_000)
+        }
+        assertEquals(listOf(0xaa00, 0xaa02, 0xaa04), bad.sent)
+        for ((profile, version) in listOf(crony to 2, crony to null, HeadUnitProfiles.CITROEN to 1)) {
+            val probe = Channel(controlVersion = version, rejectIdentification = true)
+            assertThrows(java.io.IOException::class.java) {
+                Iap2SenderSession(probe, {}, profile = profile, nanoTime = { probe.time }).run(10_000)
+            }
+            assertEquals(listOf(0x1d00), probe.sent)
+        }
     }
 
     @Test fun earlyAuthenticatedWirelessV1ContinuesWifiAndOrdinaryAppsWaits() {
@@ -438,7 +809,7 @@ class Iap2MediaBluetoothTest {
             nanoTime = { channel.time }, pairedReceiver = true, verifyAccessory = ::fixtureProof)
 
         assertEquals("fixture-ap", session.run(10_000).ssid)
-        assertEquals(listOf(0x1d02, 0x5702, 0x1d02, 0x4300),
+        assertEquals(listOf(0x1d02, 0x5702, 0x1d02),
             channel.sent.filter { it in setOf(0x1d02, 0x5702, 0x4300) })
     }
 
@@ -568,23 +939,27 @@ class Iap2MediaBluetoothTest {
         }
     }
 
-    @Test fun mgu55WifiRequestIsIndependentOfOptionalEaAndHidReplies() {
-        for ((model, expectedDelayMs) in listOf("MGU-55-BMW" to 100L, "MGU-86-BMW" to 2300L)) {
+    @Test fun declaredBmwLegacyWifiUsesTheBoxSequenceRegardlessOfModel() {
+        for ((model, paired) in listOf("MGU-55-BMW" to false, "MGU-55-BMW" to true, "MGU-86-BMW" to false)) {
             val lateStatus = Iap2Csm.encode(0xea03, Iap2Csm.u16(0, 1) + Iap2Csm.u8(1, 0))
+            val hid = start() + report(1)
+            val earlyHid = model == "MGU-55-BMW"
             val channel = Channel(identificationExchange = legacyBmwIdentification(model),
-                wifiReply = lateStatus + start() + report(1) + wifiCredentials("fixture-ap"))
+                afterGreetings = hid.takeIf { earlyHid },
+                wifiReply = lateStatus + (if (earlyHid) byteArrayOf() else hid) + wifiCredentials("fixture-ap"))
             val logs = mutableListOf<String>()
             val keys = mutableListOf<Int>()
             val startTime = channel.time
             val session = Iap2SenderSession(channel, logs::add, onEndpoint = {},
-                profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, onMediaKey = keys::add, verifyAccessory = ::fixtureProof)
+                profile = HeadUnitProfiles.BMW_ID85, pairedReceiver = paired, nanoTime = { channel.time },
+                onMediaKey = keys::add, verifyAccessory = ::fixtureProof)
             assertEquals("fixture-ap", session.run(10_000).ssid)
-            assertEquals(model, expectedDelayMs, (channel.time - startTime) / 1_000_000)
-            assertEquals(1, channel.sent.count { it == 0x5702 })
-            assertEquals(1, channel.sent.count { it == 0xea00 })
+            assertEquals(model, 100L, (channel.time - startTime) / 1_000_000)
+            val boxSequence = listOf(0xaa05, 0x4e0c, 0x4e0d, 0x4e0a, 0x4e09, 0x4e0b, 0x5702)
+            assertEquals(boxSequence, channel.sent.filter { it in boxSequence || it == 0xea00 || it == 0x4300 })
             channel.endWhenEmpty = true
             session.pumpIncomingForever()
-            assertTrue(logs.any { "0xea03 accepted=true allConfirmed=true" in it })
+            assertTrue(logs.any { "0xea03 accepted=false" in it })
             assertEquals(listOf(0xb5), keys)
         }
     }
@@ -597,6 +972,7 @@ class Iap2MediaBluetoothTest {
             val session = Iap2SenderSession(channel, {}, onEndpoint = endpoints::add,
                 profile = HeadUnitProfiles.BMW_ID85, nanoTime = { channel.time }, verifyAccessory = ::fixtureProof)
             assertEquals(if (early) "early" else null, session.run(10_000).ssid)
+            assertFalse(0x4300 in channel.sent)
             if (!early) channel.queue += wifiCredentials("late")
             channel.endWhenEmpty = true
             session.pumpIncomingForever()
@@ -640,11 +1016,223 @@ class Iap2MediaBluetoothTest {
         assertEquals(listOf(0x4c01, 0x4c04, 0x4c04, 0x4c04), channel.sent.filter { it in 0x4c00..0x4c05 })
     }
 
+    @Test fun bluetoothPowerStopRevokesQueuedUpdateBeforeTheAckReopensTheWindow() {
+        for (split in 0 until Iap2Csm.HEADER_BYTES) {
+            stopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split,
+                start = Iap2Csm.encode(0xae00), stopId = 0xae02)
+        }
+        stopCancelsUnwrittenStatus(stopCarriesAck = false, start = Iap2Csm.encode(0xae00), stopId = 0xae02)
+        stopCancelsUnwrittenStatus(stopCarriesAck = true, linkSplit = 8,
+            start = Iap2Csm.encode(0xae00), stopId = 0xae02)
+    }
+
+    @Test fun bluetoothCallStopCancelsUnwrittenStatusInAFullLinkWindow() {
+        for (stopCarriesAck in listOf(false, true)) callStopCancelsUnwrittenStatus(stopCarriesAck)
+    }
+
+    @Test fun bluetoothCallStopSpanningControlPacketsCancelsUnwrittenStatus() {
+        for (split in 1 until Iap2Csm.HEADER_BYTES) {
+            callStopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split)
+        }
+    }
+
+    @Test fun bluetoothCallStopInAPartialLinkPacketCancelsUnwrittenStatus() {
+        callStopCancelsUnwrittenStatus(stopCarriesAck = true, linkSplit = 8)
+    }
+
+    @Test fun bmwRfcommCommunicationsStopCancelsAnUnwrittenReplyInAFullWindow() {
+        for (split in 0 until Iap2Csm.HEADER_BYTES) {
+            stopCancelsUnwrittenStatus(stopCarriesAck = true, csmSplit = split,
+                start = Iap2Csm.encode(0x4157, Iap2Csm.param(17, byteArrayOf())), stopId = 0x4159,
+                identity = identity(manufacturer = "BMW Group") + start() + report(1))
+        }
+    }
+
+    @Test fun lateActivationCancelsBlockedAvailabilityAtFirstWriteWithoutSpendingSequence() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true, declaredWindow = 1)
+        val transport = RfcommTransport(java.io.Closeable {})
+        fun takeWire(): List<ByteArray> = buildList {
+            transport.writeOutput(link) { addAll(WifiIap2Framing.split(it)) }
+        }
+        fun sequence(packet: ByteArray) = packet[5].toInt() and 255
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(1, 256, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        val initial = sequence(takeWire().single())
+        link.feed(rfcommPacket(0x40, 40, initial), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        takeWire()
+        val first = Iap2Csm.encode(0x4300, Iap2Messages.carPlayAvailability("A2:B3:C4:D5:E6:F7"))
+        assertTrue(link.sendControl(first, 3, awaitAck = false))
+        val seq = sequence(takeWire().single())
+        var active = false
+        var discarded = 0
+        val retry = Iap2Csm.encode(0x4300, checkNotNull(Iap2Messages.alternateAvailability("A2:B3:C4:D5:E6:F7", false)))
+        assertTrue(link.queueBulkControl(retry, false, 0, { !active }, ordered = true,
+            onDiscarded = { discarded++ }, onWritten = { fail("retired 4300 was written") }))
+        link.flushBulkControl(4, 8)
+        assertTrue(takeWire().isEmpty())
+        link.feed(rfcommPacket(0x40, 40, seq), 5)
+        link.flushBulkControl(6, 8)
+        assertEquals(0, transport.writeOutputFrom(link) {
+            active = true
+            java.io.ByteArrayOutputStream()
+        })
+        assertEquals(1, discarded)
+        assertTrue(link.sendControl(Iap2Csm.encode(0x4c01), 7, awaitAck = false))
+        assertEquals((seq + 1) and 255, sequence(takeWire().single()))
+    }
+
+    @Test fun bluetoothCallStopFinishesAStartedStatusBeforeSendingTheNextMessage() {
+        val link = Iap2LinkEngine(rfcommWriteFeedback = true, declaredWindow = 1)
+        val transport = RfcommTransport(java.io.Closeable {})
+        fun takeWire(): List<ByteArray> = buildList {
+            transport.writeOutput(link) { addAll(WifiIap2Framing.split(it)) }
+        }
+        fun sequence(packet: ByteArray) = packet[5].toInt() and 255
+        fun payload(packet: ByteArray) = packet.copyOfRange(Iap2LinkEngine.HEADER_BYTES, packet.size - 1)
+
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(1, 24, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        val initialSequence = sequence(takeWire().single())
+        link.feed(rfcommPacket(0x40, 40, initialSequence), 2,
+            writtenSynAck = transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+        assertEquals(Iap2LinkEngine.State.NORMAL, link.state)
+        takeWire()
+
+        val calls = Iap2StatusSubscriptions()
+        calls.authenticated()
+        assertTrue(calls.handle(Iap2Csm.Frame(0x4154, byteArrayOf())))
+        val report = Iap2Csm.encode(0x4155, Iap2Csm.string(0, "5550100") + Iap2Csm.u8(2, 2))
+        assertTrue(link.queueBulkControl(report, false, 0, calls.rfcommCallWriteGuard(), ordered = true,
+            rfcommStopMessageId = 0x4156))
+        link.flushBulkControl(3, 8)
+        val first = takeWire().single()
+        assertEquals(14, payload(first).size)
+        assertEquals(1, link.queuedControlPackets)
+
+        link.feed(rfcommPacket(0x40, 41, sequence(first), 10, Iap2Csm.encode(0x4156)), 4)
+        val stop = (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes
+        assertTrue(calls.handle(Iap2Csm.Parser().offer(stop).single()))
+        link.discardUnstartedBulkControl()
+        val next = Iap2Csm.encode(0x4e09)
+        assertTrue(link.sendControl(next, 4, awaitAck = false))
+        link.flushBulkControl(4, 8)
+        val last = takeWire().single { it.size > Iap2LinkEngine.HEADER_BYTES }
+        assertArrayEquals(report, payload(first) + payload(last))
+        assertEquals((sequence(first) + 1) and 255, sequence(last))
+
+        link.feed(rfcommPacket(0x40, 41, sequence(last)), 5)
+        val nextPacket = takeWire().single()
+        assertArrayEquals(next, payload(nextPacket))
+        assertEquals((sequence(last) + 1) and 255, sequence(nextPacket))
+    }
+
+    private fun callStopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0) =
+        stopCancelsUnwrittenStatus(stopCarriesAck, csmSplit, linkSplit,
+            start = Iap2Csm.encode(0x4154), stopId = 0x4156)
+
+    private fun stopCancelsUnwrittenStatus(stopCarriesAck: Boolean, csmSplit: Int = 0, linkSplit: Int = 0,
+        start: ByteArray, stopId: Int, identity: ByteArray? = null) {
+        val handshake = Channel(identificationExchange = identity)
+        val link = Iap2LinkEngine(rfcommHudWriteFeedback = true)
+        val wire = mutableListOf<ByteArray>()
+        val stop = Iap2Csm.encode(stopId)
+        var negotiated = false
+        var read = 0
+        var initialSequence = 0
+        var lastSequence = 0
+        val channel = object : Iap2LinkChannel by handshake {
+            override fun sendControl(bytes: ByteArray, awaitAck: Boolean): Boolean =
+                if (negotiated) link.sendControl(bytes, handshake.time / 1_000_000, awaitAck)
+                else handshake.sendControl(bytes, awaitAck)
+
+            override fun queueGuardedControl(
+                bytes: ByteArray, canStart: () -> Boolean, hudMessageId: Int, ordered: Boolean,
+                commitStart: (() -> Boolean)?, onDiscarded: (() -> Unit)?, stopMessageId: Int, onWritten: (() -> Unit)?,
+            ): Boolean = link.queueBulkControl(bytes, awaitAck = false, hudMessageId, canStart, commitStart,
+                onWritten = onWritten, onDiscarded = onDiscarded, ordered = ordered, rfcommStopMessageId = stopMessageId)
+
+            override fun flushGuardedControl(
+                allowHudStart: Boolean, discardUnstartedHud: Boolean, isStatusStopPending: (Int) -> Boolean,
+            ) {
+                if (!negotiated) return
+                link.discardUnstartedBulkControl(discardHud = discardUnstartedHud)
+                link.flushBulkControl(handshake.time / 1_000_000, 8, allowHudStart = allowHudStart,
+                    isRfcommStopPending = isStatusStopPending)
+                wire += WifiIap2Framing.split(link.takeOutput())
+            }
+
+            override fun recvControl(timeoutMillis: Long): ByteArray? {
+                if (!negotiated) return handshake.recvControl(timeoutMillis)
+                val stopPacket = rfcommPacket(0x40, 42, lastSequence, 10, stop)
+                val inbound = when (read++) {
+                    0 -> rfcommPacket(0x40, 41, initialSequence, 10,
+                        start + Iap2Csm.encode(0x4c00))
+                    1 -> {
+                        assertEquals(2, link.queuedControlPackets)
+                        when {
+                            csmSplit != 0 -> rfcommPacket(0x40, 42, lastSequence, 10, stop.copyOf(csmSplit))
+                            linkSplit != 0 -> rfcommPacket(0x40, 41, lastSequence) + stopPacket.copyOf(linkSplit)
+                            stopCarriesAck -> stopPacket
+                            else -> rfcommPacket(0x40, 42, initialSequence, 10, stop)
+                        }
+                    }
+                    2 -> when {
+                        csmSplit != 0 -> rfcommPacket(0x40, 43, lastSequence, 10, stop.copyOfRange(csmSplit, stop.size))
+                        linkSplit != 0 -> stopPacket.copyOfRange(linkSplit, stopPacket.size)
+                        else -> rfcommPacket(0x40, 42, lastSequence)
+                    }
+                    else -> {
+                        handshake.open = false
+                        return null
+                    }
+                }
+                link.feed(inbound, handshake.time / 1_000_000)
+                wire += WifiIap2Framing.split(link.takeOutput())
+                handshake.time += 1_000_000
+                return (link.pollEvent() as? Iap2LinkEngine.Event.Control)?.bytes
+            }
+        }
+        val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+            nanoTime = { handshake.time }, verifyAccessory = ::fixtureProof)
+        sender.run(10_000)
+        link.start(0, passive = true)
+        val offer = Iap2LinkEngine.SynchronizationPayload(4, 65535, 4000, 1000, 4, 1,
+            listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2))).encode()
+        link.feed(rfcommPacket(0x80, 40, 0, body = offer), 1)
+        initialSequence = link.takeOutput()[5].toInt() and 255
+        link.feed(rfcommPacket(0x40, 40, initialSequence), 2)
+        link.takeOutput()
+        repeat(4) { assertTrue(link.sendControl(Iap2Csm.encode(0x4e09), 3, awaitAck = false)) }
+        lastSequence = WifiIap2Framing.split(link.takeOutput()).last()[5].toInt() and 255
+
+        negotiated = true
+        sender.pumpIncomingForever()
+
+        val data = wire.filter { it.size > Iap2LinkEngine.HEADER_BYTES && it[7].toInt() == 10 }
+        val parser = Iap2Csm.Parser()
+        val replies = data.flatMap { parser.offer(it.copyOfRange(Iap2LinkEngine.HEADER_BYTES, it.size - 1)) }
+        assertEquals(listOf(0x4c01), replies.map { it.messageId })
+        assertEquals((lastSequence + 1) and 255, data.first()[5].toInt() and 255)
+    }
+
+    private fun rfcommPacket(control: Int, sequence: Int, ack: Int, session: Int = 0, body: ByteArray = byteArrayOf()): ByteArray {
+        val size = Iap2LinkEngine.HEADER_BYTES + if (body.isEmpty()) 0 else body.size + 1
+        val header = byteArrayOf(0xff.toByte(), 0x5a, (size shr 8).toByte(), size.toByte(), control.toByte(),
+            sequence.toByte(), ack.toByte(), session.toByte(), 0)
+        header[8] = (-header.sumOf { it.toInt() and 255 }).toByte()
+        return if (body.isEmpty()) header else header + body + (-body.sumOf { it.toInt() and 255 }).toByte()
+    }
+
     @Test fun bluetoothEarlyCommunicationsSubscriptionUsesTheSharedFilteredReply() {
         val channel = Channel(statusEarly=true, communicationsBody=byteArrayOf(0,4,0,17,0,4,0,6))
         Iap2SenderSession(channel,{},onEndpoint={},profile=HeadUnitProfiles.WINPLAY,
             nanoTime={channel.time}, verifyAccessory = ::fixtureProof).run(10_000)
-        assertArrayEquals(byteArrayOf(0,5,0,6,0,0,5,0,17,0),
+        assertArrayEquals(Iap2Csm.u8(17, 0),
             channel.statusUpdates.single { it.messageId==0x4158 }.body)
     }
 
@@ -1319,6 +1907,96 @@ class Iap2MediaBluetoothTest {
         channel.endWhenEmpty=true;session.pumpIncomingForever()
         assertEquals("new-ap",endpoints.last().ssid);assertEquals("new-password",endpoints.last().passphrase)
         assertEquals("new-ap", endpoints.last().bluetoothHotspot?.ssid)
+    }
+
+    @Test fun bluetoothWithdrawnNowPlayingOnReidentificationCancelsEvenWithAnAckOpeningTheWindow() {
+        fun declaration(advertise: Boolean) = Iap2Csm.encode(0x1d01,
+            Iap2Csm.string(1, "MGU-fixture") + Iap2Csm.param(6, byteArrayOf(0x57, 3)) +
+                Iap2Csm.param(7, if (advertise) byteArrayOf(0x57, 2, 0x50, 1) else byteArrayOf(0x57, 2)))
+        val subscribe = Iap2Csm.encode(0x5000)
+        val state = Iap2NowPlaying(title = "track", artwork = byteArrayOf(7, 8, 9))
+        for (profile in listOf(HeadUnitProfiles.WINPLAY, HeadUnitProfiles.BMW_ID85)) {
+            val peer = Channel(identificationExchange = declaration(true) + subscribe).apply { fileTransferVersion = 2 }
+            val link = Iap2LinkEngine(rfcommWriteFeedback = true)
+            val transport = RfcommTransport(java.io.Closeable {})
+            val data = mutableListOf<ByteArray>()
+            fun take() {
+                transport.writeOutput(link) { data += WifiIap2Framing.split(it).filter { frame -> frame.size > 9 } }
+            }
+            link.start(0, passive = true)
+            val proposal = Iap2LinkEngine.SynchronizationPayload(1, 256, 4000, 1000, 4, 1,
+                listOf(Iap2LinkEngine.SessionDescriptor(10, 0, 2), Iap2LinkEngine.SessionDescriptor(37, 1, 2)))
+            link.feed(rfcommPacket(0x80, 40, 0, body = proposal.encode()), 1)
+            take()
+            val ack = data.single()[5].toInt() and 255
+            data.clear()
+            link.feed(rfcommPacket(0x40, 40, ack), 2, transport.confirmedSynchronizationAtRead(transport.synchronizationAtRead()))
+            assertTrue(link.sendControl(Iap2Csm.encode(0x4e09), 3, awaitAck = false))
+            take()
+            val last = data.single()[5].toInt() and 255
+            data.clear()
+            val incoming = object : Iap2LinkChannel by peer {
+                override fun flushGuardedControl(allowHudStart: Boolean, discardUnstartedHud: Boolean,
+                    isStatusStopPending: (Int) -> Boolean) {
+                    link.discardUnstartedBulkControl()
+                    link.flushBulkControl(peer.time / 1_000_000L, 8, allowBulkStart = peer.queue.isEmpty(),
+                        isRfcommStopPending = isStatusStopPending)
+                    take()
+                }
+            }
+            val sender = Iap2SenderSession(incoming, {}, profile = profile, nanoTime = { peer.time },
+                nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof,
+                mediaOutput = RfcommMediaOutput(link, Any(), { true }, { state.track() }, { state.status }))
+            sender.run(10_000)
+            assertEquals(2, link.queuedControlPackets)
+            val withdrawal = declaration(false)
+            val split = if (profile == HeadUnitProfiles.BMW_ID85) withdrawal.size - 1 else withdrawal.size
+            link.feed(rfcommPacket(0x40, 41, last, 10, withdrawal.copyOf(split)), 4)
+            take()
+            peer.queue += (link.pollEvent() as Iap2LinkEngine.Event.Control).bytes
+            var step = if (split < withdrawal.size) 0 else 1
+            peer.onIdleRead = {
+                when (step++) {
+                    0 -> {
+                        assertTrue(data.isEmpty())
+                        assertEquals(2, link.queuedControlPackets)
+                        peer.queue += withdrawal.copyOfRange(split, withdrawal.size)
+                    }
+                    1 -> {
+                        assertTrue(data.isEmpty())
+                        assertEquals(0, link.queuedControlPackets)
+                        peer.queue += subscribe + declaration(true)
+                    }
+                    2 -> {
+                        assertTrue(data.isEmpty())
+                        peer.queue += subscribe
+                    }
+                    else -> peer.open = false
+                }
+            }
+            sender.pumpIncomingForever()
+            assertEquals((last + 1) and 255, data.single()[5].toInt() and 255)
+        }
+    }
+
+    @Test fun bluetoothUsesTheFileSessionVersionIndependentlyOfTheControlVersion() {
+        for (version in listOf(1, 2, null)) {
+            val channel = Channel(subscribeEarly = true, controlVersion = 2).apply { fileTransferVersion = version }
+            val state = Iap2NowPlaying(title = "track", artwork = byteArrayOf(7, 8, 9))
+            val sender = Iap2SenderSession(channel, {}, profile = HeadUnitProfiles.WINPLAY,
+                nanoTime = { channel.time }, nowPlayingProvider = { state }, verifyAccessory = ::fixtureProof)
+            sender.run(10_000)
+            val item = Iap2Csm.parseParams(channel.updates.single().body).single { it.id == 0 }
+            val id = Iap2Csm.parseParams(item.value).singleOrNull { it.id == 26 }?.value?.single()
+            if (version == null) {
+                assertNull(id)
+                assertTrue(channel.files.isEmpty())
+            } else {
+                assertNotNull(id)
+                val base = byteArrayOf(id!!, 4, 0, 0, 0, 0, 0, 0, 0, 3)
+                assertArrayEquals(if (version == 1) base else base + byteArrayOf(0, 2), channel.files.single())
+            }
+        }
     }
 
     @Test fun bluetoothEarlySubscriptionPublishesRealMetadataAfterAuthAndHonoursStop() {

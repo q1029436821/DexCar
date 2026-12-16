@@ -79,6 +79,8 @@ object Iap2MessageIds {
     /** 0xAE01 电源状态上报（车机发 0xAE00 后手机回）。 */
     const val POWER_UPDATE = 0xAE01
     const val START_COMMUNICATIONS_UPDATES = 0x4157
+    const val COMMUNICATIONS_UPDATE = 0x4158
+    const val STOP_COMMUNICATIONS_UPDATES = 0x4159
     const val START_CALL_STATE_UPDATES = 0x4154
     const val CALL_STATE_UPDATE = 0x4155
     const val STOP_CALL_STATE_UPDATES = 0x4156
@@ -137,6 +139,8 @@ object Iap2MessageIds {
             STOP_VEHICLE_STATUS_UPDATES -> "StopVehicleStatusUpdates"
             START_POWER_UPDATES -> "StartPowerUpdates"
             START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
+            COMMUNICATIONS_UPDATE -> "CommunicationsUpdate"
+            STOP_COMMUNICATIONS_UPDATES -> "StopCommunicationsUpdates"
             START_CALL_STATE_UPDATES -> "StartCallStateUpdates"
             CALL_STATE_UPDATE -> "CallStateUpdate"
             STOP_CALL_STATE_UPDATES -> "StopCallStateUpdates"
@@ -210,7 +214,7 @@ object Iap2Messages {
         val vehicleStatusFields: Set<Int>? = emptySet(),
         val acceptsRouteGuidance: Boolean? = null,
         val locationNmeaTypes: Set<Int> = emptySet(),
-        val currentRoadLimits: Map<Int, Int> = emptyMap(),
+        val guidanceTextLimits: Map<Int, GuidanceTextLimits> = emptyMap(),
         internal val vehicleStatusStopSupported: Boolean? = null,
         internal val completeIdentification: Boolean = true,
         internal val declaredReceiveIds: Set<Int>? = receiveIds,
@@ -227,6 +231,11 @@ object Iap2Messages {
         val requestsTransportIdentifier: Boolean
             get() = validMessageLists && declaresReceive(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER) == true
     }
+
+    data class GuidanceTextLimits(
+        val currentRoad: Int?, val nextRoad: Int?, val instruction: Int?,
+        val maneuverCapacity: Int? = null, val laneGuidanceCapacity: Int? = null,
+    )
 
     data class HidComponent(val identifier: Int, val function: Int)
 
@@ -333,7 +342,7 @@ object Iap2Messages {
             acceptsRouteGuidance = routeGuidance,
             declaredReceiveIds = declaredReceiveIds,
             locationNmeaTypes = locationTypes,
-            currentRoadLimits = if (whole) currentRoadLimits(params) else emptyMap(),
+            guidanceTextLimits = if (whole) guidanceTextLimits(params) else emptyMap(),
             eaProtocols = ea,
             hasWirelessCarPlayComponent = firstById[IDENT_WIRELESS_CARPLAY_COMPONENT] != null,
             hidComponents = params.filter { it.id == 0x12 }.take(32).mapNotNull { component ->
@@ -384,17 +393,17 @@ object Iap2Messages {
         return ids
     }
 
-    private fun currentRoadLimits(params: List<Iap2Csm.Param>): Map<Int, Int> =
+    private fun guidanceTextLimits(params: List<Iap2Csm.Param>): Map<Int, GuidanceTextLimits> =
         params.asSequence().filter { it.id == 30 }.mapNotNull { component ->
             val fields = Iap2Csm.parseParams(component.value)
             if (fields.sumOf { it.value.size + Iap2Csm.PARAM_HEADER_BYTES } != component.value.size) return@mapNotNull null
             val id = fields.singleOrNull { it.id == 0 }?.takeIf { it.value.size == 2 }
                 ?.asU16List()?.singleOrNull() ?: return@mapNotNull null
-            val limit = fields.singleOrNull { it.id == 2 }?.takeIf { it.value.size == 2 }
+            fun limit(field: Int) = fields.singleOrNull { it.id == field }?.takeIf { it.value.size == 2 }
                 ?.asU16List()?.singleOrNull()
-            id to limit
+            id to GuidanceTextLimits(limit(2), limit(4), limit(5), limit(6), limit(8))
         }.groupBy({ it.first }, { it.second }).mapNotNull { (id, limits) ->
-            limits.singleOrNull()?.takeIf { it > 1 }?.let { id to it }
+            limits.singleOrNull()?.let { id to it }
         }.toMap()
 
     private fun locationNmeaTypes(body: ByteArray): Set<Int> {
@@ -655,6 +664,15 @@ object Iap2Messages {
     fun deviceTransportIdentifier(bluetoothMac: String): ByteArray =
         Iap2Csm.string(0, bluetoothMac) + Iap2Csm.string(1, wiredTransportIdentifier(bluetoothMac))
 
+    /** Compatibility encodings only. Never change the native ID9/Lincoln identifier. */
+    internal fun alternateAvailability(mac: String, dual: Boolean): ByteArray? {
+        if (!mac.matches(Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}")) ||
+            mac == "02:00:00:00:00:00" || mac == "00:00:00:00:00:00") return null
+        val identifier = "00008110" + mac.replace(":", "").uppercase(Locale.ROOT) + "0000"
+        val flat = Iap2Csm.u8(0, 1) + Iap2Csm.string(1, identifier)
+        return if (dual) Iap2Csm.group(0, flat) + carPlayAvailability(mac.lowercase(Locale.ROOT)) else flat
+    }
+
     // The projected device's logical wired identifier is shared by 0x4300 and 0x4E0E.
     private fun wiredTransportIdentifier(bluetoothMac: String): String {
         // 哈希种子沿用旧名，保持 0x4300/0x4E0E 传输标识与已配对车机记录一致；改名不应改变车机侧身份。
@@ -664,7 +682,10 @@ object Iap2Messages {
             .joinToString("") { "%02X".format(java.util.Locale.ROOT, it.toInt() and 0xff) }
     }
 
-    fun deviceLanguage(locale: Locale = Locale.getDefault()): ByteArray {
+    // The wire reports the device language even when DexCar has an app-specific locale.
+    @Volatile internal var systemLanguage: Locale? = null
+
+    fun deviceLanguage(locale: Locale = systemLanguage ?: Locale.getDefault()): ByteArray {
         val language = locale.language
         return if (language.length in 2..3 && language.all { it in 'a'..'z' }) Iap2Csm.string(0, language)
         else byteArrayOf()

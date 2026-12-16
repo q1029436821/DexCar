@@ -1,7 +1,10 @@
 package io.github.q1029436821.dexcar.core
 
+import io.github.q1029436821.dexcar.headunit.ProfileBlockReason
 import io.github.q1029436821.dexcar.settings.VideoReceiverTarget
 import io.github.q1029436821.dexcar.settings.VideoSourceStatus
+
+private const val LOG_KEEP_LINES = 1600
 
 /**
  * 会话状态模型 —— UI（Compose）与 Orchestrator 之间的唯一契约。
@@ -14,13 +17,13 @@ sealed interface LinkState {
     data object Idle : LinkState
 
     /** 协商进行中，[step] 为当前步骤的人话描述（秒连链路的可视化）。 */
-    data class Negotiating(val step: String) : LinkState
+    data class Negotiating(val step: String, val mfiRejected: Boolean = false) : LinkState
 
     /** 控制会话已激活；媒体通道需独立检查，不表示车机已显示或喇叭已出声。 */
-    data class Connected(val carName: String, val sinceMillis: Long) : LinkState
+    data class Connected(val carName: String, val sinceMillis: Long, val fallbackProfileId: String? = null) : LinkState
 
     /** 失败：[reason] 人话原因，[recoverable] 是否可自动重试。 */
-    data class Failed(val reason: String, val recoverable: Boolean = true) : LinkState
+    data class Failed(val reason: String, val recoverable: Boolean = true, val profileBlock: ProfileBlockReason? = null) : LinkState
 
     data object Stopping : LinkState
 }
@@ -38,6 +41,14 @@ data class AudioStats(
     val playing: Boolean = false,
     val ducking: Boolean = false,
 )
+
+data class ReceiverPairingRecovery(val attempt: Long, val receiver: String?, val name: String?) {
+    companion object {
+        internal fun isIdentityFailure(reason: String) =
+            reason == "pair-verify M2 receiver signature mismatch" ||
+                reason == "invalid receiver identity proof" || reason == "pair-setup: saved receiver public key mismatch"
+    }
+}
 
 /** UI 快照：Repo 每次变更推送给 Compose。 */
 data class SessionSnapshot(
@@ -66,7 +77,30 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
+    val receiverPairingRecovery: ReceiverPairingRecovery? = null,
+    /** 最新一行的序号。清空或环形淘汰时不复用，重复文本也能独立定位。 */
+    val lastLogId: Long = 0L,
 ) {
+    internal fun appendLogs(lines: List<String>): SessionSnapshot = copy(
+        recentLogs = (recentLogs + lines).takeLast(LOG_KEEP_LINES),
+        lastLogId = lastLogId + lines.size,
+    )
+
+    internal fun withMfiResult(attempt: Long, verified: Boolean): SessionSnapshot {
+        if (attempt == 0L || connectionAttemptId != attempt || link !is LinkState.Negotiating ||
+            link.mfiRejected == !verified) return this
+        return copy(link = link.copy(mfiRejected = !verified))
+    }
+
+    internal val homeLink: LinkState get() =
+        if (link is LinkState.Negotiating && !link.mfiRejected && link.step == "等待车机开启 CarPlay" &&
+            receiverPairingRecovery?.attempt == connectionAttemptId) LinkState.Negotiating("车机身份校验失败")
+        else link
+
+    internal fun canResetPairing(recovery: ReceiverPairingRecovery): Boolean =
+        (link is LinkState.Idle || link is LinkState.Failed) && recovery.receiver != null &&
+            connectionAttemptId == recovery.attempt && receiverPairingRecovery == recovery
+
     internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
         receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }
 

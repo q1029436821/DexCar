@@ -34,6 +34,8 @@ data class GradientSpecs(
 @Immutable
 data class GlassSpecs(
     val panelBrush: Brush,
+    /** 上游新组件（LiquidGlass 等）使用的纯色面板底色。 */
+    val panelTint: Color,
     val strokeColor: Color,
     val strokeWidth: Dp = 1.dp,
     val cornerRadius: Dp = 14.dp,
@@ -54,6 +56,7 @@ private fun gradientsFor(p: AppPalette) = GradientSpecs(
 
 private fun glassFor(p: AppPalette) = GlassSpecs(
     panelBrush = solid(p.panel),
+    panelTint = p.panel,
     strokeColor = p.outline,
     glowColor = p.accent,
     scrimColor = p.scrim,
@@ -64,57 +67,92 @@ val LocalGradients = staticCompositionLocalOf { gradientsFor(DarkAppPalette) }
 val LocalGlass = staticCompositionLocalOf { glassFor(DarkAppPalette) }
 
 @Composable
+private fun schemeFor(p: AppPalette, dark: Boolean) = if (dark) darkColorScheme(
+    primary = p.accent,
+    onPrimary = p.onAccent,
+    primaryContainer = p.accent.copy(alpha = 0.16f),
+    onPrimaryContainer = p.accent,
+    secondary = p.accent,
+    onSecondary = p.onAccent,
+    secondaryContainer = p.accent.copy(alpha = 0.16f),
+    onSecondaryContainer = p.accent,
+    tertiary = p.accent,
+    onTertiary = p.onAccent,
+    tertiaryContainer = p.accent.copy(alpha = 0.12f),
+    onTertiaryContainer = p.accent,
+    error = p.error,
+    onError = Color.White,
+    errorContainer = p.error.copy(alpha = 0.12f),
+    onErrorContainer = p.error,
+    background = p.background,
+    onBackground = p.text,
+    surface = p.background,
+    onSurface = p.text,
+    surfaceVariant = p.inset,
+    onSurfaceVariant = p.secondaryText,
+    surfaceTint = p.accent,
+    inverseSurface = p.text,
+    inverseOnSurface = p.background,
+    inversePrimary = p.onAccent,
+    outline = p.outline,
+    outlineVariant = p.outline,
+    scrim = Color.Black,
+    surfaceContainerLowest = Color(0xFF08090B),
+    surfaceContainerLow = Color(0xFF0C0D10),
+    surfaceContainer = p.panel,
+    surfaceContainerHigh = p.inset,
+    surfaceContainerHighest = Color(0xFF1D1F24),
+) else lightColorScheme(
+    primary = p.accent,
+    onPrimary = p.onAccent,
+    primaryContainer = p.accent.copy(alpha = 0.12f),
+    onPrimaryContainer = p.accent,
+    secondary = p.accent,
+    onSecondary = p.onAccent,
+    secondaryContainer = p.accent.copy(alpha = 0.12f),
+    onSecondaryContainer = p.accent,
+    tertiary = p.accent,
+    onTertiary = p.onAccent,
+    tertiaryContainer = p.accent.copy(alpha = 0.10f),
+    onTertiaryContainer = p.accent,
+    error = p.error,
+    onError = Color.White,
+    errorContainer = p.error.copy(alpha = 0.12f),
+    onErrorContainer = p.error,
+    background = p.background,
+    onBackground = p.text,
+    surface = p.background,
+    onSurface = p.text,
+    surfaceVariant = p.inset,
+    onSurfaceVariant = p.secondaryText,
+    surfaceTint = p.accent,
+    inverseSurface = p.text,
+    inverseOnSurface = p.background,
+    inversePrimary = p.onAccent,
+    outline = p.outline,
+    outlineVariant = p.outline,
+    scrim = Color.Black,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF9F9F7),
+    surfaceContainer = p.panel,
+    surfaceContainerHigh = p.inset,
+    surfaceContainerHighest = Color(0xFFE4E4DE),
+)
+
+@Composable
 fun DexCarTheme(
     mode: AppThemeMode = AppThemeMode.Dark,
     content: @Composable () -> Unit,
 ) {
     val dark = mode.isDark(isSystemInDarkTheme())
     val p = if (dark) DarkAppPalette else LightAppPalette
-    val gradients = remember(dark) { gradientsFor(p) }
-    val glass = remember(dark) { glassFor(p) }
-    val base = if (dark) darkColorScheme() else lightColorScheme()
-    val colorScheme = base.copy(
-        primary = p.accent,
-        onPrimary = p.onAccent,
-        primaryContainer = p.accent.copy(alpha = if (dark) 0.16f else 0.12f),
-        onPrimaryContainer = p.accent,
-        secondary = p.accent,
-        onSecondary = p.onAccent,
-        secondaryContainer = p.accent.copy(alpha = if (dark) 0.16f else 0.12f),
-        onSecondaryContainer = p.accent,
-        tertiary = p.accent,
-        onTertiary = p.onAccent,
-        tertiaryContainer = p.accent.copy(alpha = if (dark) 0.12f else 0.10f),
-        onTertiaryContainer = p.accent,
-        error = p.error,
-        onError = Color.White,
-        errorContainer = p.error.copy(alpha = 0.12f),
-        onErrorContainer = p.error,
-        background = p.background,
-        onBackground = p.text,
-        surface = p.background,
-        onSurface = p.text,
-        surfaceVariant = p.inset,
-        onSurfaceVariant = p.secondaryText,
-        surfaceTint = p.accent,
-        inverseSurface = p.text,
-        inverseOnSurface = p.background,
-        inversePrimary = p.onAccent,
-        outline = p.outline,
-        outlineVariant = p.outline,
-        scrim = Color.Black,
-        surfaceContainerLowest = if (dark) Color(0xFF08090B) else Color.White,
-        surfaceContainerLow = if (dark) Color(0xFF0C0D10) else Color(0xFFF9F9F7),
-        surfaceContainer = p.panel,
-        surfaceContainerHigh = p.inset,
-        surfaceContainerHighest = if (dark) Color(0xFF1D1F24) else Color(0xFFE4E4DE),
-    )
+    val colorScheme = schemeFor(p, dark)
     CompositionLocalProvider(
         LocalAppPalette provides p,
-        LocalGradients provides gradients,
-        LocalGlass provides glass,
+        LocalGradients provides remember(p) { gradientsFor(p) },
+        LocalGlass provides remember(p) { glassFor(p) },
     ) {
-        MaterialTheme(colorScheme = colorScheme, typography = DexCarTypography, content = content)
+        MaterialTheme(colorScheme = colorScheme, content = content)
     }
 }
 

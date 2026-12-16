@@ -2,6 +2,9 @@ package io.github.q1029436821.dexcar.headunit
 
 import io.github.q1029436821.dexcar.settings.SettingsStore
 
+/** Successive #345 controls. The normal setting uses the common availability fallback. */
+enum class Hcp3Trial { NO_EA, KEEP_AUDIO, AUTO }
+
 /**
  * 车机「档案」：把**品牌/型号特有的行为差异**集中到一个对象里。
  *
@@ -77,7 +80,7 @@ data class HeadUnitProfile(
     /** MBUX-only authenticated screen-before-RECORD bootstrap. */
     val mbuxScreenBootstrap: Boolean = false,
 
-    /** IDC23 resource/HID/screen bootstrap before RECORD; separate from MGU and MBUX. */
+    /** Resource/HID/screen bootstrap before RECORD, shared by IDC23 and wireless adapters. */
     val id9ScreenBootstrap: Boolean = false,
 
     /** NBT Evo only: negotiate audio before the single successful RECORD. */
@@ -96,26 +99,81 @@ data class HeadUnitProfile(
     val minVersionCode: Int? = null,
 
     val listing: HeadUnitListing = HeadUnitListing(),
+    val translations: Map<String, HeadUnitTranslation> = emptyMap(),
+    internal val compatibilityCaffTarget: String? = null,
+    internal val hcp3Trial: Hcp3Trial = Hcp3Trial.AUTO,
 ) {
+    internal val preserveAudioAfterRfcomm: Boolean get() =
+        id == HeadUnitProfiles.AUDI_HCP3_ID && hcp3Trial != Hcp3Trial.NO_EA
+
+    internal val allowAvailabilityFallback: Boolean get() =
+        id != HeadUnitProfiles.AUDI_HCP3_ID || hcp3Trial == Hcp3Trial.AUTO
+
+    internal val offersCompatibilityCaff: Boolean get() =
+        id == HeadUnitProfiles.GENERIC.id || id == HeadUnitProfiles.MOTORCYCLE_ID ||
+            HeadUnitProfiles.builtin.none { it.id == id }
+
+    internal fun withCompatibilityCaff(target: String?): HeadUnitProfile =
+        if (target == null || !offersCompatibilityCaff) this
+        else copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, compatibilityCaffTarget = target)
+
+    /** A waiting listener only depends on the selected profile's connection settings. */
+    internal fun matchesCoordinatorProfile(other: HeadUnitProfile?): Boolean {
+        if (this == other) return true
+        if (other == null) return false
+        return copy(label = other.label, model = other.model, notes = other.notes, verified = other.verified,
+            pairingHint = other.pairingHint, minVersionCode = other.minVersionCode,
+            listing = other.listing, translations = other.translations) == other
+    }
+
+    internal val badgeKey: String get() = when {
+        id == HeadUnitProfiles.MOTORCYCLE_ID -> id
+        listing.brandId.isNotBlank() -> listing.brandId
+        else -> "$id $label"
+    }
+
     /** Pin ID6 to its own audio-first bootstrap; stale caches cannot mix receiver strategies.
      * Mercedes keeps the MB_D-PP reference policy, including MB_E-P models. */
     fun connectionPolicy(): HeadUnitProfile = when (id) {
+        HeadUnitProfiles.AUDI_HCP3_ID -> copy(openEaSessions = false, sendCarPlayAvailability = true,
+            dropProfilesBeforeIap2 = true, compatibilityCaffTarget = null, nbtAudioFirst = false,
+            mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
+        HeadUnitProfiles.WIRELESS_BOX_ID -> copy(id9ScreenBootstrap = true, mbuxScreenBootstrap = false,
+            nbtAudioFirst = false, useScreenResourceLifecycle = true, requireAirplayActivation = true)
         // ID6 uses the targeted, one-shot BMW probe instead of the general outbound loop.
         "bmw_id6" -> copy(nbtAudioFirst = true, mbuxScreenBootstrap = false,
             id9ScreenBootstrap = false, useScreenResourceLifecycle = true, allowOutboundIap2 = false)
         "mercedes_mbux" -> copy(nbtAudioFirst = false, mbuxScreenBootstrap = false,
             id9ScreenBootstrap = false, useScreenResourceLifecycle = true)
+        // #332 Crony opens RFCOMM itself. Catalog updates must not turn on a second dialer.
+        HeadUnitProfiles.CITROEN_VISTEON_ID -> copy(
+            allowOutboundIap2 = false, dropProfilesBeforeIap2 = false, compatibilityCaffTarget = null,
+            sendCarPlayAvailability = true, openEaSessions = true, sendTransportIdentifier = true,
+            replyPowerUpdates = true, requireAirplayActivation = true, useScreenResourceLifecycle = true,
+            fallbackAirplayPorts = listOf(7000), requireFreshCtrlInvite = false, advertiseOnCurrentWifi = false,
+            nbtAudioFirst = false, mbuxScreenBootstrap = false, id9ScreenBootstrap = false,
+        )
         // Hangsheng can accept TCP on the retained AP before this CarPlay session is ready.
         HeadUnitProfiles.TOYOTA_WILDLANDER_ID -> copy(requireAirplayActivation = true,
             requireFreshCtrlInvite = false, fallbackAirplayPorts = listOf(7000), nbtAudioFirst = false,
-            pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT)
+            pairingHint = HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT,
+            translations = if (pairingHint == HeadUnitProfiles.TOYOTA_WILDLANDER_PAIRING_HINT) translations
+                else translations.mapValues { (_, text) -> text.copy(pairingHint = null) })
+        HeadUnitProfiles.LINCOLN_ID -> copy(allowOutboundIap2 = false, dropProfilesBeforeIap2 = false,
+            openEaSessions = false, sendCarPlayAvailability = true, sendTransportIdentifier = true,
+            advertiseOnCurrentWifi = false, requireAirplayActivation = true, requireFreshCtrlInvite = false, nbtAudioFirst = false,
+            mbuxScreenBootstrap = false, id9ScreenBootstrap = false)
         else -> if (nbtAudioFirst) copy(nbtAudioFirst = false) else this
     }
 
     /** Current Mercedes media proposals reflect the implemented H.264/UDP sender. */
     val mbuxMediaCompat: Boolean get() = id == "mercedes_mbux"
 
-    val protocolProfileId: String get() = if (id == HeadUnitProfiles.MOTORCYCLE_ID) "bmw_id85" else id
+    val protocolProfileId: String get() = when (id) {
+        HeadUnitProfiles.MOTORCYCLE_ID -> "bmw_id85"
+        HeadUnitProfiles.HONDA_HFT1_ID -> "generic"
+        else -> id
+    }
     val skipBluetoothHandoff: Boolean get() = id == HeadUnitProfiles.MOTORCYCLE_ID
 
     /** 定制层：M11PRO 在 RECORD/资源声明后主动发送标准 disableBluetooth 接管（不依赖宝马 bootstrap）。 */
@@ -123,10 +181,15 @@ data class HeadUnitProfile(
 
     /**
      * 定制层：M11PRO 画质优先，固定 1920×1080 画布，不采信车机的 720p 声明。
-     * 665 画质包打开 [QUALITY_CANVAS_ENABLED]；666 降温/跟手包关闭，保持 664 的 720p 基线，
-     * 这样两包只差画质一个变量，方便实车 A/B。
      */
     val requestHighQualityCanvas: Boolean get() = QUALITY_CANVAS_ENABLED && id == "mrkoo_m11pro"
+
+    /** #340 also receives a fresh ctrl invite on the retained, verified hotspot without Bluetooth. */
+    internal val usesBmwCtrlRecovery: Boolean get() = when (id) {
+        HeadUnitProfiles.BMW_ID6.id, HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id,
+        HeadUnitProfiles.WIRELESS_BOX_ID -> true
+        else -> false
+    }
 
     /** Issue #115: isolate the M2PRO audio SETUP rejection without changing screen arbitration. */
     val airplayAudioEnabled: Boolean get() = id != HeadUnitProfiles.MOTORCYCLE_ID
@@ -139,8 +202,15 @@ data class HeadUnitProfile(
  * 内置档案表。新增品牌：在这里加一个 `val`，并在 [all] 里注册。
  */
 object HeadUnitProfiles {
+    internal const val AUDI_HCP3_ID = "audi_hcp3"
+    internal const val WIRELESS_BOX_ID = "wireless_carplay_box"
     internal const val MOTORCYCLE_ID = "motorcycle_generic"
+    internal const val CITROEN_VISTEON_ID = "citroen_visteon"
     internal const val TOYOTA_WILDLANDER_ID = "toyota_wildlander"
+    internal const val LINCOLN_ID = "lincoln_generic"
+    internal const val HONDA_HFT1_ID = "honda_hft1"
+    internal const val LANTONDA_T113_ID = "lantonda_t113"
+    internal const val GM_CADILLAC_ID = "gm_cadillac"
     internal const val TOYOTA_WILDLANDER_PAIRING_HINT =
         "车机首次弹出互联选择时，请在 8 秒内点「Apple CarPlay」。超时后可从车机「更多应用 → 手机互联」重新开启。"
 
@@ -178,7 +248,7 @@ object HeadUnitProfiles {
         model = "突破者 M2PRO",
         listing = HeadUnitListing(category = HeadUnitCategory.MOTORCYCLE, brandId = "alienrider",
             brandName = "突破者 AlienRider", vehicleModels = listOf("M2PRO"), aliases = listOf("BREAK OUT")),
-        notes = "沿用 BMW 连接流程，保留蓝牙并跳过车机蓝牙交接命令。当前测试版不传输声音，用于验证 M2PRO 连接稳定性。",
+        notes = "沿用 BMW 连接流程。确认是 M2PRO 后，在主屏首帧后尝试蓝牙交接。CarWith 优先使用手机蓝牙耳机，音频被重定向时可通过耳机本地回放，不向车机发送音频。",
         pairingHint = "在车机上选择 Apple CarPlay，使用已有的手机配对连接。",
     )
 
@@ -194,6 +264,26 @@ object HeadUnitProfiles {
         requireAirplayActivation = true,
         useScreenResourceLifecycle = true, nbtAudioFirst = true,
         pairingHint = "适用于 NBT Evo，先在车机确认 Apple CarPlay 授权；MGU 和 IDC23 请使用各自配置。",
+    )
+
+    /** #340 shares the screen sequence only. Keep the adapter's own protocol and cache key. */
+    val WIRELESS_BOX = HeadUnitProfile(
+        id = WIRELESS_BOX_ID,
+        label = "无线 CarPlay Box",
+        model = "无线转接盒",
+        listing = HeadUnitListing(category = HeadUnitCategory.GENERAL,
+            aliases = listOf("无线盒子", "CarPlayBox", "Wireless CarPlay Box")),
+        notes = "适用于连接后黑屏或触摸无响应的无线转接盒。使用 H.264 和实时音频，按盒子上报的屏幕尺寸适配。",
+        verified = false,
+        sendCarPlayAvailability = true,
+        openEaSessions = true,
+        sendTransportIdentifier = true,
+        dropProfilesBeforeIap2 = false,
+        requireAirplayActivation = true,
+        useScreenResourceLifecycle = true,
+        id9ScreenBootstrap = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = "将盒子接入车机的 CarPlay 接口，再选择盒子的蓝牙设备进行配对。",
     )
 
     /** IDC23 uses its own handshake and screen setup order. */
@@ -258,28 +348,6 @@ object HeadUnitProfiles {
         pairingHint = "如果找不到「连接新设备」，请在车机的「移动设备」或「手机互联」菜单里查找。",
     )
 
-    /** mrkoo M11PRO（雷凌加装 9 寸屏）：蓝牙只承载 iAP2，保留 HFP/A2DP 由本机接管拨号。 */
-    val M11PRO = HeadUnitProfile(
-        id = "mrkoo_m11pro",
-        label = "M11PRO（雷凌 9 寸）",
-        model = "mrkoo M11PRO 1280x720",
-        listing = HeadUnitListing(category = HeadUnitCategory.CAR,
-            brandId = "mrkoo", brandName = "mrkoo", platformName = "M11PRO",
-            aliases = listOf("M11PRO", "mrkoo_m11pro", "Toyota_446f", "雷凌 9 寸")),
-        notes = "雷凌加装的 9 英寸屏：只收 H.264；蓝牙只承载 iAP2，不断开 HFP/A2DP。",
-        verified = true,
-        sendCarPlayAvailability = true,
-        openEaSessions = true,
-        sendTransportIdentifier = true,
-        replyPowerUpdates = true,
-        dropProfilesBeforeIap2 = false,
-        allowOutboundIap2 = true,
-        abortWhenCarPlayWindowClosed = false,
-        preferMdnsAirplay = true,
-        fallbackAirplayPorts = listOf(7000),
-        pairingHint = "首次要在车机里把本机选成 CarPlay 手机",
-    )
-
     /** WinPlay（Windows 上的 AirPlay 接收端，联调/盒子用）。 */
     val WINPLAY = HeadUnitProfile(
         id = "winplay",
@@ -323,6 +391,18 @@ object HeadUnitProfiles {
         touchDisplay = null,
         pairingHint = "在 MMI 中选择 Apple CarPlay 并确认手机；接受蓝牙与 Wi-Fi 提示，等待车机完成邀请",
     )
+    // #345 uses the new 4300/4301 exchange. Keep MIB3's legacy AP discovery tied to its own id.
+    val AUDI_HCP3 = AUDI_MIB3.copy(
+        id = AUDI_HCP3_ID,
+        label = "Audi HCP3",
+        model = "A5L / HCP3 (E3 1.2)",
+        listing = HeadUnitListing(brandId = "audi", brandName = AUDI_MIB3.listing.brandName,
+            platformName = "HCP3", vehicleModels = listOf("A5L"), aliases = listOf("CARIAD", "hcp3_e3_1_2")),
+        notes = "新款奥迪大联屏。由车机启动无线 CarPlay，不主动打开 EA 私有会话。",
+        verified = false,
+        openEaSessions = false,
+    )
+
     /** VW4131/VW4211 baseline; confirmed connecting by community feedback on 2026-11-07. */
     val VOLKSWAGEN = HeadUnitProfile(
         id = "volkswagen_mib",
@@ -366,6 +446,18 @@ object HeadUnitProfiles {
         pairingHint = "先完成手机蓝牙配对并在 DexCar 启动连接，再从车机的 Apple CarPlay 或 Mirror Screen 中选择这台手机。",
     )
 
+    val CITROEN_VISTEON = HeadUnitProfile(
+        id = CITROEN_VISTEON_ID,
+        label = "雪铁龙 Citroën Visteon",
+        model = "Crony 1.2",
+        listing = HeadUnitListing(
+            brandId = "citroen", brandName = "雪铁龙 Citroën", platformName = "Visteon / Crony 1.2",
+            aliases = listOf("Citroen", "CITROEN_CAR", "Visteon Electronics India"),
+        ),
+        notes = "适用于 Visteon Crony 1.2。由车机发起蓝牙连接，iAP2 v1 先认证再识别。",
+        pairingHint = "完成蓝牙配对，在 DexCar 启动连接后，从车机的 Apple CarPlay 菜单选择这台手机。",
+    ).connectionPolicy()
+
     /** MB_D-PP reference policy replaces the unsuccessful MB_E-P-4 experiment; keep the saved ID. */
     val MERCEDES_MBUX = HeadUnitProfile(
         id = "mercedes_mbux",
@@ -406,10 +498,100 @@ object HeadUnitProfiles {
             vehicleModels = listOf("威兰达"), aliases = listOf("WILDLANDER", "Hangsheng")),
     )
 
+    val LINCOLN = HeadUnitProfile(
+        id = LINCOLN_ID,
+        label = "林肯 Lincoln 通用",
+        model = "无线 CarPlay",
+        notes = "以延锋伟世通 SYNC4 为蓝本。保留蓝牙，等待车机发起 CarPlay。",
+        verified = false,
+        sendCarPlayAvailability = true,
+        sendTransportIdentifier = true,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = false,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = "在 DexCar 启动连接，再在车机选择 Apple CarPlay 并确认手机的热点连接提示。",
+        listing = HeadUnitListing(
+            brandId = "lincoln", brandName = "林肯 Lincoln", platformName = "延锋伟世通 SYNC4",
+            vehicleModels = listOf("航海家"), aliases = listOf("Nautilus", "Yanfeng Visteon", "SYNC 4"),
+        ),
+    )
+
+    val HONDA_HFT1 = GENERIC.copy(
+        id = HONDA_HFT1_ID,
+        label = "本田通用",
+        model = "无线 CarPlay",
+        notes = "以阿尔派 HFT1（8A250-30A）为蓝本。",
+        verified = false,
+        listing = HeadUnitListing(brandId = "honda", brandName = "本田 Honda",
+            aliases = listOf("HFT1", "Alpine", "8A250-30A", "阿尔派")),
+    )
+
+    val GM_CADILLAC = GENERIC.copy(
+        id = GM_CADILLAC_ID,
+        label = "凯迪拉克 Cadillac 通用",
+        model = "无线 CarPlay",
+        notes = "以 2024 款凯迪拉克 CT4（GM / Cinemo）为蓝本。保留 HFP/A2DP，由手机主动建立 iAP2。",
+        verified = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        touchDisplay = "1280x720",
+        pairingHint = "在 DexCar 启动连接，再在凯迪拉克车机的移动设备菜单中选择连接新设备。",
+        listing = HeadUnitListing(
+            brandId = "cadillac", brandName = "凯迪拉克 Cadillac", platformName = "GM / Cinemo",
+            vehicleModels = listOf("CT4"), aliases = listOf("myCadillac", "E2LB"),
+        ),
+    )
+
+    val LANTONDA_T113 = GENERIC.copy(
+        id = LANTONDA_T113_ID,
+        label = "联安通达 T113",
+        model = "NFCK 后装",
+        notes = "通过蓝牙获取热点凭据后等待车机邀请。支持 ColorOS Car+ 画面源。",
+        verified = true,
+        sendCarPlayAvailability = true,
+        openEaSessions = false,
+        sendTransportIdentifier = false,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        requireAirplayActivation = true,
+        fallbackAirplayPorts = listOf(7000),
+        touchDisplay = "1280x720",
+        pairingHint = "先在系统蓝牙中配对车机，再选择对应的目标设备。使用 ColorOS 手机时可选 Car+ 画面源。断开后点「连接」重新获取热点凭据。",
+        listing = HeadUnitListing(
+            brandId = "lantonda", brandName = "联安通达 Lantonda", platformName = "T113 / NFCK",
+            aliases = listOf("LATDSRM", "T113_CP", "NFCK", "T113i_DA", "联安通达"),
+        ),
+    )
+
+
+    /** mrkoo M11PRO（雷凌加装 9 寸屏）：蓝牙只承载 iAP2，保留 HFP/A2DP 由本机接管拨号。 */
+    val M11PRO = HeadUnitProfile(
+        id = "mrkoo_m11pro",
+        label = "M11PRO（雷凌 9 寸）",
+        model = "mrkoo M11PRO 1280x720",
+        listing = HeadUnitListing(category = HeadUnitCategory.CAR,
+            brandId = "mrkoo", brandName = "mrkoo", platformName = "M11PRO",
+            aliases = listOf("M11PRO", "mrkoo_m11pro", "Toyota_446f", "雷凌 9 寸")),
+        notes = "雷凌加装的 9 英寸屏：只收 H.264；蓝牙只承载 iAP2，不断开 HFP/A2DP。",
+        verified = true,
+        sendCarPlayAvailability = true,
+        openEaSessions = true,
+        sendTransportIdentifier = true,
+        replyPowerUpdates = true,
+        dropProfilesBeforeIap2 = false,
+        allowOutboundIap2 = true,
+        abortWhenCarPlayWindowClosed = false,
+        preferMdnsAirplay = true,
+        fallbackAirplayPorts = listOf(7000),
+        pairingHint = "首次要在车机里把本机选成 CarPlay 手机",
+    )
+
     /** 内置档案（出厂就有的，断网也一定在）。宝马排第一：它是默认档案。 */
     val builtin: List<HeadUnitProfile> =
-        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, M11PRO, MOTORCYCLE, WINPLAY, AUDI_MIB3, VOLKSWAGEN,
-            CITROEN, MERCEDES_MBUX, TOYOTA_WILDLANDER)
+        listOf(BMW_ID85, BMW_ID6, BMW_ID9, GENERIC, M11PRO, WIRELESS_BOX, MOTORCYCLE, WINPLAY, AUDI_MIB3, AUDI_HCP3, VOLKSWAGEN,
+            CITROEN, CITROEN_VISTEON, MERCEDES_MBUX, TOYOTA_WILDLANDER, LINCOLN, HONDA_HFT1, GM_CADILLAC, LANTONDA_T113)
 
     /**
      * 全部可用档案 = 内置 + 远程（GitHub 下发的 `profiles/headunits.json`）。
@@ -433,14 +615,5 @@ object HeadUnitProfiles {
     fun current(): HeadUnitProfile = byId(SettingsStore.headUnitProfileId)
 }
 
-/**
- * 画质优先开关：665 画质包为 true（强制 1920×1080），666 降温/跟手包为 false（保持 720p 基线）。
- * 两包其余代码一致，实车可只对比画质变量。
- */
+/** 画质优先开关：关闭时保持 720p 基线（避免 1920 画布发热）。 */
 private const val QUALITY_CANVAS_ENABLED = false
-
-
-
-
-
-

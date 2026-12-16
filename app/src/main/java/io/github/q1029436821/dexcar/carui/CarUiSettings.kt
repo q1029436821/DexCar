@@ -5,11 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-enum class CarThemeMode(val label: String) {
-    AUTO("自动"),
-    LIGHT("白天"),
-    DARK("暗夜"),
-}
+enum class CarThemeMode { AUTO, LIGHT, DARK }
 
 /**
  * 车机 UI 自己的偏好（与手机 App 的 SettingsStore 分开，避免车机设置污染手机侧）。
@@ -26,6 +22,8 @@ object CarUiSettings {
     var autoPlayOnConnect: Boolean by mutableStateOf(false)
         private set
     var projectionPackages: Set<String> by mutableStateOf(emptySet())
+        private set
+    internal var recentProjectionPackage: String by mutableStateOf("")
         private set
     var themeMode: CarThemeMode by mutableStateOf(CarThemeMode.AUTO)
         private set
@@ -46,6 +44,7 @@ object CarUiSettings {
         projectionPackages = ProjectionApps.eligiblePackages(
             p.getStringSet("projection_packages", emptySet()).orEmpty(), context.packageName,
         ).toSet()
+        recentProjectionPackage = p.getString("recent_projection_package", "").orEmpty()
         themeMode = runCatching {
             CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
         }.getOrDefault(CarThemeMode.AUTO)
@@ -67,6 +66,7 @@ object CarUiSettings {
     fun updateDefaultMap(provider: MapProvider) {
         defaultMap = provider
         io.github.q1029436821.dexcar.navigation.AmapNavigation.clear()
+        io.github.q1029436821.dexcar.navigation.GoogleNavigation.clear()
         prefs?.edit()?.putString("default_map", provider.id)?.apply()
     }
 
@@ -84,6 +84,12 @@ object CarUiSettings {
         val selected = if (enabled) projectionPackages + packageName else projectionPackages - packageName
         projectionPackages = selected
         prefs?.edit()?.putStringSet("projection_packages", selected)?.apply()
+    }
+
+    internal fun recordRecentProjection(packageName: String, dockMusicPackage: String) {
+        if (recentProjectionPackage == packageName || !ProjectionApps.canUseRecentShortcut(packageName, dockMusicPackage)) return
+        recentProjectionPackage = packageName
+        prefs?.edit()?.putString("recent_projection_package", packageName)?.apply()
     }
 
     fun updateWallpaper(wallpaper: CarWallpaper) {

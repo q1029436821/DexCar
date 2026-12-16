@@ -9,6 +9,188 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class CtrlInvitationInboxTest {
+    @Test fun cacheRedialRetiresFlushedAcksEvenBeforeWriterOrAddressConfirmationReturns() {
+        for (writerReturned in listOf(false, true)) for (publishBeforeFailure in listOf(false, true)) {
+            val delivered = mutableListOf<Any>()
+            val inbox = CtrlInvitationInbox<String, String, Any> { _, value -> delivered += value }
+            val epoch = inbox.select("car")!!
+            val old = Any()
+            val receipt = inbox.accept(epoch)!!
+            assertTrue(inbox.beginAcknowledgement(receipt))
+            assertTrue(receipt.finishWrite(old))
+            assertFalse(receipt.finishWrite(null))
+            if (writerReturned) inbox.acknowledge(receipt, "local", old)
+            assertNull(inbox.pendingRoute())
+            assertNull(inbox.latest.get())
+            val used = inbox.acknowledgedForCleanup("car") { true }
+            assertEquals(listOf(old), used)
+            assertTrue(inbox.acknowledgedForCleanup("other") { true }.isEmpty())
+            fun publish() {
+                if (!writerReturned) inbox.acknowledge(receipt, "local", old)
+                inbox.addresses(epoch, setOf("local"))
+                inbox.advertise(epoch)
+            }
+            if (publishBeforeFailure) publish()
+            used.forEach(inbox::discardUsedRoute)
+            if (!publishBeforeFailure) publish()
+            inbox.finishAcknowledgement(receipt)
+            assertEquals(if (publishBeforeFailure) listOf(old) else emptyList<Any>(), delivered)
+            assertNull(inbox.latest.get())
+            assertFalse(inbox.awaitingPublication("car"))
+            assertFalse(inbox.blocksAvailabilityOn("car"))
+            assertEquals(0, epoch.acknowledgingCount)
+        }
+    }
+
+    @Test fun oldCleanupPreservesAnUnfinishedAckAnotherPeerAndANewEpoch() {
+        val inbox = CtrlInvitationInbox<String, String, Any> { _, _ -> }
+        val epoch = inbox.select("car")!!
+        val old = Any()
+        val other = Any()
+        val fresh = Any()
+        val failed = inbox.accept(epoch)!!
+        assertTrue(inbox.beginAcknowledgement(failed))
+        assertTrue(failed.finishWrite(null))
+        assertFalse(failed.finishWrite(old))
+        inbox.finishAcknowledgement(failed)
+        inbox.offer(inbox.accept(epoch)!!, "other", other)
+        inbox.offer(inbox.accept(epoch)!!, "local", old)
+        val writing = inbox.accept(epoch)!!
+        assertTrue(inbox.beginAcknowledgement(writing))
+        val used = inbox.acknowledgedForCleanup("car") { it !== other }
+        assertEquals(listOf(old), used)
+        used.forEach(inbox::discardUsedRoute)
+        inbox.addresses(epoch, setOf("other", "local"))
+        inbox.advertise(epoch)
+        assertSame(other, inbox.latest.get())
+        assertTrue(writing.finishWrite(fresh))
+        inbox.acknowledge(writing, "local", fresh)
+        used.forEach(inbox::discardUsedRoute)
+        assertSame(fresh, inbox.latest.get())
+        val next = inbox.select("car", replace = true)!!
+        val nextInvite = Any()
+        inbox.offer(inbox.accept(next)!!, "local", nextInvite)
+        used.forEach(inbox::discardUsedRoute)
+        inbox.addresses(next, setOf("local"))
+        inbox.advertise(next)
+        assertSame(nextInvite, inbox.latest.get())
+    }
+
+    @Test fun failedCacheHandoffRetiresOnlyTheUsedAckAcrossPublication() {
+        for (published in listOf(false, true)) {
+            val delivered = mutableListOf<Any>()
+            val inbox = CtrlInvitationInbox<String, String, Any> { _, value -> delivered += value }
+            val epoch = inbox.select("car")!!
+            inbox.addresses(epoch, setOf("local"))
+            fun acknowledge(value: Any) {
+                val receipt = inbox.accept(epoch)!!
+                assertTrue(inbox.beginAcknowledgement(receipt))
+                inbox.acknowledge(receipt, "local", value)
+            }
+            val old = Any()
+            acknowledge(old)
+            assertSame(old, inbox.pendingRoute())
+            if (published) inbox.advertise(epoch)
+            inbox.discardUsedRoute(old)
+            assertNull(inbox.pendingRoute())
+            assertNull(inbox.latest.get())
+            assertFalse(inbox.awaitingPublication("car"))
+            val fresh = Any()
+            acknowledge(fresh)
+            inbox.discardUsedRoute(old)
+            inbox.advertise(epoch)
+            inbox.discardUsedRoute(old)
+            assertSame(fresh, inbox.latest.get())
+            assertEquals(if (published) listOf(old, fresh) else listOf(fresh), delivered)
+        }
+    }
+
+    @Test fun availabilityWaitsForThisNetworksAckAndBoundedProofOnly() {
+        var now = 0L
+        val inbox = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> }
+        val epoch = checkNotNull(inbox.select("car"))
+        val first = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(first))
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        assertFalse(inbox.blocksAvailabilityOn("other"))
+        inbox.finishAcknowledgement(first)
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        val second = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(second))
+        inbox.acknowledge(second, "local", "invite")
+        inbox.finishAcknowledgement(second)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        now += CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        inbox.addresses(epoch, setOf("local"))
+        inbox.advertise(epoch)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        val old = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(old))
+        val next = checkNotNull(inbox.select("car", replace = true))
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+        val fresh = checkNotNull(inbox.accept(next))
+        assertTrue(inbox.beginAcknowledgement(fresh))
+        inbox.finishAcknowledgement(old)
+        assertTrue(inbox.blocksAvailabilityOn("car"))
+        inbox.finishAcknowledgement(fresh)
+        assertFalse(inbox.blocksAvailabilityOn("car"))
+    }
+
+    @Test fun acknowledgementStaysVisibleUntilTheInviteIsPublished() {
+        lateinit var inbox: CtrlInvitationInbox<String, String, String>
+        inbox = CtrlInvitationInbox { _, _ -> assertTrue(inbox.awaitingAcknowledgement) }
+        val epoch = checkNotNull(inbox.select("wifi"))
+        inbox.advertise(epoch)
+        inbox.addresses(epoch, setOf("local"))
+        val receipt = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        inbox.acknowledge(receipt, "local", "invite")
+        assertFalse(inbox.awaitingAcknowledgement)
+        assertEquals("invite", inbox.latest.get())
+    }
+
+    @Test fun handoffRequiresBothACompletedAckAndTheCurrentNetworksLocalAddress() {
+        val targets = CtrlReceiverEpoch()
+        var now = 100L
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            clockMillis = { now }, valueIsCurrent = { it.isOn(it.network) },
+        ) { _, _ -> }
+        val epoch = checkNotNull(inbox.select("car wifi"))
+        val ticket = checkNotNull(targets.ticket())
+        fun invite(host: String) = CtrlInvitation(host, now, epoch, null) { targets.isCurrent(ticket) }
+        inbox.addresses(epoch, setOf("car-local"))
+
+        val failed = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(failed))
+        assertNull(inbox.pendingRoute())
+        inbox.finishAcknowledgement(failed)
+        assertNull(inbox.pendingRoute())
+
+        val offNetwork = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(offNetwork))
+        inbox.acknowledge(offNetwork, "other-wifi-local", invite("192.168.0.1"))
+        assertNull(inbox.pendingRoute())
+
+        val next = invite("192.168.230.1")
+        val receipt = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        assertNull(inbox.pendingRoute())
+        inbox.acknowledge(receipt, "car-local", next)
+        assertSame(next, inbox.pendingRoute())
+        assertNull(inbox.latest.get()) // The ACK and the address proof precede advertisement.
+        now += CtrlInvitationInbox.CONFIRMATION_WAIT_MILLIS
+        assertNull(inbox.pendingRoute())
+
+        val later = checkNotNull(inbox.accept(epoch))
+        assertTrue(inbox.beginAcknowledgement(later))
+        inbox.acknowledge(later, "car-local", invite("192.168.230.2"))
+        assertNotNull(inbox.pendingRoute())
+        targets.change {}
+        targets.change {}
+        assertNull(inbox.pendingRoute())
+    }
+
     @Test fun credentialRevocationRejectsTheOldAckBeforeItsFirstWrite() {
         val gate = CtrlAckGate()
         val old = gate.generation()
@@ -16,6 +198,86 @@ class CtrlInvitationInboxTest {
         assertNull(gate.write(old, { true }) { error("revoked HTTP 200") })
         assertNull(gate.write(gate.generation(), { false }) { error("lost Wi-Fi HTTP 200") })
         assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+    }
+
+    @Test fun changingTheSelectedReceiverRetiresAnUnverifiedInvitationOnTheSameWifi() {
+        val targets = CtrlReceiverEpoch()
+        val published = mutableListOf<String>()
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            valueIsCurrent = { it.isOn(it.network) },
+        ) { _, invite -> published.add(invite.host) }
+        val network = checkNotNull(inbox.select("car wifi"))
+        val a = checkNotNull(targets.ticket())
+        val old = CtrlInvitation("old peer", 0L, network, null, proofIsCurrent = { targets.isCurrent(a) })
+        val receipt = checkNotNull(inbox.accept(network))
+        inbox.advertise(network)
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        inbox.acknowledge(receipt, "local", old) // ACK written, local address confirmation pending.
+        assertTrue(inbox.awaitingConfirmation)
+        targets.change {
+            assertNull(targets.ticket())
+            assertFalse(old.isOn("car wifi"))
+        }
+        targets.change {} // B to A. The network and address are still the same.
+        inbox.addresses(network, setOf("local"))
+        assertNull(inbox.latest.get())
+        assertFalse(inbox.awaitingConfirmation)
+
+        val replacement = checkNotNull(inbox.select("car wifi", replace = true))
+        val current = checkNotNull(targets.ticket())
+        val fresh = CtrlInvitation("current peer", 1L, replacement, null, proofIsCurrent = { targets.isCurrent(current) })
+        inbox.advertise(replacement)
+        inbox.addresses(replacement, setOf("local"))
+        inbox.offer(checkNotNull(inbox.accept(replacement)), "local", fresh)
+        assertEquals(listOf("current peer"), published)
+        assertFalse(inbox.latest.discard(old))
+        assertSame(fresh, inbox.latest.get())
+    }
+
+    @Test fun anAckWaitingForPublicationCannotPublishOrExpireTheNewTargetsInvitation() {
+        val targets = CtrlReceiverEpoch()
+        var now = 100L
+        var switchAtPublication = true
+        val published = mutableListOf<CtrlInvitation<String>>()
+        val inbox = CtrlInvitationInbox<String, String, CtrlInvitation<String>>(
+            clockMillis = { now }, valueIsCurrent = { it.isOn(it.network) },
+            publishWhileCurrent = { invite, commit ->
+                if (switchAtPublication) {
+                    switchAtPublication = false
+                    targets.change {} // A to B, after the old ACK and address check.
+                    targets.change {} // B to A, with the same network and address.
+                }
+                targets.runIfCurrent(checkNotNull(invite.receiverTicket), commit)
+            },
+        ) { _, invite -> published += invite }
+        val oldEpoch = checkNotNull(inbox.select("car wifi"))
+        val oldTicket = checkNotNull(targets.ticket())
+        val oldInvite = CtrlInvitation("same peer", now, oldEpoch, null, receiverTicket = oldTicket) { targets.isCurrent(oldTicket) }
+        val oldAck = checkNotNull(inbox.accept(oldEpoch))
+        val lateAck = checkNotNull(inbox.accept(oldEpoch))
+        assertTrue(inbox.beginAcknowledgement(oldAck))
+        assertTrue(inbox.beginAcknowledgement(lateAck))
+        inbox.advertise(oldEpoch)
+        inbox.acknowledge(oldAck, "local", oldInvite)
+        assertFalse(inbox.retireConnectRequests(200L))
+        inbox.addresses(oldEpoch, setOf("local"))
+        assertNull(inbox.latest.get())
+        assertTrue(published.isEmpty())
+
+        now = 201L
+        val currentEpoch = checkNotNull(inbox.select("car wifi", receiverChanged = true))
+        val ticket = checkNotNull(targets.ticket())
+        val newInvite = CtrlInvitation("same peer", now, currentEpoch, null, receiverTicket = ticket) { targets.isCurrent(ticket) }
+        val currentAck = checkNotNull(inbox.accept(currentEpoch))
+        assertTrue(inbox.beginAcknowledgement(currentAck))
+        inbox.acknowledge(lateAck, "local", oldInvite)
+        inbox.finishAcknowledgement(lateAck)
+        assertTrue(inbox.awaitingAcknowledgement)
+        inbox.advertise(currentEpoch)
+        inbox.addresses(currentEpoch, setOf("local"))
+        inbox.acknowledge(currentAck, "local", newInvite)
+        assertEquals(listOf(newInvite), published)
+        assertSame(newInvite, inbox.latest.get())
     }
     @Test fun networkLossPublicationAndAckWriteAreSerialized() {
         val gate = CtrlAckGate()
@@ -47,6 +309,18 @@ class CtrlInvitationInboxTest {
             pool.shutdownNow()
         }
     }
+    @Test fun radioObservationRevokesAnAckOnlyWhenItInvalidatesTheCurrentProof() {
+        val gate = CtrlAckGate()
+        val listener = gate.generation()
+        assertFalse(gate.revokeIf({ false }) { error("stale observation revoked the current proof") })
+        assertEquals(1, gate.write(listener, { true }) { 1 })
+
+        var revoked = false
+        assertTrue(gate.revokeIf({ true }) { revoked = true })
+        assertTrue(revoked)
+        assertNull(gate.write(listener, { true }) { error("old proof wrote an ACK") })
+    }
+
     @Test fun replacingTheListenerOnTheSameNetworkRetiresItsOpenAcknowledgement() {
         val inbox = CtrlInvitationInbox<String, String, String> { _, _ -> fail("retired invite published") }
         val old = checkNotNull(inbox.select("wifi"))

@@ -1,30 +1,51 @@
 package io.github.q1029436821.dexcar.carui
 
 import android.content.Context
+import io.github.q1029436821.dexcar.R
 import io.github.q1029436821.dexcar.iap2.Iap2CallCommand
 import io.github.q1029436821.dexcar.iap2.Iap2CallReport
 import io.github.q1029436821.dexcar.iap2.Iap2CallState
 import io.github.q1029436821.dexcar.iap2.Iap2InCallService
 import kotlinx.coroutines.flow.combine
 
-internal enum class CarCallAction(val label: String, val color: Long) {
-    ANSWER("接听", 0xFF17643C),
-    END("挂断", 0xFFAB282E),
+internal enum class CarCallAction(@androidx.annotation.StringRes val labelRes: Int, val color: Long) {
+    ANSWER(R.string.car_answer, 0xFF17643C),
+    END(R.string.car_end_call, 0xFFAB282E),
+}
+
+internal data class CarCallActionTicket(val popup: CarCallPopup, val epoch: Any, val receivedAtMillis: Long) {
+    fun accepts(current: CarCallPopup?, currentEpoch: Any, nowMillis: Long): Boolean =
+        current == popup && currentEpoch == epoch && nowMillis - receivedAtMillis in 0 until 1_000
 }
 
 internal data class CarCallPopup(
     val id: String?, val state: Iap2CallState, val number: String?, val notificationTime: Long? = null,
     val controlsAvailable: Boolean = true, val notificationActions: List<CarCallAction>? = null,
+    val wechat: Boolean = false,
+    val wechatCaller: String? = null,
+    val wechatWindowReady: Boolean = false,
+    val wechatInvite: Any? = null,
 ) {
-    val caller get() = number ?: "号码未显示"
-    val title get() = when (state) {
-        Iap2CallState.RINGING -> "来电"
-        Iap2CallState.ACTIVE -> "通话中"
-        Iap2CallState.HELD -> "通话已保持"
-        Iap2CallState.CONNECTING -> if (id == null) "通话" else "呼叫中"
-        else -> "呼叫中"
+    @get:androidx.annotation.StringRes
+    val titleRes get() = if (wechat && wechatCaller != null) {
+        if (state == Iap2CallState.RINGING) R.string.car_wechat_incoming else R.string.car_wechat_active
+    } else when (state) {
+        Iap2CallState.RINGING -> R.string.car_call_incoming
+        Iap2CallState.ACTIVE -> R.string.car_call_active
+        Iap2CallState.HELD -> R.string.car_call_held
+        Iap2CallState.CONNECTING -> if (id == null) R.string.car_call_generic else R.string.car_call_outgoing
+        else -> R.string.car_call_outgoing
     }
+    val callerLabel get() = if (wechat) wechatCaller else number
+    val fallbackLabelRes get() = if (wechat) R.string.car_wechat_call else R.string.car_number_hidden
+    val canFindWechatButtons get() = wechat && state == Iap2CallState.RINGING && controlsAvailable &&
+        !wechatCaller.isNullOrBlank() && notificationTime != null && id != null && notificationActions?.isEmpty() == true
+
+    fun actionLabel(action: CarCallAction) = if (wechat && state == Iap2CallState.RINGING && action == CarCallAction.END)
+        R.string.car_wechat_decline else action.labelRes
+
     val actions = when {
+        canFindWechatButtons && wechatWindowReady -> listOf(CarCallAction.ANSWER, CarCallAction.END)
         !controlsAvailable -> emptyList()
         notificationActions != null -> notificationActions
         state == Iap2CallState.RINGING -> listOf(CarCallAction.ANSWER, CarCallAction.END)
@@ -32,16 +53,28 @@ internal data class CarCallPopup(
     }
 
     fun command(action: CarCallAction): Iap2CallCommand? {
-        if (id == null || notificationTime != null || action !in actions) return null
+        if (wechat || id == null || notificationTime != null || action !in actions) return null
         return when (action) {
             CarCallAction.ANSWER -> Iap2CallCommand.Accept(id, endAndAccept = false)
             CarCallAction.END -> Iap2CallCommand.End(id)
         }
     }
 
+    fun hidAction(usage: Int): CarCallAction? = when (usage) {
+        0xb0020 -> when (state) {
+            Iap2CallState.RINGING -> CarCallAction.ANSWER
+            Iap2CallState.ACTIVE, Iap2CallState.SENDING, Iap2CallState.CONNECTING -> CarCallAction.END
+            else -> null
+        }
+        0xb0026 -> CarCallAction.END
+        else -> null
+    }?.takeIf { it in actions && (!wechat || it == CarCallAction.ANSWER) }
+
     fun dispatch(context: Context, action: CarCallAction, current: () -> Boolean) {
         if (action !in actions) return
-        fun stillSelected() = current() && Companion.current(context) == this
+        val ticket = CarCallActionTicket(this, epoch(wechat), android.os.SystemClock.elapsedRealtime())
+        fun stillSelected() = current() && ticket.accepts(Companion.current(context), epoch(wechat),
+            android.os.SystemClock.elapsedRealtime())
         if (notificationTime != null) {
             MusicNotificationListener.dispatchCall(this, action, ::stillSelected)
             return
@@ -51,14 +84,18 @@ internal data class CarCallPopup(
     }
 
     companion object {
+        internal fun epoch(includeWechat: Boolean = true): Any = Triple(
+            Iap2InCallService.callEpoch(), MusicNotificationListener.callEpoch,
+            CarCellularCall.epoch to if (includeWechat) WechatCalls.epoch else null,
+        )
         fun updates(context: Context) =
             combine(Iap2InCallService.callReports, MusicNotificationListener.dialerCall,
-                CarCellularCall.states(context)) { reports, dialer, cellular ->
-                select(context, reports, dialer?.popup, cellular)
+                CarCellularCall.states(context), WechatCalls.popup) { reports, dialer, cellular, wechat ->
+                select(context, reports, dialer?.popup, cellular) ?: wechat
             }
 
         fun current(context: Context): CarCallPopup? = select(context, Iap2InCallService.callReports.value,
-            MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value)
+            MusicNotificationListener.dialerCall.value?.popup, CarCellularCall.states(context).value) ?: WechatCalls.popup.value
 
         private fun select(context: Context, reports: List<Iap2CallReport>?, dialer: CarCallPopup?,
             cellular: Iap2CallState?) =

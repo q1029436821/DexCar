@@ -198,6 +198,6 @@ class DexCaptureProbeActivity : Activity() {
         private const val TAG = "DexCapture"
         private const val WIDTH = 1920
         private const val HEIGHT = 1080
-        private const val DPI = 280
+        private const val DPI = 160
     }
 }

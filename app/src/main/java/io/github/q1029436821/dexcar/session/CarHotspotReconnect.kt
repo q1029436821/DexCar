@@ -7,6 +7,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import io.github.q1029436821.dexcar.iap2.CarPlayEndpoint
+import io.github.q1029436821.dexcar.net.BluetoothHotspot
+import io.github.q1029436821.dexcar.net.CarWifiApMemory
 import io.github.q1029436821.dexcar.net.CarWifiJoinPolicy
 import io.github.q1029436821.dexcar.net.CarWifiRequestIdentity
 import io.github.q1029436821.dexcar.net.CtrlInvitation
@@ -46,6 +48,16 @@ internal object CarHotspotReconnect {
             invite.verifiedReceiver?.equals(hotspot.peer, true) != false && hotspot.ssid == ssid &&
             report.ssid == ssid && report.passphrase != null &&
             credentials?.matchesRequest(report.ssid, report.passphrase, report.wifiSecurityType) != false
+    }
+
+    /** A joined network may need another observation before its ctrl listener can be published. */
+    class BoundCtrlPublication<N : Any>(
+        val credentials: CarPlayEndpoint,
+        val network: N,
+        val credentialRevision: Long,
+    ) {
+        fun isCurrent(boundNetwork: N?, hotspot: BluetoothHotspot?): Boolean =
+            network == boundNetwork && credentials.canRequestHotspot(hotspot)
     }
 
     class Credentials(val ssid: String, val passphrase: String, val securityType: Int? = null) {
@@ -109,10 +121,15 @@ internal object CarHotspotReconnect {
             }
         }
 
-        @Synchronized fun onDisconnect(receiver: String, profileDrop: Boolean, observedAt: Long): Boolean {
+        @Synchronized fun onDisconnect(receiver: String, profileDrop: Boolean, observedAt: Long,
+                                        retainForBmwWifiHandoff: Boolean = false): Boolean {
             val started = connectedAt
-            if (started != null && current?.receiver.equals(receiver, ignoreCase = true)) {
-                if (observedAt - started in 0L..SHORT_ACL_MILLIS) connectedAt = null
+            val edge = current
+            if (started != null && edge != null && edge.receiver.equals(receiver, ignoreCase = true)) {
+                // A paired BMW can end ACL while the system or our cached hotspot request is joining.
+                // Keep the original one-shot window so a short reconnect cannot extend it.
+                val wifiHandoff = retainForBmwWifiHandoff && edge.isRecent(observedAt)
+                if (observedAt >= started && (observedAt - started <= SHORT_ACL_MILLIS || wifiHandoff)) connectedAt = null
                 else disconnected(receiver)
             }
             return !profileDrop
@@ -174,6 +191,33 @@ internal object CarHotspotReconnect {
             request()
             return true
         }
+    }
+
+    /** A live report can reuse a compatible Android request only after it was submitted. */
+    class CachedJoin(val receiver: String, val credentials: Credentials) {
+        private class SubmittedAp(val bssid: String?, val frequency: Int?, val unavailable: (() -> Boolean)?)
+        @Volatile private var submittedAp: SubmittedAp? = null
+        val submitted: Boolean get() = submittedAp != null
+
+        fun markSubmitted(bssid: String?, frequency: Int?, unavailable: (() -> Boolean)? = null) {
+            submittedAp = SubmittedAp(CarWifiApMemory.normalize(bssid), frequency, unavailable)
+        }
+
+        // Compatibility remains useful to identify a report received before onUnavailable.
+        // A report received afterwards must never share the failed Android request.
+        fun canReuse(report: CarPlayEndpoint, requireLive: Boolean = false): Boolean {
+            val ap = submittedAp ?: return false
+            if (requireLive && ap.unavailable?.invoke() == true) return false
+            val reportedAp = report.bluetoothHotspot?.bssid
+            val frequency = CarWifiJoinPolicy.frequency(report.wifiChannel)
+            return report.sourceIsCurrent && credentials.matchesLiveReport(receiver, report) &&
+                (reportedAp == null || ap.bssid == null || reportedAp.equals(ap.bssid, ignoreCase = true)) &&
+                (frequency == null || ap.frequency == null || frequency == ap.frequency)
+        }
+
+        fun matchesAssociatedAp(report: CarPlayEndpoint, observedBssid: String?): Boolean =
+            canReuse(report) && CarWifiApMemory.matchesAdvertised(
+                report.bluetoothHotspot?.bssid, observedBssid, submittedAp?.bssid)
     }
 
     /** Serialize endpoint arrivals with the decision to activate on a cached network. */
@@ -333,14 +377,41 @@ internal object CarHotspotReconnect {
 
         private fun withoutVerifiedRoute(endpoint: CarPlayEndpoint): CarPlayEndpoint {
             if (endpoint.verifiedAirplayNetworkHandle == null) return endpoint
-            return endpoint.copy(ipAddresses = emptyList(), gateway = null, airPlayPort = 0,
+            return credentialsOnly(endpoint)
+        }
+
+        private fun credentialsOnly(endpoint: CarPlayEndpoint) =
+            endpoint.copy(ipAddresses = emptyList(), gateway = null, airPlayPort = 0,
                 requiresBoundAirplayRoute = false, requiresMatchingAirplayCredentials = false, airplayRouteBinding = null)
+
+        /** A cache handoff reads the latest report ahead of the FIFO. Retire only that batch. */
+        fun consumeCacheReports(used: CarPlayEndpoint, route: AirplayTarget,
+                                latest: AtomicReference<CarPlayEndpoint?>) = synchronized(lock) {
+            if (closed || used.sourceGeneration == null || used.sourceGeneration !== route.sourceGeneration ||
+                used.hostMatchingAirplayRoute(route) == null) return@synchronized
+            latest.compareAndSet(used, null)
+            // A following 0x5703 may reuse the same route binding. Even matching address,
+            // generation and port cannot identify the report that authorized this dial.
+            val last = pending.indexOfFirst { it.endpoint === used }
+            if (last < 0) return@synchronized
+            for (i in last downTo 0) {
+                val arrival = pending[i]
+                val e = arrival.endpoint
+                if (e.sourceGeneration !== used.sourceGeneration || e.airPlayPort !in 1..65535 ||
+                    e.hostMatchingAirplayRoute(route.copy(port = e.airPlayPort)) == null) continue
+                if (arrival.freshAtEnqueue) pending[i] = Arrival(credentialsOnly(e), arrival.enqueuedAt, true)
+                else pending.removeAt(i)
+            }
         }
 
         private fun canQueue(endpoint: CarPlayEndpoint): Boolean =
             endpoint.sourceIsCurrent && !isRetired(endpoint) && wifiRecovery?.replacesLost(endpoint) != false
 
         fun accepts(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) { !closed && canQueue(endpoint) }
+
+        fun canResumeCredentials(endpoint: CarPlayEndpoint): Boolean = synchronized(lock) {
+            !closed && canQueue(endpoint) && eligibleCredentials(endpoint) && !credentialsPending()
+        }
 
         fun classifyHintTransition(previous: CarPlayEndpoint?, next: CarPlayEndpoint): HintTransition = synchronized(lock) {
             val ssidChanged = previous?.ssid != null && next.ssid != null && previous.ssid != next.ssid
@@ -367,7 +438,7 @@ internal object CarHotspotReconnect {
             onFreshCredentialsEnqueued(endpoint)
         }
 
-        fun ctrlRevisionFor(endpoint: CarPlayEndpoint, revision: () -> Long): Long? = synchronized(lock) {
+        fun ctrlRevisionFor(endpoint: CarPlayEndpoint, revision: () -> Long?): Long? = synchronized(lock) {
             val latest = latestCtrlCredentials?.takeIf { it.sourceIsCurrent }
             if (closed || !endpoint.sourceIsCurrent || latest != null &&
                 (!latest.matchesHotspotRequest(endpoint) || latest.bluetoothHotspot != endpoint.bluetoothHotspot)) null
@@ -409,7 +480,15 @@ internal object CarHotspotReconnect {
             if (credentialsPending()) null else activate()
         }
 
+        /** Share the admission boundary with ctrl ACK registration and 0x5703 receipt. */
+        fun submitCachedWifi(ctrlLock: Any, canSubmit: () -> Boolean, submit: () -> Boolean): Boolean =
+            synchronized(ctrlLock) { whenCredentialsDrained { canSubmit() && submit() } == true }
+
         fun hasPendingCredentials(): Boolean = synchronized(lock) { credentialsPending() }
+
+        fun latestFreshCredentials(): CarPlayEndpoint? = synchronized(lock) {
+            newestPendingCredentials() ?: latestReceivedCredentials?.takeIf { canQueue(it) && eligibleCredentials(it) }
+        }
 
         fun hasPendingActivation(): Boolean = synchronized(lock) {
             credentialsPending() || pending.any { it.endpoint.ipAddresses.isNotEmpty() && canQueue(it.endpoint) } ||
@@ -441,10 +520,17 @@ internal object CarHotspotReconnect {
             return (if (recovery.lost == null) pending.firstOrNull(::eligible) else pending.lastOrNull(::eligible))?.endpoint
         }
 
+        fun canRetryLostHotspot(): Boolean = synchronized(lock) {
+            val recovery = wifiRecovery ?: return@synchronized false
+            !closed && nowMillis() < recovery.deadlineMillis && recovery.selected == null &&
+                timelyReplacement(recovery) == null && recovery.deferred.none { canQueue(it.endpoint) }
+        }
+
         suspend fun awaitReplacementCredentials(
             lostCredentials: CarWifiRequestIdentity?,
             deadlineMillis: Long,
             publishLatest: (CarPlayEndpoint) -> Unit = {},
+            waitUntilMillis: Long = deadlineMillis,
             onSelected: (CarPlayEndpoint) -> Unit = {},
         ): CarPlayEndpoint? {
             val recovery = synchronized(lock) {
@@ -452,7 +538,7 @@ internal object CarHotspotReconnect {
                 wifiRecovery ?: return null
             }
             while (true) {
-                val signalled = withTimeoutOrNull((deadlineMillis - nowMillis()).coerceAtLeast(0)) {
+                val signalled = withTimeoutOrNull((minOf(waitUntilMillis, deadlineMillis) - nowMillis()).coerceAtLeast(0)) {
                     while (synchronized(lock) { timelyReplacement(recovery) == null }) {
                         if (wake.receiveCatching().isClosed) return@withTimeoutOrNull false
                     }
@@ -465,7 +551,7 @@ internal object CarHotspotReconnect {
                     val selected = timelyReplacement(recovery)
                     if (selected == null) {
                         if (signalled) return@synchronized
-                        close()
+                        if (waitUntilMillis >= deadlineMillis) close()
                         return null
                     }
                     if (!selected.whileSourceCurrent {
@@ -562,14 +648,21 @@ internal object CarHotspotReconnect {
 
     /** Network discovery may run outside the session lock. Its result must survive the same handoff epoch. */
     class Handoff<R : Any, N : Any> {
+        class CtrlBinding<R, N>(
+            val request: R, val network: N, val receiver: String, val ssid: String, val bssid: String?,
+            val credentialRevision: Long,
+        )
+
         private data class State<R, N>(
             val request: R? = null, val receiver: String? = null, val network: N? = null, val provisional: Boolean = false,
+            val ctrlBinding: CtrlBinding<R, N>? = null,
         )
         private val state = AtomicReference(State<R, N>())
 
         val cachedRequest: R? get() = state.get().takeIf { it.network != null }?.request
         val boundReceiver: String? get() = state.get().takeIf { it.network != null }?.receiver
         val provisionalNetwork: N? get() = state.get().takeIf { it.provisional }?.network
+        val provisionalCtrlBinding: CtrlBinding<R, N>? get() = state.get().takeIf { it.provisional }?.ctrlBinding
 
         fun discoveryToken(): Any? = state.get().takeUnless { it.request != null && (it.network == null || it.provisional) }
         fun canCommitDiscovery(token: Any?): Boolean = token != null && token === state.get()
@@ -584,10 +677,12 @@ internal object CarHotspotReconnect {
 
         fun isJoining(request: R): Boolean = state.get().let { it.request === request && it.network == null }
 
-        fun bind(request: R, network: N) {
+        fun bind(request: R, network: N, ctrlBinding: CtrlBinding<R, N>? = null) {
             val previous = state.get()
             check(previous.request === request && previous.network == null)
-            check(state.compareAndSet(previous, previous.copy(network = network, provisional = true)))
+            check(ctrlBinding == null ||
+                ctrlBinding.request === request && ctrlBinding.network == network && ctrlBinding.receiver == previous.receiver)
+            check(state.compareAndSet(previous, previous.copy(network = network, provisional = true, ctrlBinding = ctrlBinding)))
         }
 
         fun finishJoining(request: R) {
@@ -598,7 +693,7 @@ internal object CarHotspotReconnect {
         fun confirm(network: N) {
             val previous = state.get()
             if (previous.provisional && previous.network == network)
-                state.compareAndSet(previous, previous.copy(provisional = false))
+                state.compareAndSet(previous, previous.copy(provisional = false, ctrlBinding = null))
         }
 
         fun provisionalRequest(network: N): R? = state.get().takeIf { it.provisional && it.network == network }?.request

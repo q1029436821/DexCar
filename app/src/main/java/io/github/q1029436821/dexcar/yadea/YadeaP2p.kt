@@ -117,10 +117,7 @@ internal class YadeaP2p(context: Context) : Closeable {
                                 result.deviceList.mapNotNull { device ->
                                     val address = device.deviceAddress?.takeIf(::validPeerAddress)
                                         ?: return@mapNotNull null
-                                    YadeaP2pPeer(
-                                        device.deviceName.orEmpty().ifBlank { "未知设备" },
-                                        address.lowercase(),
-                                    )
+                                    YadeaP2pPeer(device.deviceName.orEmpty().trim(), address.lowercase())
                                 }.distinctBy { it.address }.sortedBy { it.address },
                             )
                         }

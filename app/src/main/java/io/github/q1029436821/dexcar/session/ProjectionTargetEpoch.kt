@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.session
 
 import io.github.q1029436821.dexcar.settings.ProjectionTarget
+import io.github.q1029436821.dexcar.iap2.RfcommCarSelection
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -8,7 +9,8 @@ import java.util.concurrent.atomic.AtomicLong
 internal class ProjectionTargetEpoch {
     private val generation = AtomicLong()
     private val serviceOrigin = UUID.randomUUID().toString()
-    private var carSelection = 0L
+    @Volatile private var carSelection = 0L
+    @Volatile private var publishingCarTarget = false
     private var aclSequence = 0L
     private var currentAcl: Wake.Acl? = null
     private var companionSequence = 0L
@@ -30,6 +32,30 @@ internal class ProjectionTargetEpoch {
     )
 
     fun capture(): Long = generation.get()
+    fun captureCarSelection(): Long = carSelection
+
+    /** The repository retires old admission state before commit. RFCOMM may read the new target after commit. */
+    fun <T> publishCarTarget(change: (commit: (() -> Unit) -> Unit) -> T): T {
+        publishingCarTarget = true
+        try {
+            return change { write ->
+                advanceCarSelection()
+                write()
+                publishingCarTarget = false
+            }
+        } finally {
+            publishingCarTarget = false
+        }
+    }
+
+    fun captureRfcommSelection(target: () -> String?): RfcommCarSelection? {
+        val generation = carSelection
+        if (publishingCarTarget) return null
+        val address = target()
+        return RfcommCarSelection(generation, address).takeIf {
+            !publishingCarTarget && generation == carSelection
+        }
+    }
     @Synchronized fun advance() {
         generation.incrementAndGet()
         currentAcl = null

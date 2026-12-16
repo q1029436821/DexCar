@@ -10,6 +10,62 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WifiApRetryTest {
+    @Test fun learnedScanSkipsOnlyChannelHintAndKeepsExplicitOrSuccessfulAp() = runTest {
+        val ap = CarWifiApMemory.AccessPoint("14:61:02:00:00:01", 5785)
+        suspend fun first(bmw: Boolean = true, learned: Boolean = true,
+                          saved: CarWifiApMemory.AccessPoint? = null, advertised: String? = null) =
+            WifiApRetry.join(null, 60_000, { true }, { false }, protocolFrequency = 5785,
+                preferSuccessfulAp = bmw, successfulAp = saved, advertisedBssid = advertised,
+                preferFullScan = learned) { target, _ -> target }!!
+        assertNull(first().frequency)
+        assertEquals(5785, first(learned = false).frequency)
+        assertEquals(5785, first(bmw = false).frequency)
+        assertEquals(ap.bssid, first(saved = ap).bssid)
+        assertEquals(ap.bssid, first(advertised = ap.bssid).bssid)
+    }
+
+    @Test fun volkswagenMatchingChannelLeavesTimeForAnUnrestrictedRetry() = runTest {
+        val hint = WifiApHint(history.bssid, 5765, 26.738)
+        val now = { testScheduler.currentTime }
+        val requests = mutableListOf<WifiApRetry.Target>()
+        val result = WifiApRetry.join(hint, 60_000, { true }, { false }, protocolFrequency = 5765, now = now) { target, budget ->
+            requests += target
+            assertEquals(60_000L, budget.deadlineMillis)
+            assertTrue(budget.guardedFullScan)
+            if (requests.size == 1) {
+                assertEquals(hint.bssid, target.bssid)
+                assertEquals(5765, target.frequency)
+                assertEquals(VerifiedWifiWait.CallbackWait.HINT_EXPIRED,
+                    VerifiedWifiWait.awaitCallback(budget.associationWaitMs, now, { true },
+                        poll = { delay(it); false }, hintCheckMillis = budget.hintCheckMillis, keepHint = { false }))
+                null
+            } else {
+                assertNull(target.bssid)
+                assertNull(target.frequency)
+                assertEquals(48_000L, budget.associationWaitMs)
+                "joined"
+            }
+        }
+        assertEquals("joined", result)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun guardedFullScanStopsIfTheTargetStartsAssociatingOrTheProbeTimesOut() = runTest {
+        for (timeout in listOf(false, true)) {
+            var calls = 0
+            val result = WifiApRetry.join<String>(history, 60_000, { true }, { false },
+                protocolFrequency = history.frequency, now = { testScheduler.currentTime },
+                associationInProgress = {
+                    if (timeout) delay(1_000)
+                    true
+                }) { _, _ ->
+                calls++
+                null
+            }
+            assertNull(result)
+            assertEquals(1, calls)
+        }
+    }
     @Test fun missingApRepeatsTheFullScanOnceWithinTheOriginalJoinDeadline() = runTest {
         for (channel in listOf(null, 5785)) {
             val failure = WifiApRetry.FallbackDecision()
@@ -59,9 +115,12 @@ class WifiApRetryTest {
         denied.record("authentication")
         denied.record("unknown")
         assertFalse(denied.submit { fail("fallback after authentication failure"); true })
+        assertEquals(CarWifiFailure.AUTHENTICATION_FAILED.message, SpecifierJoinFailure.reported(denied.blockedByStage()))
         val accepted = WifiApRetry.FallbackDecision()
         accepted.record("ap_not_found")
         assertTrue(accepted.submit { true })
+        accepted.record("authentication")
+        assertNull(accepted.blockedByStage())
         assertFalse(accepted.submit { fail("fallback submitted twice"); true })
     }
 
@@ -73,6 +132,7 @@ class WifiApRetryTest {
         decision.record("user_reject")
         decision.record("ap_not_found")
         assertFalse(decision.submit(requireMissingAp = true) { fail("submitted after user rejection"); true })
+        assertEquals(CarWifiFailure.USER_REJECTED.message, SpecifierJoinFailure.reported(decision.blockedByStage()))
     }
 
     @Test fun channelChangeWhileFallbackAdmissionSuspendsPreventsTheSecondRequest() = runTest {
@@ -162,6 +222,27 @@ class WifiApRetryTest {
             null
         })
         assertEquals(1, calls)
+    }
+
+    @Test fun scannedApFallbackKeepsObservingThePreviousRequestUntilSubmission() = runTest {
+        val failure = WifiApRetry.FallbackDecision()
+        var requests = 0
+        val result = WifiApRetry.join(history, 60_000, { true }, { false }, protocolFrequency = 5320,
+            now = { testScheduler.currentTime }) { target, budget ->
+            if (target.source == "iap2") {
+                assertTrue(budget.watchHintFailure)
+                requests++
+                null
+            } else {
+                assertEquals("scan", target.source)
+                assertFalse(budget.watchHintFailure)
+                assertTrue(failure.observingFailure())
+                failure.record("authentication")
+                if (failure.submit { requests++; true }) "scanned AP" else null
+            }
+        }
+        assertNull(result)
+        assertEquals(1, requests)
     }
 
     @Test fun failedCarChannelRequestRetriesTheScannedAp() = runTest {

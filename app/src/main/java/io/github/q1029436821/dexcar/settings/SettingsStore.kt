@@ -2,10 +2,29 @@
 
 import android.content.Context
 import android.content.SharedPreferences
+import io.github.q1029436821.dexcar.bluetooth.CarTargetPolicy
+import io.github.q1029436821.dexcar.headunit.Hcp3Trial
 import io.github.q1029436821.dexcar.net.PhoneIdentitySnapshot
 import io.github.q1029436821.dexcar.yadea.YadeaSettings
 
 internal data class CarWithDisplay(val width: Int, val height: Int, val maxFps: Int? = null, val hevcAllowed: Boolean? = null)
+
+/** Keep the canonical CarLife name separate from the translated profile label shown for an unnamed receiver. */
+internal data class PairedReceiver(val mac: String, val protocolName: String, val fallbackProfileId: String? = null) {
+    val deviceName: String? get() = protocolName.takeIf { fallbackProfileId == null && it.isNotBlank() }
+
+    fun displayName(profileLabel: (String) -> String?): String = fallbackProfileId?.let(profileLabel) ?: protocolName
+
+    companion object {
+        fun fromRecord(row: String): PairedReceiver? {
+            val mac = row.substringBefore('|')
+            if (io.github.q1029436821.dexcar.session.PairingEvidence.receiverKey(mac) == null) return null
+            val fields = row.substringAfter('|', "").substringBeforeLast('|', "")
+            // Legacy records have no provenance, even when their name matches a built-in profile.
+            return PairedReceiver(mac, fields.substringBefore('|'), fields.substringAfter('|', "").ifEmpty { null })
+        }
+    }
+}
 
 /**
  * 设置仓库（SharedPreferences 落盘；UI 只依赖这里的默认值与键名）。
@@ -40,6 +59,7 @@ object SettingsStore {
     private const val KEY_TARGET_MAC = "target_car_mac"
     private const val KEY_TARGET_NAME = "target_car_name"
     private const val KEY_AUTO_CONNECT = "auto_connect_on_bt"
+    private const val KEY_COMPATIBILITY_CAFF = "compatibility_caff."
     private const val KEY_MANUAL_BT_MAC = "manual_bt_mac"
     private const val KEY_MANUAL_BT_MAC_EXPLICIT = "manual_bt_mac_explicit"
     private const val KEY_MANUAL_BT_MAC_SOURCE = "manual_bt_mac_source"
@@ -61,19 +81,18 @@ object SettingsStore {
     private const val KEY_PAIRED_CARS = "paired_cars"
     private const val KEY_BMW_ID85_PHONE_IDENTITY = "bmw_id85_phone_identity_"
 
-    /** MAC 格式（字段写入前先大写归一，再按此校验；不合法直接存 null）。 */
+    /** The retired manual target field could leave malformed addresses in existing installs. */
+    val targetCarMac: String?
+        get() = CarTargetPolicy.normalizeAddress(p().getString(KEY_TARGET_MAC, null))
 
-    /** 目标车机（多车场景）：null = 自动（来者不拒）。 */
-    var targetCarMac: String?
-        get() = p().getString(KEY_TARGET_MAC, null)
-        set(v) = p().edit().putString(KEY_TARGET_MAC, v).apply()
-
-    var targetCarName: String?
-        get() = p().getString(KEY_TARGET_NAME, null)
-        set(v) = p().edit().putString(KEY_TARGET_NAME, v).apply()
+    val targetCarName: String?
+        get() = if (targetCarMac != null) p().getString(KEY_TARGET_NAME, null) else null
 
     fun setTargetCar(mac: String?, name: String?) {
-        p().edit().putString(KEY_TARGET_MAC, mac).putString(KEY_TARGET_NAME, name).apply()
+        val target = CarTargetPolicy.normalizeAddress(mac)
+        p().edit().putString(KEY_TARGET_MAC, target)
+            .putString(KEY_TARGET_NAME, name?.takeIf { target != null && it.isNotBlank() })
+            .apply()
     }
 
     /** 清理临时排查版留下的组件禁用；正式行为仅由 autoConnect 控制。 */
@@ -93,22 +112,56 @@ object SettingsStore {
         p().edit().remove("listening_disabled").apply()
     }
 
+    val developerModeEnabled: Boolean
+        get() = p().getBoolean("developer_mode_enabled", false)
+
+    fun showDeveloperMenu() {
+        if (developerMenuVisible) return
+        p().edit().putBoolean("developer_mode_enabled", true).putBoolean("developer_menu_visible", true).apply()
+        SettingsRevision.bump()
+    }
+
+    var developerMenuVisible: Boolean
+        get() = developerModeEnabled && p().getBoolean("developer_menu_visible", true)
+        set(value) {
+            if (!developerModeEnabled || developerMenuVisible == value) return
+            p().edit().putBoolean("developer_menu_visible", value).apply()
+            SettingsRevision.bump()
+        }
+
     var appThemeMode: AppThemeMode
-        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", "dark"))
+        get() = AppThemeMode.fromValue(p().getString("app_theme_mode", null))
         set(value) {
             p().edit().putString("app_theme_mode", value.value).apply()
             SettingsRevision.bump()
         }
 
-    /** Manual-stop cooldown; one atomic preference retains the deadline across process restarts. */
+    /** Either the manual-stop deadline or an explicit notification pause, persisted across restarts. */
     var automaticPause: String
         get() = p().getString("automatic_connection_pause", "").orEmpty()
         set(value) = p().edit().putString("automatic_connection_pause", value).apply()
+
+    val standbyPaused: Boolean
+        get() = automaticPause == io.github.q1029436821.dexcar.session.AutomaticConnectionPause.UNTIL_RESUMED
 
     /** 默认开启，启动条件满足后开始监听。 */
     var autoConnect: Boolean
         get() = p().getBoolean(KEY_AUTO_CONNECT, true)
         set(v) = p().edit().putBoolean(KEY_AUTO_CONNECT, v).apply()
+
+    internal fun compatibilityCaffEnabled(mac: String?): Boolean =
+        io.github.q1029436821.dexcar.session.PairingEvidence.receiverKey(mac)?.let {
+            p().getBoolean(KEY_COMPATIBILITY_CAFF + it, false)
+        } ?: false
+
+    internal fun setCompatibilityCaffEnabled(mac: String, enabled: Boolean) {
+        val peer = io.github.q1029436821.dexcar.session.PairingEvidence.receiverKey(mac) ?: return
+        val editor = p().edit()
+        if (enabled) editor.putBoolean(KEY_COMPATIBILITY_CAFF + peer, true)
+        else editor.remove(KEY_COMPATIBILITY_CAFF + peer)
+        editor.apply()
+        SettingsRevision.bump()
+    }
 
     /** 实验：根据主屏使用权建立或释放视频通道。 */
     var screenResourceLifecycle: Boolean
@@ -119,6 +172,13 @@ object SettingsStore {
     var headUnitProfileId: String
         get() = p().getString(KEY_HEAD_UNIT, "bmw_id85") ?: "bmw_id85"
         set(v) = p().edit().putString(KEY_HEAD_UNIT, v).apply()
+
+    var hcp3Trial: Hcp3Trial
+        get() {
+            val key = p().getString("audi_hcp3_trial", null)
+            return Hcp3Trial.entries.firstOrNull { it.name == key } ?: Hcp3Trial.AUTO
+        }
+        set(v) = p().edit().putString("audi_hcp3_trial", v.name).apply()
 
     /**
      * 远程车机档案（GitHub 下发的 JSON 原文）。空 = 只用内置档案。
@@ -176,6 +236,16 @@ object SettingsStore {
         return io.github.q1029436821.dexcar.net.CarWifiApMemory.decode(p().getString(key, null))
     }
 
+    internal fun fullScanChannel(receiver: String, ssid: String): Int? {
+        val key = io.github.q1029436821.dexcar.net.CarWifiApMemory.key(receiver, ssid) ?: return null
+        return p().getInt("$key.full_scan_channel", 0).takeIf { it > 0 }
+    }
+
+    internal fun rememberFullScanChannel(receiver: String, ssid: String, channel: Int) {
+        val key = io.github.q1029436821.dexcar.net.CarWifiApMemory.key(receiver, ssid) ?: return
+        p().edit().putInt("$key.full_scan_channel", channel).apply()
+    }
+
     internal fun rememberCarHotspotAp(receiver: String, ssid: String, ap: io.github.q1029436821.dexcar.net.CarWifiApMemory.AccessPoint) {
         val key = io.github.q1029436821.dexcar.net.CarWifiApMemory.key(receiver, ssid) ?: return
         val previous = carHotspotAp(receiver, ssid)
@@ -196,7 +266,7 @@ object SettingsStore {
         set(v) = p().edit().putString(KEY_PAIRING_IDENTITY, v).apply()
 
     /**
-     * 成功配对过（AirPlay 会话曾经激活）的车机记录，元素格式 `MAC|名称|时间戳`。
+     * 成功配对过的车机记录：`MAC|名称|时间戳`，无真实名称时使用 `MAC|协议兜底名|档案ID|时间戳`。
      *
      * 用途：设置页「目标车机」的已配对设备列表里给这些车机打「已配对」标记——
      * 蓝牙已配对 ≠ CarPlay 配对成功过（后者才需要本机保存的 AirPlay 身份）。
@@ -207,13 +277,18 @@ object SettingsStore {
         private set(v) = p().edit().putStringSet(KEY_PAIRED_CARS, v).apply()
 
     /** 记录一台"配对成功过"的车机（同 MAC 覆盖，保留最近 12 台）。 */
-    @Synchronized fun markCarPaired(mac: String, name: String) {
+    @Synchronized fun markCarPaired(mac: String, name: String, fallbackProfileId: String? = null) {
         val m = mac.trim().uppercase()
         if (m.isEmpty() || !m.contains(':')) return
-        val safeName = name.replace('|', '/').ifBlank { "车机" }.take(48)
+        val history = pairedCars
+        val priorDeviceName = if (fallbackProfileId == null) null else history
+            .firstOrNull { it.substringBefore('|').equals(m, ignoreCase = true) }
+            ?.let(PairedReceiver::fromRecord)?.deviceName
+        val safeName = (priorDeviceName ?: name).replace('|', '/').ifBlank { "车机" }.take(48)
+        val profileField = fallbackProfileId?.takeIf { priorDeviceName == null }?.let { "|$it" }.orEmpty()
         val now = System.currentTimeMillis()
-        val kept = pairedCars.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
-        pairedCars = (kept + "$m|$safeName|$now")
+        val kept = history.filterNot { it.substringBefore('|').equals(m, ignoreCase = true) }
+        pairedCars = (kept + "$m|$safeName$profileField|$now")
             .sortedByDescending { it.substringAfterLast('|').toLongOrNull() ?: 0L }
             .take(12)
             .toSet()
@@ -274,7 +349,8 @@ object SettingsStore {
             .remove(KEY_LAST_AIRPLAY_ENDPOINT).remove("known_car_networks")
         p().all.keys.filter {
             it.startsWith("${KEY_PAIRING_IDENTITY}_bt_") || it.startsWith(KEY_BMW_ID85_PHONE_IDENTITY) ||
-                it.startsWith("toyota_library_route.")
+                it.startsWith("toyota_library_route.") ||
+                it.startsWith(KEY_COMPATIBILITY_CAFF)
         }.forEach { editor.remove(it) }
         editor.apply()
     }
@@ -288,6 +364,7 @@ object SettingsStore {
             .putStringSet("known_car_networks", io.github.q1029436821.dexcar.session.PairingResetRecords.networks(knownCarNetworks, mac))
             .remove("${KEY_PAIRING_IDENTITY}_$key")
             .remove(KEY_BMW_ID85_PHONE_IDENTITY + key)
+            .remove(KEY_COMPATIBILITY_CAFF + key)
             .remove("${KEY_BMW_ID85_PHONE_IDENTITY}$key.evidence")
             .remove("toyota_library_route.$key")
             .apply()
@@ -394,7 +471,7 @@ object SettingsStore {
         }
 
     var videoFps: Int
-        get() = p().getInt(KEY_FPS, 60)
+        get() = p().getInt(KEY_FPS, VideoEncodingPlan.DEFAULT_FPS)
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     /**
@@ -432,6 +509,19 @@ object SettingsStore {
     val dexMode: Boolean get() = carSource == "dex"
     val carLifeMode: Boolean get() = io.github.q1029436821.dexcar.session.CarLifeSourcePolicy.isGateway(carSource)
 
+    var carRingtone: Boolean
+        get() = p().getBoolean("car_ringtone", true)
+        set(value) = p().edit().putBoolean("car_ringtone", value).apply()
+
+    // Existing CarWith/Car+ users keep automatic map output. System CarLife+ is opt-in.
+    var carWithInstrumentMap: Boolean
+        get() = p().getBoolean("carwith_instrument_map", true)
+        set(value) = p().edit().putBoolean("carwith_instrument_map", value).apply()
+
+    var systemCarLifeInstrumentMap: Boolean
+        get() = p().getBoolean("system_carlife_instrument_map", false)
+        set(value) = p().edit().putBoolean("system_carlife_instrument_map", value).apply()
+
     var systemCarLifeCallAudio: Boolean
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()
@@ -449,7 +539,7 @@ object SettingsStore {
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean
-        get() = p().getBoolean("independent_navigation_audio", true)
+        get() = p().getBoolean("independent_navigation_audio", false)
         set(value) = p().edit().putBoolean("independent_navigation_audio", value).apply()
 
     /** 车机 /info 声明 keepAliveSendStatsAsBody 时置 true（屏幕 keepAlive 带统计体）。 */

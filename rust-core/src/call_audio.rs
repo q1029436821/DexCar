@@ -9,6 +9,22 @@ use crate::call_aac_eld::{self, CallAacEld};
 const TYPE: i64 = 100;
 const TELEPHONY: &str = "telephony";
 
+#[derive(Clone, Copy)]
+pub(crate) struct CallTrace {
+    rtsp: u64,
+    token: i64,
+    offer: i64,
+}
+
+impl CallTrace {
+    pub(crate) fn new(rtsp: u64, token: i64, offer: i64) -> Self { Self { rtsp, token, offer } }
+
+    pub(crate) fn log(self, detail: std::fmt::Arguments<'_>) {
+        crate::emit_log(&format!("CALL-STATE: RTSP#{} token={} offer={} monoNs={} {detail}",
+            self.rtsp, self.token, self.offer, crate::timing::monotonic_nanos()));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Codec { Pcm, Opus, AacEld }
 
@@ -30,7 +46,7 @@ impl Format {
 }
 
 pub(crate) fn formats(info: &Value) -> impl Iterator<Item = Format> + '_ {
-    let rows = info.get("audioFormats").and_then(Value::as_array).into_iter().flatten();
+    let rows = crate::audio_formats::rows(info, TYPE, TELEPHONY);
     // Keep the established PCM/Opus priority when a receiver also supports ELD.
     use Codec::{AacEld, Opus, Pcm};
     [(24_000, 1, 6, Pcm), (16_000, 1, 4, Pcm), (48_000, 2, 15, Pcm),
@@ -38,12 +54,10 @@ pub(crate) fn formats(info: &Value) -> impl Iterator<Item = Format> + '_ {
         (24_000, 1, 27, AacEld), (16_000, 1, 26, AacEld)]
         .into_iter().filter_map(move |(rate, channels, bit, codec)| {
             let mask = 1 << bit;
-            rows.clone().any(|row| {
-                row.get("type").and_then(Value::as_int) == Some(TYPE)
-                    && row.get("audioType").and_then(Value::as_str) == Some(TELEPHONY)
-                    && ["audioInputFormats", "audioOutputFormats"].iter().all(|key| {
-                        row.get(key).and_then(Value::as_int).is_some_and(|value| value >= 0 && value & mask != 0)
-                    })
+            rows.clone().any(|(_, row)| {
+                ["audioInputFormats", "audioOutputFormats"].iter().all(|key| {
+                    row.get(key).and_then(Value::as_int).is_some_and(|value| value >= 0 && value & mask != 0)
+                })
             }).then_some(Format { rate, channels, mask, codec })
         })
 }
@@ -218,7 +232,11 @@ fn setup(format: Format, id: i64, data: u16, shape: SetupFields, info: &Value) -
 
 fn setup_response(reply: &RtspMessage) -> Result<Value, String> {
     crate::resource_trace::validate_ack("TELEPHONY_SETUP", reply)?;
-    bplist::parse(&reply.body).map_err(|_| "invalid telephony SETUP plist".into())
+    bplist::parse_rtsp(&reply.body).map_err(|_| "invalid telephony SETUP plist".into())
+}
+
+pub(crate) async fn close(control: &crate::rtsp::RtspChannel, id: i64) -> Result<(), String> {
+    mic_probe::close_audio(control, TYPE, id, TELEPHONY).await
 }
 
 fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), String> {
@@ -234,19 +252,16 @@ fn accept(format: Format, id: i64, row: &Value) -> Result<(u16, Option<u16>), St
         || row.get("input").is_some_and(|v| v.as_bool() != Some(true)) {
         return Err("telephony SETUP response disagrees with the requested stream".into());
     }
-    let port = |key| row.get(key).and_then(Value::as_int).and_then(|n| u16::try_from(n).ok());
-    let data = port("dataPort").filter(|p| *p != 0).ok_or("telephony SETUP missing receiver dataPort")?;
-    let control = if row.get("controlPort").is_some() {
-        Some(port("controlPort").ok_or("telephony SETUP invalid controlPort")?).filter(|p| *p != 0)
-    } else { None };
+    let data = row.get("dataPort").and_then(crate::airplay::valid_port).ok_or("telephony SETUP missing receiver dataPort")?;
+    let control = crate::airplay::optional_control_port(row).map_err(|error| format!("telephony {error}"))?;
     Ok((data, control))
 }
 
 pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStream, prepared: Vec<PreparedFormat>,
     loss_generation: u64, stop: impl std::future::Future<Output = ()>, allocated: &mut Option<i64>,
-    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, diagnostics: (i64, i64),
+    pending: &AtomicBool, announced: &mut bool, outcome: &mut OfferResult, trace: CallTrace,
 ) -> Result<(), String> {
-    let (token, offer) = diagnostics;
+    let CallTrace { token, offer, .. } = trace;
     let mut ownership = session.control.buffered_ownership.subscribe();
     let valid = |state: &crate::buffered_ownership::Ownership| state.owned && state.losses == loss_generation;
     if !valid(&ownership.borrow()) {
@@ -281,8 +296,14 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         *allocated = Some(id);
         pending.store(true, Ordering::Release);
         let body = setup(format, id, data_port, setup_fields, &session.info);
-        let reply = session.control.request("SETUP", &uri, &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await?;
-        if matches!(reply.status(), 400 | 451 | 461) {
+        trace.log(format_args!("phase=telephony_setup request stream={id} codec={:?} rate={}", format.codec, format.rate));
+        let reply = session.control.request("SETUP", &uri, &body, "application/x-apple-binary-plist", &[], Duration::from_secs(3)).await;
+        match &reply {
+            Ok(reply) => trace.log(format_args!("phase=telephony_setup stream={id} cseq={:?} rtspStatus={}", reply.cseq(), reply.status())),
+            Err(_) => trace.log(format_args!("phase=telephony_setup stream={id} ack=unconfirmed")),
+        }
+        let reply = reply?;
+        if matches!(reply.status(), 400 | 451 | 461) && crate::aux_setup::format_rejected(&reply) {
             // These transport rejections leave the shared slot free. Unknown replies still require TEARDOWN.
             *allocated = None;
             pending.store(false, Ordering::Release);
@@ -305,7 +326,10 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             continue;
         }
         let root = setup_response(&reply)?;
-        let conflicting_id = root.get("streams").and_then(Value::as_array).into_iter().flatten()
+        let selected = crate::screen_session::setup_stream::select_audio(&root, TYPE, id, false);
+        // Only a unique echo of this call's ID lets us ignore sibling media streams.
+        let confirmed = selected.as_ref().is_ok_and(|row| row.get("streamConnectionID").and_then(Value::as_int) == Some(id));
+        let conflicting_id = !confirmed && root.get("streams").and_then(Value::as_array).into_iter().flatten()
             .filter(|row| row.get("type").and_then(Value::as_int) == Some(TYPE))
             .filter_map(|row| row.get("streamConnectionID").and_then(Value::as_int))
             .any(|other| other != id);
@@ -315,7 +339,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
             session.control.close();
             return Err("telephony SETUP stream ID mismatch".into());
         }
-        let row = crate::screen_session::setup_stream::select(&root, TYPE, false)?;
+        let row = selected?;
         let (data, sync) = accept(format, id, row)?;
         break (id, data, sync);
     };
@@ -340,6 +364,12 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         } else { None };
         bound.or_else(|| session.factory.open_udp(host, port))
     } else { None };
+    let rtsp = session.control.trace_id();
+    crate::traffic_qos::configure_audio(&microphone, "call_input_rtp", true, rtsp, id);
+    crate::traffic_qos::configure_audio(&socket, "call_output_rtp", true, rtsp, id);
+    if let Some(socket) = &sync {
+        crate::traffic_qos::configure_audio(socket, "call_rtcp", true, rtsp, id);
+    }
     let output_key = crate::airplay::stream_key(&session.shared, id as u64);
     let mut speaker = AudioOut::new_call_pcm(socket, sync, output_key, format.rate);
     let mut report_socket = speaker.call_report_socket();
@@ -363,7 +393,7 @@ pub(crate) async fn run(session: &Session, phone_rate: u32, mut local: UnixStrea
         }
     }
     *announced = true; // An ACK can be lost after the receiver applied the state.
-    if !session.resource.set_phone_call(true).await {
+    if !session.resource.set_phone_call(true, trace).await {
         if !valid(&ownership.borrow()) { *outcome = OfferResult::SameRate; }
         return Err("phoneCall app state rejected".into());
     }
@@ -821,6 +851,7 @@ impl<'a, C> MicrophoneInput<'a, C> {
                     self.port = None;
                     self.stats.reset_sequence();
                     if let Some(eld) = &mut self.eld { eld.reset(); }
+                    if let Some(opus) = &mut self.opus { opus.reset(); }
                     return Ok(None);
                 }
                 _ = wait_for(poll_at) => {
@@ -847,7 +878,9 @@ impl<'a, C> MicrophoneInput<'a, C> {
                 continue;
             }
             let pcm = if let Some(opus) = &mut self.opus {
-                opus.decode(&payload).map(|samples| samples.iter().copied().flat_map(i16::to_le_bytes).collect())
+                let seq = u16::from_be_bytes([self.wire[2], self.wire[3]]);
+                let timestamp = u32::from_be_bytes(self.wire[4..8].try_into().unwrap());
+                opus.decode_rtp(&payload, seq, timestamp)
             } else {
                 mono_pcm(&payload, self.channels)
             };
@@ -913,6 +946,8 @@ impl MonoResampler {
 struct CallOpusDecoder {
     decoder: *mut audiopus_sys::OpusDecoder,
     pcm: Vec<i16>,
+    rate: u32,
+    previous: Option<(u16, u32, u32)>,
 }
 
 // Tokio can migrate the task, but only the uplink future ever accesses the decoder.
@@ -923,7 +958,38 @@ impl CallOpusDecoder {
         let mut error = 0;
         let decoder = unsafe { audiopus_sys::opus_decoder_create(rate as i32, 1, &mut error) };
         if decoder.is_null() || error != 0 { return Err(format!("call Opus decoder status={error}")); }
-        Ok(Self { decoder, pcm: vec![0; rate as usize * 120 / 1000] })
+        Ok(Self { decoder, pcm: vec![0; rate as usize * 120 / 1000], rate, previous: None })
+    }
+
+    fn reset(&mut self) {
+        self.previous = None;
+        unsafe { audiopus_sys::opus_decoder_ctl(self.decoder, audiopus_sys::OPUS_RESET_STATE); }
+    }
+
+    fn decode_rtp(&mut self, payload: &[u8], seq: u16, timestamp: u32) -> Option<Vec<u8>> {
+        if payload.is_empty() || payload.len() > 4096 { return None; }
+        let frames = unsafe { audiopus_sys::opus_packet_get_nb_samples(payload.as_ptr(),
+            payload.len() as i32, self.rate as i32) };
+        let frames = u32::try_from(frames).ok().filter(|&frames| frames > 0)?;
+        let mut pcm = Vec::new();
+        if let Some((previous_seq, previous_ts, previous_frames)) = self.previous {
+            let step = seq.wrapping_sub(previous_seq);
+            let elapsed = timestamp.wrapping_sub(previous_ts);
+            if step == 2 && elapsed == 2 * previous_frames && previous_frames == self.rate / 50 &&
+                frames == previous_frames {
+                let count = unsafe { audiopus_sys::opus_decode(self.decoder, std::ptr::null(), 0,
+                    self.pcm.as_mut_ptr(), previous_frames as i32, 0) };
+                if count == previous_frames as i32 {
+                    pcm.extend(self.pcm[..count as usize].iter().copied().flat_map(i16::to_le_bytes));
+                }
+            } else if step != 1 || elapsed != previous_frames {
+                self.reset();
+            }
+        }
+        let Some(decoded) = self.decode(payload) else { self.reset(); return None; };
+        pcm.extend(decoded.iter().copied().flat_map(i16::to_le_bytes));
+        self.previous = Some((seq, timestamp, frames));
+        Some(pcm)
     }
 
     fn decode(&mut self, payload: &[u8]) -> Option<&[i16]> {
@@ -936,6 +1002,18 @@ impl CallOpusDecoder {
 
 impl Drop for CallOpusDecoder {
     fn drop(&mut self) { unsafe { audiopus_sys::opus_decoder_destroy(self.decoder); } }
+}
+
+#[test]
+fn opus_uplink_conceals_one_consistent_gap_and_restarts_after_discontinuity() {
+    let mut encoder = crate::opus_encode::OpusEncoder::new_call(16_000, 320).unwrap();
+    let payload = encoder.encode_mono_packet(&[600; 320]).unwrap();
+    let mut decoder = CallOpusDecoder::new(16_000).unwrap();
+    assert_eq!(decoder.decode_rtp(&payload, u16::MAX, u32::MAX - 319).unwrap().len(), 640);
+    assert_eq!(decoder.decode_rtp(&payload, 1, 320).unwrap().len(), 1280);
+    assert_eq!(decoder.decode_rtp(&payload, 8, 2560).unwrap().len(), 640);
+    decoder.reset();
+    assert_eq!(decoder.decode_rtp(&payload, 10, 3200).unwrap().len(), 640);
 }
 
 fn mono_pcm(payload: &[u8], channels: usize) -> Option<Vec<u8>> {
@@ -1111,6 +1189,17 @@ mod tests {
         let mut state = libc::pollfd { fd: shell.as_raw_fd(), events: 0, revents: 0 };
         assert_eq!(unsafe { libc::poll(&mut state, 1, 0) }, 1);
         assert_ne!(state.revents & libc::POLLHUP, 0);
+    }
+
+    #[test]
+    fn setup_port_telephony_keeps_optional_control_and_strict_id() {
+        let format = Format { rate: 16_000, channels: 1, mask: 1 << 4, codec: Codec::Pcm };
+        let row = |id, data, control| Value::dict(vec![("streamConnectionID", id), ("dataPort", data), ("controlPort", control)]);
+        assert_eq!(accept(format, 1, &row(Value::int(1), Value::real(7001.0), Value::str("7002"))), Ok((7001, Some(7002))));
+        assert_eq!(accept(format, 1, &row(Value::int(1), Value::str("7001"), Value::int(0))), Ok((7001, None)));
+        assert!(accept(format, 1, &row(Value::str("1"), Value::int(7001), Value::int(0))).is_err());
+        assert!(accept(format, 1, &row(Value::int(1), Value::str("0"), Value::int(0))).is_err());
+        assert!(accept(format, 1, &row(Value::int(1), Value::int(7001), Value::real(7002.5))).is_err());
     }
 
     #[test]

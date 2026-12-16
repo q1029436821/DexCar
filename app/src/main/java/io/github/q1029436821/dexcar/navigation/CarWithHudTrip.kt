@@ -1,10 +1,19 @@
 package io.github.q1029436821.dexcar.navigation
 
+internal const val CAR_PLUS_EARLY_MS = 1_000L
+
 /** Joins real Link trip metadata to the current CarLife turn; never invents trip totals. */
 internal class CarWithHudTrip {
     private class Match(val source: NavigationCue, val sourceAt: Long, val linkRoute: Long,
-                        val binding: Long?, val linkDistance: Long?)
+                        val binding: Long?, val linkDistance: Long, val confirmedAt: Long,
+                        var lastRemainingMeters: Long)
     private var matched: Match? = null
+    val confirmedAt: Long get() = matched?.confirmedAt ?: Long.MIN_VALUE
+
+    private companion object {
+        const val JUNCTION_SAMPLE_MAX_AGE_MS = 5_000L
+        const val ROUTE_MATCH_MAX_AGE_MS = 30_000L
+    }
 
     fun clear() { matched = null }
 
@@ -20,30 +29,51 @@ internal class CarWithHudTrip {
     }
 
     fun enrich(source: NavigationCue, sourceAt: Long, routeStartedAt: Long,
-        link: NavigationCue?, linkAt: Long?, now: Long, linkBinding: Long? = null): NavigationCue {
+        link: NavigationCue?, linkAt: Long?, now: Long, linkBinding: Long? = null,
+        allowRouteContinuity: Boolean = false, canMatchJunction: Boolean = true, carPlus: Boolean = false): NavigationCue {
         val sourceRoute = source.routeGeneration
         val linkRoute = link?.routeGeneration
+        val linkDistance = link?.distanceMeters
+        val remaining = link?.remainingDistanceMeters
+        if (source.state != 1 || sourceRoute == null || source.maneuver == null || linkRoute == null ||
+            link.state != 1 || linkAt == null || now - linkAt !in 0..JUNCTION_SAMPLE_MAX_AGE_MS ||
+            linkAt < routeStartedAt && !(carPlus && linkBinding != null && routeStartedAt - linkBinding in 0..CAR_PLUS_EARLY_MS) ||
+            linkDistance == null || remaining == null || remaining !in linkDistance..0xffff_ffffL ||
+            link.estimatedArrivalEpochSeconds?.let { it > 0 } != true) {
+            clear()
+            return source
+        }
+
         val previous = matched
         val sameRoute = previous != null && previous.source.routeGeneration == sourceRoute &&
             previous.linkRoute == linkRoute && previous.binding == linkBinding
         // CarWith only emits changes. A fresh Link repeat while stopped can
         // reaffirm exactly the distance pair we already observed together.
         val repeated = sameRoute && previous.sourceAt == sourceAt &&
-            previous.source == source && previous.linkDistance == link?.distanceMeters
-        val matchingTurn = source.state == 1 && link?.state == 1 && source.maneuver != null &&
-            source.maneuver == link.maneuver && source.nextRoad.isNotBlank() && source.nextRoad == link.nextRoad &&
-            (repeated || now - sourceAt in 0..5000 &&
-                sameJunctionDistance(source.distanceMeters, sourceAt, link.distanceMeters, linkAt))
-        val fresh = linkAt != null && linkAt >= routeStartedAt && now - linkAt in 0..5000
-        val complete = link?.estimatedArrivalEpochSeconds?.let { it > 0 } == true &&
-            link.remainingDistanceMeters?.let { it in 0..0xffff_ffffL && it >= (link.distanceMeters ?: Long.MAX_VALUE) } == true
-        if (sourceRoute == null || linkRoute == null || !matchingTurn || !fresh || !complete) {
+            previous.source == source && previous.linkDistance == linkDistance
+        val compatible = source.maneuver == link.maneuver || carPlus && link.maneuver == null &&
+            source.distanceMeters?.let { it in 0..0xffff_ffffL && kotlin.math.abs(it - linkDistance) <= 5 } == true
+        val matchingTurn = canMatchJunction && compatible && source.nextRoad.isNotBlank() &&
+            source.nextRoad == link.nextRoad && (repeated || now - sourceAt in 0..JUNCTION_SAMPLE_MAX_AGE_MS &&
+                sameJunctionDistance(source.distanceMeters, sourceAt, linkDistance, linkAt))
+        if (matchingTurn) {
+            matched = Match(source, sourceAt, linkRoute, linkBinding, linkDistance, maxOf(sourceAt, linkAt), remaining)
+        } else if (allowRouteContinuity && sameRoute && linkBinding != null &&
+            now - previous.confirmedAt in 0..ROUTE_MATCH_MAX_AGE_MS &&
+            source.distanceMeters?.let { remaining in it..previous.lastRemainingMeters } == true) {
+            // Both streams still identify the matched route. Link contributes only fresh trip-wide fields.
+            previous.lastRemainingMeters = remaining
+        } else {
             clear()
             return source
         }
-        if (!repeated) matched = Match(source, sourceAt, linkRoute, linkBinding, link!!.distanceMeters)
-        return source.copy(estimatedArrivalEpochSeconds = link!!.estimatedArrivalEpochSeconds,
-            remainingDistanceMeters = link.remainingDistanceMeters, remainingTimeSeconds = link.remainingTimeSeconds,
-            currentRoad = link.currentRoad)
+        return source.copy(estimatedArrivalEpochSeconds = link.estimatedArrivalEpochSeconds,
+            remainingDistanceMeters = remaining, remainingTimeSeconds = link.remainingTimeSeconds,
+            currentRoad = if (matchingTurn) link.currentRoad else source.currentRoad,
+            hudSignal = link.hudSignal?.takeIf { matchingTurn && it.observedAt >= routeStartedAt },
+            lanes = if (carPlus && matchingTurn) link.lanes else source.lanes,
+            upcomingManeuver = link.upcomingManeuver?.takeIf { upcoming ->
+                matchingTurn && source.distanceMeters?.let { it + upcoming.distanceFromPreviousMeters <= remaining } == true
+            })
     }
 }

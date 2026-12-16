@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import io.github.q1029436821.dexcar.core.PipelineDiagnostics
 import io.github.q1029436821.dexcar.core.RustCoreBridge
 import io.github.q1029436821.dexcar.session.DexCarRepo
+import io.github.q1029436821.dexcar.core.MainScreenFirstFrame
 import io.github.q1029436821.dexcar.settings.HardwareVideoSupport
 import io.github.q1029436821.dexcar.settings.SettingsStore
 import io.github.q1029436821.dexcar.settings.VideoEncodingPlan
@@ -30,26 +31,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.roundToInt
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * P1：把自绘首页（[CarHomeActivity]）放到一块 1920×720 的副屏上，并用编码器采集推给车机。
- *
- * 与 S3 的差异：
- *  - 画面不是 `Presentation`，而是 **shell 启动的 Activity**（Compose 生命周期正常，
- *    和 P2 的 D2 托管同一套路径）；
- *  - 触摸不再走注入：Rust HID → [RustCoreBridge.TouchListener] → 直接 dispatch 给 D1 的 View 树。
- *
- * 依赖 P0 已提交的 spike 基础件（SpikeCaster 的编码器 / SpikeShell 建屏 / SpikeDisplay 启动）。
+ * The self-rendered home uses the isolated shell display or an app-owned private display.
+ * Home touch events go directly to its views. The separate map display continues to use shell input.
  */
 object CarUiCaster {
 
@@ -65,14 +61,21 @@ object CarUiCaster {
     @Volatile private var touchListener: CastTouchListener? = null
 
     private var caster: SpikeCaster? = null
-    private var encoderTargetFps = 0
     @Volatile private var displayId = -1
+    private var shellHomeDisplayId = -1
+    @Volatile private var privateHome: CarHomePresentation? = null
+    private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
-    private var dexWallpaper: DexWallpaperCompositor? = null
-    @Volatile private var dexActive = false
     private var cpuLock: PowerManager.WakeLock? = null
+    @Volatile private var dexWallpaper: DexWallpaperCompositor? = null
+    @Volatile private var dexActive = false
     private var wakeRenewJob: kotlinx.coroutines.Job? = null
     private val wakeLockGuard = Any()
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
+    @Volatile private var independentPageChanged: (() -> Unit)? = null
+    private val yadeaTouchGesture = CarTouchGesture()
+    @Volatile private var independentAudioSink: ((ShortArray, Int, Int) -> Unit)? = null
 
     @Volatile
     var running: Boolean = false
@@ -81,24 +84,66 @@ object CarUiCaster {
         private set
 
     val currentDisplayId: Int get() = displayId
+    internal val isYadeaSource: Boolean get() = independentFrameSink != null
 
     private val lifecycle = SessionResourceLifecycle()
     private enum class RecoveryResult { SKIPPED, FAILED, REBUILT }
     private data class ActivitySample(
-        val displayId: Int, val sampledForMs: Long, val state: String,
-        val map: MapPreview.ProjectionDisplay?, val mapState: String?,
+        val displayId: Int, val sampledForMs: Long, val uptime: Long, val state: String,
+        val map: MapPreview.ProjectionDisplay?, val mapState: String?, val details: Boolean,
+        val output: MapPreview.ProjectionOutput?, val screenCycle: Long,
     )
+    private data class MapWindow(val output: MapPreview.ProjectionOutput, val screenCycle: Long, val sample: MapLockRecovery.Sample)
+    private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
-    @Volatile private var appCtx: Context? = null
-
-    suspend fun start(context: Context, current: () -> Boolean = { true }): String {
+    suspend fun start(context: Context, attempt: Long = 0, current: () -> Boolean = { true }): String {
         appCtx = context.applicationContext
         val ticket = lifecycle.ticket()
         return lifecycle.start(ticket, current, { stopLocked() }) {
-            startLocked(context.applicationContext, ticket) { lifecycle.isCurrent(ticket) && current() }
+            startLocked(context.applicationContext, ticket, attempt) { lifecycle.isCurrent(ticket) && current() }
         } ?: "会话已停止，取消界面启动"
     }
+
+    suspend fun startForYadea(
+        context: Context,
+        onVideo: (ByteArray, Long, Int) -> Unit,
+        onAudio: (ShortArray, Int, Int) -> Unit,
+        onPageChanged: () -> Unit,
+    ): String {
+        independentPageChanged = onPageChanged
+        independentFrameSink = onVideo
+        independentAudioSink = onAudio
+        val result = start(context) { io.github.q1029436821.dexcar.session.DexCarRepo.yadeaSourceOwned }
+        if (!running) {
+            independentFrameSink = null
+            independentAudioSink = null
+            independentPageChanged = null
+        }
+        return result
+    }
+
+    suspend fun stopForYadea() {
+        val retired = lifecycle.retire()
+        lifecycle.stop(retired) {
+            stopLocked()
+            MapPreview.release()
+        }
+        independentFrameSink = null
+        independentAudioSink = null
+        independentPageChanged = null
+        main.post { yadeaTouchGesture.cancelIfRetired() }
+    }
+
+    internal fun yadeaVideoPageChanged() {
+        independentPageChanged?.invoke()
+    }
+
+    internal fun offerYadeaVideo(data: ByteArray, ptsUs: Long, codec: io.github.q1029436821.dexcar.settings.VideoCodec) {
+        independentFrameSink?.invoke(data, ptsUs, codec.wireId)
+    }
+
+    internal fun yadeaCanvasSize(): Pair<Int, Int> = width to height
 
     /** Observe and recover the source owned by this engine. The native screen gate still controls video. */
     suspend fun monitor(context: Context, attempt: Long, engine: Long, current: () -> Boolean,
@@ -108,14 +153,22 @@ object CarUiCaster {
         fun active() = lifecycle.isCurrent(ticket) && current()
         suspend fun stopForRecovery(keepAudio: Boolean = false) {
             if (active()) onVideoStatus(null, false)
-            stopLocked(keepAudio)
+            stopLocked(keepAudio, preserveAudioRecovery = true)
         }
         val power = app.getSystemService(PowerManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
         val displays = app.getSystemService(DisplayManager::class.java)
         val events = Channel<Pair<String, Long>>(Channel.BUFFERED)
+        fun recordScreenChange(): Long {
+            val cycle = MapController.advanceScreenCycle()
+            cancelRetiredHomeTouches()
+            MapController.cancelRetiredFullscreenTouch()
+            return cycle
+        }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                if (!active()) return
+                recordScreenChange()
                 events.trySend(intent.action.orEmpty() to SystemClock.elapsedRealtime())
             }
         }
@@ -145,6 +198,8 @@ object CarUiCaster {
             "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} " +
                 "uptimeMs=${SystemClock.uptimeMillis()} $message")
         val activitySamples = Channel<ActivitySample>(Channel.CONFLATED)
+        val mapWindow = AtomicReference<MapWindow?>()
+        val homeWindow = AtomicReference<HomeWindow?>()
         // The shell dump can outlive cancellation briefly. Keep its wait out of
         // the session monitor's child jobs so it cannot delay reconnect cleanup.
         val activityDiagnostics = scope.launch {
@@ -156,7 +211,7 @@ object CarUiCaster {
                     val map = sample.map?.takeIf { it === MapPreview.diagnosticDisplay() } ?: return
                     log("event=$event displayRole=map displayId=${map.id} sampledForMs=${sample.sampledForMs} ${sample.mapState} ${describe(map.id)}")
                 }
-                if (sample.map != null || SettingsStore.debugLogEnabled) {
+                if (sample.details && SettingsStore.debugLogEnabled) {
                     val configuration = SpikeShell.status()
                     if (!currentDisplay()) continue
                     log("event=display_configuration sampledForMs=${sample.sampledForMs} $configuration")
@@ -164,6 +219,22 @@ object CarUiCaster {
                 val windows = ShizukuTools.exec("timeout 2 dumpsys window windows", timeoutMs = 2_500,
                     canStart = ::currentDisplay)
                 if (!currentDisplay()) continue
+                val map = sample.map?.takeIf { it === MapPreview.diagnosticDisplay() }
+                if (windows.ok && sample.screenCycle == MapController.screenCycle) {
+                    val home = ProjectedActivityDiagnostics.visibleWindow(windows.out, sample.displayId)
+                    homeWindow.set(HomeWindow(sample.displayId, sample.screenCycle, home?.isKeyguard == true))
+                    val output = sample.output
+                    if (map != null && output != null && output === MapPreview.currentProjectionOutput()) {
+                        val window = ProjectedActivityDiagnostics.visibleWindow(windows.out, map.id)
+                        val kind = when {
+                            window?.isKeyguard == true -> MapLockRecovery.Window.KEYGUARD
+                            window != null && window.owner == MapPreview.diagnosticMapPackage() -> MapLockRecovery.Window.MAP
+                            else -> MapLockRecovery.Window.OTHER
+                        }
+                        mapWindow.set(MapWindow(output, sample.screenCycle, MapLockRecovery.Sample(sample.uptime, kind)))
+                    }
+                }
+                if (!sample.details) continue
                 logVisibility("window_visibility") { id -> if (windows.ok) ProjectedActivityDiagnostics.describeWindow(windows.out, id)
                     else "topWindow=unknown queryExit=${windows.code}"
                 }
@@ -176,6 +247,19 @@ object CarUiCaster {
             }
         }
         var previousActivityState: String? = null
+        var observedOutput: MapPreview.ProjectionOutput? = null
+        var observedMap: MapPreview.ProjectionDisplay? = null
+        var observedScreenCycle = 0L
+        val lockRecovery = MapLockRecovery(MapController.mapPausedForLock)
+        val homePower = ProjectionPowerRecovery()
+        val mapPower = ProjectionPowerRecovery()
+        val unlockRecovery = MapUnlockRecovery()
+        var retryRequest = MapController.mapUnlockRetryRequest
+        fun phoneUnlocked() = keyguard?.isKeyguardLocked == false && !keyguard.isDeviceLocked
+        var nextMapWindowProbe = 0L
+        var lockProbeUntil = 0L
+        var previousKeyguard = false
+        var previousUnlocked: Boolean? = null
         var lastLockState: String? = null
         var lastMapMode: MapPresentation? = null
         var followUpFrameAt = 0L
@@ -193,10 +277,12 @@ object CarUiCaster {
         }
         fun mapMode(map: MapPreview.ProjectionDisplay) =
             if (MapController.fullscreenDisplayId == map.id) MapPresentation.FULLSCREEN else MapPresentation.CARD
+        fun mapFrameTime(mode: MapPresentation) = if (mode == MapPresentation.FULLSCREEN)
+            MapController.lastFullscreenFrameAtMs else MapPreview.lastCardFrameAtMs()
         fun logMapFrame(map: MapPreview.ProjectionDisplay, reason: String, lockState: String) {
             if (map !== MapPreview.diagnosticDisplay()) return
             val mode = mapMode(map)
-            val lastFrame = if (mode == MapPresentation.FULLSCREEN) MapController.lastFullscreenFrameAtMs else MapPreview.lastCardFrameAtMs()
+            val lastFrame = mapFrameTime(mode)
             val age = lastFrame?.let { (SystemClock.uptimeMillis() - it).coerceAtLeast(0) }
             log("event=map_frame displayId=${map.id} reason=$reason mode=$mode " +
                 "$lockState surfaceFrameAgeMs=${age ?: "unknown"}")
@@ -215,7 +301,7 @@ object CarUiCaster {
                     }
                     recovery = null
                 }
-                val mainAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+                val mainAlive = ShizukuTools.isReady
                 val userService = SpikeShell.userServiceBinder
                 val id = displayId
                 val display = displays?.getDisplay(id)
@@ -234,7 +320,9 @@ object CarUiCaster {
                     false -> "receiver"
                     null -> "unknown"
                 }
-                val lockState = "interactive=${power?.isInteractive} locked=${keyguard?.isDeviceLocked} keyguard=${keyguard?.isKeyguardLocked}"
+                val keyguardShowing = keyguard?.isKeyguardLocked == true
+                val interactive = power?.isInteractive
+                val lockState = "interactive=$interactive locked=${keyguard?.isDeviceLocked} keyguard=$keyguardShowing"
                 val state = "$lockState shizukuMain=$mainAlive shizukuUser=${userService != null} " +
                     "displayId=$id $homeState screenOwner=$screenOwner video=${pipeline.videoStream}"
                 if (event != null || state != previous) {
@@ -242,15 +330,121 @@ object CarUiCaster {
                     previous = state
                 }
                 val activityState = "$lockState $homeState"
-                val map = if (SettingsStore.debugLogEnabled) MapPreview.diagnosticDisplay() else null
+                val map = MapPreview.diagnosticDisplay()
+                val output = MapPreview.currentProjectionOutput()
+                output?.cardFirstFrame?.let { probe ->
+                    if (active() && output === MapPreview.currentProjectionOutput()) probe.timeout(SystemClock.uptimeMillis())
+                }
                 val mode = map?.let(::mapMode)
                 val mapState = map?.let { "$lockState mode=$mode ${displayState(it.id, displays?.getDisplay(it.id))}" }
                 val activityKey = "$id $mainAlive $activityState map=${map?.id} $mapState"
-                if (activityKey != previousActivityState) {
-                    previousActivityState = activityKey
-                    if (mainAlive && id > 0) activitySamples.trySend(ActivitySample(id, now, activityState, map, mapState))
+                val uptime = SystemClock.uptimeMillis()
+                if (!active()) break
+                val unlocked = phoneUnlocked()
+                var observedCycle = MapController.screenCycle
+                if (previousUnlocked?.let { it != unlocked } == true && observedCycle == observedScreenCycle) {
+                    observedCycle = recordScreenChange()
                 }
-                if (lockState != lastLockState || mode != lastMapMode) {
+                previousUnlocked = unlocked
+                val screenCycleChanged = observedCycle != observedScreenCycle
+                val outputChanged = output !== observedOutput || screenCycleChanged
+                if (outputChanged || map !== observedMap) {
+                    lockRecovery.invalidateEvidence(sameDisplayAndCycle = !screenCycleChanged && map === observedMap)
+                    observedMap = map
+                    observedOutput = output
+                    observedScreenCycle = observedCycle
+                    nextMapWindowProbe = 0L
+                    if (keyguardShowing) lockProbeUntil = uptime + 3_000
+                }
+                if (keyguardShowing != previousKeyguard) {
+                    if (keyguardShowing) lockProbeUntil = uptime + 3_000
+                    nextMapWindowProbe = 0L
+                    previousKeyguard = keyguardShowing
+                }
+                MapController.updateMapPhoneLock(!unlocked, screenCycleChanged)
+                // Try the actual attached outputs before latching the lock fallback. Never power
+                // a parked display, private Presentation, or a different UserService's display.
+                if ((keyguardShowing || interactive == false) && running && mainAlive && userService != null &&
+                    displayService === userService && displays != null && recovery == null) {
+                    fun stillCurrent() = active() && running && displayId == id && displayService === userService &&
+                        MapController.screenCycle == observedCycle && ShizukuTools.isReady &&
+                        SpikeShell.userServiceBinder === userService &&
+                        (keyguard?.isKeyguardLocked == true || power?.isInteractive == false)
+                    fun requestPower(target: Int) = SpikeShell.restoreProjectionDisplayPower(userService, target)
+                    val homeResult = if (privateHome == null) homePower.restoreIfOff(id, observedCycle,
+                        { display?.state }, { privateHome == null && stillCurrent() }, ::requestPower) else null
+                    val mapResult = if (map != null && output?.display === map) mapPower.restoreIfOff(map.id, observedCycle,
+                        { displays.getDisplay(map.id)?.state },
+                        { MapPreview.currentProjectionOutput() === output && stillCurrent() }, ::requestPower) else null
+                    if (homeResult != null) log("event=projection_power role=home $homeResult")
+                    if (mapResult != null) log("event=projection_power role=map $mapResult")
+                    // Re-sample state and window evidence after a power transition.
+                    if (homeResult != null || mapResult != null || MapController.screenCycle != observedCycle) continue
+                }
+                val mapRecoveryTarget = MapController.recoveryTarget()
+                var readyToRestore = false
+                if (map != null && output != null && output.display === map) {
+                    val displayOn = displays?.getDisplay(map.id)?.let { it.state == Display.STATE_ON }
+                    fun currentWindow() = mapWindow.get()?.takeIf { it.output === output && it.screenCycle == observedCycle }?.sample
+                    fun currentFrame() = mapFrameTime(output.mode)?.takeIf { it >= output.attachedAt }
+                    val window = currentWindow()
+                    val frameAt = currentFrame()
+                    val blocked = lockRecovery.observe(uptime, keyguardShowing, displayOn, frameAt, window,
+                        checkFrameStall = !output.alwaysUnlocked)
+                    readyToRestore = !blocked && MapController.mapPausedForLock
+                    if (blocked != MapController.mapPausedForLock) {
+                        log("event=map_lock_transition displayId=${map.id} paused=$blocked mode=${output.mode} " +
+                            "window=${window?.window} displayOn=$displayOn frameAgeMs=${frameAt?.let { uptime - it }}")
+                        MapController.updateLockFallback(blocked,
+                            current = { active() && displayId == id && MapPreview.diagnosticDisplay() === map },
+                            evidenceCurrent = { output === MapPreview.currentProjectionOutput() &&
+                                MapController.screenCycle == observedCycle && SystemClock.uptimeMillis() - uptime <= 1_000 &&
+                                (blocked || !keyguardShowing ||
+                                    lockRecovery.powerRestored(SystemClock.uptimeMillis(), currentFrame(), currentWindow())) },
+                            locked = { keyguard?.isKeyguardLocked == true },
+                            canRestore = {
+                                MapController.screenCycle == observedCycle && if (!keyguardShowing) phoneUnlocked()
+                                else keyguard?.isKeyguardLocked == true && ShizukuTools.isReady &&
+                                    MapPreview.diagnosticDisplay() === map && displays?.getDisplay(map.id)?.state == Display.STATE_ON &&
+                                    lockRecovery.waitingForPower && currentWindow()?.window == MapLockRecovery.Window.MAP
+                            },
+                            expectedRecovery = mapRecoveryTarget)
+                    }
+                    if (!blocked && !MapController.mapPausedForLock) {
+                        lockRecovery.restored()
+                    }
+                }
+                val requestedRetry = MapController.mapUnlockRetryRequest
+                if (requestedRetry != retryRequest) {
+                    retryRequest = requestedRetry
+                    unlockRecovery.retryNow(uptime)
+                }
+                val action = unlockRecovery.next(uptime, unlocked, MapController.mapPausedForLock,
+                    visible = mapRecoveryTarget != null, ready = readyToRestore, screenCycle = observedCycle, target = mapRecoveryTarget)
+                if (action != null && MapController.recoverMapAfterUnlock(action) {
+                        active() && id > 0 && displayId == id && MapController.screenCycle == observedCycle &&
+                            phoneUnlocked() && MapController.recoveryTarget() == mapRecoveryTarget
+                    }) {
+                    unlockRecovery.finished(action, SystemClock.uptimeMillis())
+                }
+                if (unlocked && mapRecoveryTarget != null &&
+                    output?.surfaceRebind?.isDue(uptime, MapPreview.lastCardFrameAtMs()) == true) {
+                    MapController.rebindRetainedCard(output, mapRecoveryTarget,
+                        sessionCurrent = { active() && displayId == id },
+                        unlocked = { MapController.screenCycle == observedCycle && phoneUnlocked() })
+                }
+                val changed = activityKey != previousActivityState
+                val probeMap = output != null && uptime >= nextMapWindowProbe &&
+                    (outputChanged || keyguardShowing != MapController.mapPausedForLock ||
+                        (lockRecovery.waitingForPower && displays?.getDisplay(output.display.id)?.state == Display.STATE_ON))
+                if (mainAlive && id > 0 && (changed || probeMap)) {
+                    previousActivityState = activityKey
+                    val quickly = MapController.mapLockState.value != MapController.LockState.RETRY &&
+                        (!keyguardShowing || uptime <= lockProbeUntil)
+                    nextMapWindowProbe = uptime + if (quickly) 1_500 else 5_000
+                    activitySamples.trySend(ActivitySample(id, now, uptime, activityState, map, mapState, changed, output, observedCycle))
+                }
+                if (SettingsStore.debugLogEnabled && (lockState != lastLockState || mode != lastMapMode)) {
                     followUpFrameAt = 0L
                     if (lastLockState != null && map != null) {
                         logMapFrame(map, if (lockState != lastLockState) "lock_changed" else "map_mode_changed", lockState)
@@ -258,20 +452,30 @@ object CarUiCaster {
                     }
                     lastLockState = lockState
                     lastMapMode = mode
-                } else if (followUpFrameAt != 0L && now >= followUpFrameAt) {
+                } else if (SettingsStore.debugLogEnabled && followUpFrameAt != 0L && now >= followUpFrameAt) {
                     followUpFrameAt = 0L
                     if (map != null) logMapFrame(map, "follow_up", lockState)
                 }
                 val originalService = displayService
+                val sourcePage = MapController.touchPageStamp()
+                val privateDisplayLost = privateHome?.active == false
+                val homeMissing = displays != null && id > 0 && display == null
+                val privateHomeUnavailable = privateHome != null && (privateDisplayLost || homeMissing)
                 if (recovery == null && originalService != null &&
-                    (originalService !== userService || (displays != null && id > 0 && display == null))) {
+                    (originalService !== userService || (homeMissing && privateHome == null) ||
+                        (privateHomeUnavailable && !sourcePage.map))) {
                     pending = true
                 }
                 val online = videoOnline(pipeline, now)
-                val stalled = watchdog.observe(now, running && recovery == null && online,
+                val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
+                val watchFrames = !MapController.switchingVideoSource &&
+                    !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
+                val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
                     pipeline.sourceUnits, pipeline.writtenFrames)
-                val retryFrame = !running && online && watchdog.shouldRetry(now)
-                if ((pending || stalled || retryFrame) && recovery == null && mainAlive && now >= retryAt) {
+                val retryFrame = !running && online && watchFrames && watchdog.shouldRetry(now)
+                val deferHomeRepair = privateHomeUnavailable && sourcePage.map && originalService === userService && pending
+                if ((pending || stalled || retryFrame) && recovery == null && mainAlive && now >= retryAt &&
+                    !MapController.switchingVideoSource && !deferHomeRepair) {
                     val stalledSource = !pending
                     frameRecovery = stalledSource
                     recovery = async {
@@ -292,18 +496,23 @@ object CarUiCaster {
                                     val latest = DexCarRepo.snapshots.value.pipeline
                                     val checkedAt = SystemClock.elapsedRealtime()
                                     if (running == retryFrame || displayId != id || !videoOnline(latest, checkedAt) ||
+                                        MapController.switchingVideoSource || MapController.touchPageStamp() != sourcePage ||
                                         latest.generation != pipeline.generation ||
                                         latest.rebuilds != pipeline.rebuilds ||
                                         latest.sourceUnits != pipeline.sourceUnits) return@start null
+                                    if (privateHome != null && !keyguardShowing && !sourcePage.map) {
+                                        privateFallbackTicket = ticket
+                                    }
                                     frameRestartStarted = true
                                     log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
                                     stopForRecovery(keepAudio = true)
-                                    startLocked(app, ticket, keepAudio = true, current = ::active)
+                                    startLocked(app, ticket, attempt, keepAudio = true, current = ::active)
                                 }
                             } else {
                                 log("recovery rebuilding source oldDisplayId=$id")
                                 lifecycle.restart(ticket, ::active, { stopForRecovery() }) {
-                                    startLocked(app, ticket, current = ::active)
+                                    if (privateHomeUnavailable) privateFallbackTicket = ticket
+                                    startLocked(app, ticket, attempt, preserveAudioRecovery = true, current = ::active)
                                 }
                             }
                             val rebuilt = result != null && running
@@ -333,7 +542,17 @@ object CarUiCaster {
         }
     }
 
-    private suspend fun startLocked(context: Context, ticket: Long, keepAudio: Boolean = false, current: () -> Boolean): String {
+    private suspend fun startLocked(
+        context: Context,
+        ticket: Long,
+        attempt: Long,
+        keepAudio: Boolean = false,
+        preserveAudioRecovery: Boolean = keepAudio,
+        current: () -> Boolean,
+    ): String {
+        if (!current()) return "会话已停止，取消界面启动"
+        val engineToken = if (independentFrameSink == null) RustCoreBridge.nativeVoiceKeyToken() else 0L
+        if (!current() || (independentFrameSink == null && engineToken == 0L)) return "会话已停止，取消界面启动"
         val desiredCodec = SettingsStore.preferredVideoCodec
         val configuredFps = SettingsStore.videoFps
         val dex = SettingsStore.dexMode
@@ -341,7 +560,6 @@ object CarUiCaster {
         // 其次是用户在设置里显式选择的档位；不再按车型写死 720P/60Hz。
         val dexRefresh = SettingsStore.dexRefresh
         val dexFpsCap = 120
-        // 车机声明了最大帧率就跟随声明；否则按用户设置（自适应/60/30）与上限裁剪。
         val declaredMaxFps = SettingsStore.receiverMaxFps
         val dexFps = (if (dexRefresh >= 120) {
             declaredMaxFps ?: dexFpsCap
@@ -350,30 +568,37 @@ object CarUiCaster {
         val requested = if (dex) {
             val w = SettingsStore.videoWidth.coerceIn(1280, 3840)
             val h = SettingsStore.videoHeight.coerceIn(720, 2160)
-            // 逻辑密度随画布宽度自适应（约 1920 宽对应 420dpi，1280 宽对应 280dpi，
-            // 2560 宽对应 560dpi），保证不同尺寸车机上的文字与控件观感一致。
-            val dpi = (w * 420.0 / 1920).roundToInt().coerceIn(160, 560)
+            // 逻辑密度按短边 720px=160dpi 等比换算（720p=160、1080p=240、1440p=320），
+            // 让虚拟屏始终保持宽屏布局（最短边 ≥600dp），避免应用被识别成手机界面；
+            // 同时统一各小组件的 density 换算，避免字体一大一小。
+            val dpi = DexDisplayDensity.forDisplay(w, h)
             VideoEncodingPlan.fit(w, h, dexFps, maxFps = 120).copy(densityDpi = dpi)
         } else SettingsStore.encodingPlan
         val limited = SettingsStore.receiverMaxFps != null
-        if (running && (caster?.preferredCodec != desiredCodec || encoderTargetFps != requested.fps ||
+        if (running && (caster?.preferredCodec != desiredCodec || videoEncoding?.requested != requested ||
                 caster?.receiverRateLimited != limited)) {
-            DexCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target_fps=${requested.fps}")
-            stopLocked(keepAudio)
+            DexCarRepo.log("CARUI: rebuilding home/map encoders codec=$desiredCodec target=${requested.width}x${requested.height}@${requested.fps}")
+            // The encoder changes, but playback capture and its mix fallback still belong to this session.
+            stopLocked(keepAudio = true)
         }
         if (running) {
-            // A new native engine needs the touch callback and source dimensions again.
-            installTouchListener()
-            if (!keepAudio) CarAudioCapture.start(context)
-            // 引擎重连会新建一个 encoder_size（初始值来自设置，可能是 2560x744）；
-            // 画面尺寸必须重新上报，否则 Rust 触摸坐标按 2560x744 缩放，D1/D2 上点不动。
-            runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-            if (MapController.mapActive) MapController.refreshVideoSize()
+            val home = checkNotNull(caster)
+            val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = true)
+            if (!MapController.rebindVideoEngine(home, engineToken, trace, current)) {
+                return "会话已停止，取消界面启动"
+            }
+            trace?.log("home_reused", "homeDisplay=$displayId mapActive=${MapController.mapActive} canvas=${width}x$height")
+            // A new native engine also needs the touch callback again.
+            if (independentFrameSink == null) {
+                installTouchListener(engineToken)
+                main.post {
+                    if (current() && caster === home && !MapController.mapActive) CarHomeWindow.current?.refreshFrame()
+                }
+            }
+            if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
             scope.launch {
                 kotlinx.coroutines.delay(900)
-                if (!current()) return@launch
-                runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-                if (MapController.mapActive) MapController.refreshVideoSize()
+                MapController.refreshVideoSize(home, engineToken, current)
             }
             return "已经在跑（display=$displayId，已重新上报 ${width}x$height）"
         }
@@ -384,7 +609,6 @@ object CarUiCaster {
         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
             val encodeBitrate = if (dex) {
-                // 705：720P 原生屏 60fps 给 10M、30fps 给 8M；更高分辨率按像素估算。
                 val pixels = candidate.width.toLong() * candidate.height
                 if (pixels <= 1280L * 720L) {
                     if (candidate.fps >= 50) 10_000_000 else 8_000_000
@@ -395,7 +619,8 @@ object CarUiCaster {
             chosenBitrate = encodeBitrate
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = encodeBitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
-                encoderMode = mode)
+                independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
+                encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
             } catch (e: Exception) {
@@ -406,13 +631,14 @@ object CarUiCaster {
             }
             caster = next
             realtimeGuaranteed = support == HardwareVideoSupport.GUARANTEED
-            encoderTargetFps = requested.fps
             plan = candidate
             width = candidate.width
             height = candidate.height
             break
         }
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
+        val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
+        c.traceFirstFrame(trace)
         DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
@@ -426,73 +652,72 @@ object CarUiCaster {
             caster = null
             return "shell 建屏取消（bind=$bind）"
         }
-        if (!dex) {
-            // Reclaim dead encoder displays without destroying the retained navigation task.
-            MapPreview.init(context)
-            MapPreview.prepareProjection(ticket)
-        }
-        var displaySurface = surface
+        var created: String
+        val launch: String?
         if (dex) {
+            // DeX 模式不需要自绘首页：直接创建 public 虚拟屏并交给系统 DeX。
             val wallpaper = DexWallpaperCompositor.loadWallpaper(context)
             DexCarRepo.log(
-                "DEX: 壁纸加载 path=${CarUiSettings.dexWallpaperPath} ok=${wallpaper != null}",
+                "DEX: 壁纸加载 path=${CarUiSettings.dexWallpaperPath} ok=${wallpaper != null} " +
+                    "signature=${DexWallpaperCompositor.wallpaperSignature(context)}",
             )
-            if (wallpaper != null) {
-                val compositor = DexWallpaperCompositor.create(surface, width, height)
-                if (compositor != null) {
-                    compositor.setWallpaper(wallpaper)
-                    dexWallpaper = compositor
-                    displaySurface = compositor.surface
-                    DexCarRepo.log("DEX: 壁纸合成已接入 ${width}x$height path=${CarUiSettings.dexWallpaperPath}")
-                } else {
-                    DexCarRepo.log("DEX: 壁纸合成不可用，回退直连编码器")
-                }
+            var displaySurface = surface
+            // 始终接入合成层：即使连接时还没有壁纸，会话期间在 DeX 桌面长按设置的壁纸
+            // 也能通过轮询刷新透出来（没有壁纸时 key=0，等价于直通 DeX 画面）。
+            val compositor = DexWallpaperCompositor.create(surface, width, height)
+            if (compositor != null) {
+                wallpaper?.let { compositor.setWallpaper(it) }
+                dexWallpaper = compositor
+                displaySurface = compositor.surface
+                DexCarRepo.log(
+                    "DEX: 壁纸合成已接入 ${width}x$height path=${CarUiSettings.dexWallpaperPath} " +
+                        "wallpaper=${wallpaper != null}",
+                )
+            } else {
+                DexCarRepo.log("DEX: 壁纸合成不可用，回退直连编码器")
             }
-        }
-        val created = SpikeShell.createDisplay(
-            displaySurface, width, height, DPI,
-            if (dex) SpikeShell.DEX_PUBLIC_FLAG else 0,
-            if (dex) "dexcar-dex" else "dexcar-d1",
-            refreshHz = refreshHz,
-        )
-        val id = Regex("id=(\\d+)").find(created)?.groupValues?.get(1)?.toIntOrNull() ?: -1
-        if (id <= 0) {
-            release("dex wallpaper") { dexWallpaper?.release(); dexWallpaper = null }
-            c.stop()
-            caster = null
-            return "shell 建屏失败: $created（bind=$bind）"
-        }
-        displayId = id
-        displayService = boundService
-        dexActive = dex
-        if (dex) {
-            // 上次崩溃/被杀进程可能没来得及还原系统设置，这里先按日志兜一次。
+            created = SpikeShell.createDisplay(
+                displaySurface, width, height, DPI,
+                SpikeShell.DEX_PUBLIC_FLAG, "dexcar-dex", refreshHz = refreshHz,
+            )
+            val id = homeId(created)
+            if (id <= 0) {
+                release("dex wallpaper") { dexWallpaper?.release(); dexWallpaper = null }
+                c.stop()
+                caster = null
+                return "shell 建屏失败: $created（bind=$bind）"
+            }
+            displayId = id
+            shellHomeDisplayId = id
+            displayService = boundService
+            dexActive = true
             runCatching { DexSettingsJournal.restoreStale() }
                 .onSuccess { r -> DexCarRepo.log("DEX: 旧记录处理结果=$r") }
             DexScreen.enter()
-        }
-        val launch = if (dex) {
             val prepared = DexDisplay.prepare(id)
-            DexCarRepo.log("DEX: display=$id ${width}x${height} dpi=$DPI refresh=${refreshHz}Hz bitrate=$chosenBitrate prepare=$prepared")
-            // 不因为 wm/settings 的单项失败就拆掉编码器；DeX 是否真的起来由实车画面判断。
-            prepared
-        } else {
-            val component = "io.github.q1029436821.dexcar/" + CarHomeActivity::class.java.name
-            SpikeDisplay.amStartComponentOnDisplay(id, component, clearTask = false)
-        }
-        if (!dex && !launch.contains(" → exit=0 ")) {
-            stopLocked(keepAudio)
-            return "首页启动失败：$launch"
-        }
-        if (dex) {
+            DexCarRepo.log("DEX: display=$id ${width}x$height dpi=$DPI refresh=${refreshHz}Hz bitrate=$chosenBitrate prepare=$prepared")
+            launch = prepared
             // 桌面状态守护：从任务栏点应用、或按返回回到桌面时同步“桌面是否在前”。
-            // 壁纸透出（黑底 key）和桌面双击/长按右键都依赖这个状态。
-            // `am stack list` 输出很小，2s 一次开销可以接受。
             scope.launch {
                 var lastPkg: String? = null
                 var geo: Triple<Int, Int, Int>? = null
                 val fittedAt = HashMap<Int, Long>()
+                var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
+                var nextWallpaperCheck = 0L
                 while (running && displayId == id) {
+                    val now = SystemClock.uptimeMillis()
+                    if (now >= nextWallpaperCheck) {
+                        nextWallpaperCheck = now + 1500L
+                        val sig = DexWallpaperCompositor.wallpaperSignature(context)
+                        if (sig != lastWallpaperSig) {
+                            lastWallpaperSig = sig
+                            val updated = DexWallpaperCompositor.loadWallpaper(context)
+                            if (updated != null) {
+                                dexWallpaper?.setWallpaper(updated)
+                                DexCarRepo.log("DEX: 壁纸已刷新 signature=$sig")
+                            }
+                        }
+                    }
                     val task = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
                     if (task != null) {
                         val pkg = task.packageName
@@ -517,9 +742,29 @@ object CarUiCaster {
                     kotlinx.coroutines.delay(400)
                 }
             }
+        } else {
+            // Reclaim dead encoder displays without destroying the retained navigation task.
+            MapPreview.init(context)
+            MapPreview.prepareProjection(ticket, trace)
+            // Probe the shell display capabilities before any display can feed this encoder.
+            created = SpikeShell.createDisplay(null, width, height, DPI, 0, "dexcar-d1")
+            shellHomeDisplayId = homeId(created)
+            displayService = boundService
+            launch = startHomeDisplay(context, c, surface, created, ticket, current)
+            if (launch == null) {
+                trace?.log("home_attach_failed", "shellDisplay=$shellHomeDisplayId")
+                stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
+                return "shell 建屏失败: $created（bind=$bind）"
+            }
+            if (!current()) {
+                trace?.log("home_cancelled", "homeDisplay=$displayId")
+                stopLocked(keepAudio, preserveAudioRecovery = preserveAudioRecovery)
+                return "首页启动已取消"
+            }
+            trace?.log("home_attached", "homeDisplay=$displayId canvas=${width}x$height")
+            MapController.init(context, c)
         }
-        installTouchListener()
-        if (!dex) MapController.init(context, c)
+        if (independentFrameSink == null && current()) installTouchListener(engineToken)
 
         // 会话期 CPU 常醒 + 虚拟屏独立显示组：锁屏/息屏后车机 UI 仍保持 60fps，
         // 这是防冻结的关键，不能再删。
@@ -534,18 +779,15 @@ object CarUiCaster {
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         running = true
-        if (!keepAudio) CarAudioCapture.start(context)
+        if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
             kotlinx.coroutines.delay(900)
-            if (!current()) return@launch
-            runCatching { RustCoreBridge.nativeSetVideoSize(width, height) }
-            if (MapController.mapActive) MapController.refreshVideoSize()
+            MapController.refreshVideoSize(c, engineToken, current)
         }
-        // 原来的 acquire(2h) 一过就静默失效，长途驾驶后半程没有常醒锁。
-        // 续期任务绑定本次会话（代次=displayId），断开/重连时先取消旧任务，避免多份协程并存。
+        // 原来的 acquire(2h) 一过就静默失效，长途驾驶后半程没有常醒锁。续期任务绑定本次会话。
         wakeRenewJob?.cancel()
-        val renewGen = id
+        val renewGen = displayId
         wakeRenewJob = scope.launch {
             while (running && displayId == renewGen) {
                 kotlinx.coroutines.delay(25 * 60 * 1000L)
@@ -563,16 +805,80 @@ object CarUiCaster {
                 DexCarRepo.log("CARUI: 常醒锁续期 display=$renewGen result=$result")
             }
         }
-
-        val msg = "启动 ok display=$id | ${width}x${height} | $encoder | bind=$bind | create=$created | launch=$launch"
+        val msg = "启动 ok display=$displayId | ${width}x${height} | $encoder | bind=$bind | create=$created | launch=$launch"
         DexCarRepo.log("CARUI: $msg")
         return msg
     }
 
+    private suspend fun startHomeDisplay(context: Context, encoder: SpikeCaster, surface: android.view.Surface,
+                                         result: String, ticket: Long, current: () -> Boolean): String? {
+        var shellId = shellHomeDisplayId
+        if (current() && privateFallbackTicket != ticket && !SpikeShell.hasHomeDisplayIsolation(result)) {
+            encoder.setPushing(false)
+            val before = encoder.encodedFrameCount
+            val presentation = withContext(Dispatchers.Main.immediate) {
+                if (!current()) return@withContext null
+                try {
+                    CarHomePresentation.open(context.applicationContext, surface, width, height, DPI).also {
+                        privateHome = it
+                        displayId = it.displayId
+                    }
+                } catch (error: Exception) {
+                    DexCarRepo.log("CARUI: 私有首页启动失败 ${error.message}")
+                    null
+                }
+            }
+            if (presentation != null) {
+                val rendered = awaitProjectionFirstFrame(
+                    current = { current() && presentation.active },
+                    drawn = { presentation.hasDrawn },
+                    encoded = { encoder.encodedFrameCount > before },
+                )
+                if (rendered && current() && presentation.active) {
+                    if (shellId > 0 && SpikeShell.releaseDisplay(shellId).startsWith("OK")) shellHomeDisplayId = -1
+                    encoder.setPushing(true)
+                    encoder.requestSyncFrame()
+                    return "private Presentation"
+                }
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    release("private home trial") { presentation.close() }
+                }
+                privateHome = null
+                displayId = -1
+                DexCarRepo.log("CARUI: 私有首页未取得首帧，尝试原首页输出")
+            }
+            privateFallbackTicket = ticket
+        }
+        if (!current()) return null
+        if (shellId <= 0 || !SpikeShell.updateDisplaySurface(shellId, surface, 0, 0, 0).startsWith("OK")) {
+            if (shellId > 0 && !SpikeShell.releaseDisplay(shellId).startsWith("OK")) return null
+            if (!current()) return null
+            val replacement = SpikeShell.createDisplay(surface, width, height, DPI, 0, "dexcar-d1")
+            shellId = homeId(replacement)
+            shellHomeDisplayId = shellId
+            if (shellId <= 0) DexCarRepo.log("CARUI: shell 首页副屏恢复失败 $replacement")
+        }
+        if (shellId <= 0 || !current()) return null
+        displayId = shellId
+        encoder.setPushing(true)
+        encoder.requestSyncFrame()
+        val component = "io.github.q1029436821.dexcar/" + CarHomeActivity::class.java.name
+        val launch = SpikeDisplay.amStartComponentOnDisplay(shellId, component, clearTask = false)
+        if (launch.contains(" → exit=0 ")) return launch
+        DexCarRepo.log("CARUI: 首页启动失败 $launch")
+        return null
+    }
+
+    private fun homeId(result: String): Int =
+        result.takeIf { it.startsWith("OK id=") }?.removePrefix("OK id=")?.substringBefore(' ')?.toIntOrNull() ?: -1
+
     fun requestKeyFrame() {
         main.post {
             if (MapController.mapActive) MapController.requestKeyFrame()
-            else caster?.requestSyncFrame()
+            else {
+                caster?.requestSyncFrame()
+                CarHomeWindow.current?.refreshFrame()
+            }
         }
     }
 
@@ -584,9 +890,26 @@ object CarUiCaster {
                 MapController.requestExit()
                 return
             }
+            if (!MapController.fullscreenInputActive) return
             if (MapController.overlayKey(key) || CarReceiverUi.state.value.limits.blockMapApp) return
             MapController.fullscreenDisplayId
-        } else displayId
+        } else {
+            if (key == CarConsoleKey.BACK && MapController.cancelPendingFullscreen()) return
+            privateHome?.let { home ->
+                val expectedId = displayId
+                val expectedPage = MapController.touchPageStamp()
+                main.post {
+                    val current = CarReceiverUi.state.value
+                    if (running && privateHome === home && expectedId == displayId && !MapController.mapActive &&
+                        expectedPage == MapController.touchPageStamp() &&
+                        current.screenOwned != false && (!current.allowsFocusTransfer || current.phoneFocus != false)) {
+                        home.dispatchConsoleKey(key)
+                    }
+                }
+                return
+            }
+            displayId
+        }
         if (target <= 0) return
         val result = SpikeShell.consoleKey(target, key.keyCode, key.metaState)
         if (result != "OK") DexCarRepo.log("CARUI: console input $key display=$target $result")
@@ -596,14 +919,18 @@ object CarUiCaster {
      * Install the input callback for the currently owned display. Lifecycle changes
      * serialize listener installation with old-display teardown.
      */
-    private fun installTouchListener() {
+    private fun installTouchListener(engineToken: Long) {
         touchListener?.retire()
-        val next = CastTouchListener()
+        val next = CastTouchListener(engineToken, width, height)
         touchListener = next
         RustCoreBridge.setTouchListener(next)
     }
 
-    private class CastTouchListener : RustCoreBridge.TouchListener {
+    private class CastTouchListener(
+        private val engineToken: Long,
+        private val width: Int,
+        private val height: Int,
+    ) : RustCoreBridge.TouchListener {
         @Volatile private var retired = false
         private val gesture = CarTouchGesture()
         @Volatile private var dexDisplay = 0
@@ -625,8 +952,7 @@ object CarUiCaster {
         private val dexInput = object : DexInputExecutor<CarTouchFrame> {
             override fun touch(target: Int, frame: CarTouchFrame, downTime: Long): Boolean {
                 val now = SystemClock.uptimeMillis()
-                // 一次手势的 DOWN/MOVE/UP 必须共用同一个 downTime，否则系统会把手势拆开，
-                // 拖动、长按、滚动都会出问题。
+                // 一次手势的 DOWN/MOVE/UP 必须共用同一个 downTime，否则系统会把手势拆开。
                 val event = frame.obtain(downTime, now)
                 return try {
                     val result = SpikeShell.touchEvent(target, event)
@@ -645,8 +971,6 @@ object CarUiCaster {
 
             override fun mouseClick(target: Int, x: Int, y: Int, double: Boolean) {
                 scope.launch {
-                    // 一次触摸只发一次左键。双击的第一次点击在上一次 UP 时已经发出去了，
-                    // 这里再补两次就会变成“一次双击 = 三次点击”（旧版本的 bug）。
                     val result = SpikeShell.mouseClick(target, x, y)
                     if (double) {
                         DexCarRepo.log("DEX: doubleClick(second) display=$target at=$x,$y result=$result")
@@ -695,10 +1019,13 @@ object CarUiCaster {
             log = { DexCarRepo.log(it) },
         )
 
-        override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, action: Int, pointers: IntArray) {
+        override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
+                                  action: Int, pointers: IntArray) {
+            if (retired || engineGeneration != engineToken) return
             val frame = CarTouchFrame.fromNative(action, pointers) ?: return
+            if (frame.masked != MotionEvent.ACTION_CANCEL && (canvasWidth != width || canvasHeight != height)) return
             val page = MapController.touchPageStamp()
-            val grant = CarTouchGesture.Grant(engineGeneration, screenGrant)
+            val grant = CarTouchGesture.Grant(engineGeneration, screenGrant, page)
             fun grantCurrent() = !retired && RustCoreBridge.nativeTouchGrantCurrent(engineGeneration, screenGrant)
             main.post {
                 if (retired) return@post
@@ -707,7 +1034,7 @@ object CarUiCaster {
                     return@post
                 }
                 gesture.dispatch(frame, grant, grantCurrent() && MapController.touchPageStamp() == page) {
-                    targetForDown(page, ::grantCurrent)
+                    targetForDown(page, ::grantCurrent) { CarReceiverUi.state.value.screenOwned != false }
                 }
             }
         }
@@ -730,10 +1057,7 @@ object CarUiCaster {
         }
 
         fun retire() {
-            // 退役标记与主线程的「右键最终校验 + 注入」共用同一把生命周期锁（dexTouch.markRetired）：
-            // retire 先拿到锁 → retired 先置位，随后主线程任务校验必失败、不注入；
-            // 主线程任务先拿到锁 → 注入完整结束后 retire 才置位。不会出现校验通过后却在注入前被置位的中间态。
-            // 状态机只能在主线程修改，所以 reset 也投递到主线程，与 onFrame/长按任务保持同一串行边界。
+            // 退役标记与主线程的「右键最终校验 + 注入」共用同一把生命周期锁（dexTouch.markRetired）。
             dexTouch.markRetired {
                 retired = true
                 main.removeCallbacks(dexLongPress)
@@ -742,9 +1066,16 @@ object CarUiCaster {
             }
         }
 
+        fun cancelRetiredGesture() {
+            if (Looper.myLooper() == Looper.getMainLooper()) gesture.cancelIfRetired()
+            else main.post { gesture.cancelIfRetired() }
+        }
+
         fun cancelGesture() = gesture.cancel()
 
-        private fun targetForDown(page: CarTouchPage.Stamp, grantCurrent: () -> Boolean): CarTouchGesture.Target? {
+        private fun targetForDown(
+            page: CarTouchPage.Stamp, grantCurrent: () -> Boolean, screenAllowed: () -> Boolean,
+        ): CarTouchGesture.Target? {
             if (SettingsStore.dexMode) {
                 val targetDisplay = displayId
                 if (targetDisplay <= 0) return null
@@ -762,7 +1093,7 @@ object CarUiCaster {
                     },
                 )
             }
-            if (CarReceiverUi.state.value.screenOwned == false) return null
+            if (!screenAllowed()) return null
             fun samePage() = MapController.touchPageStamp() == page
             if (page.map) {
                 if (!MapController.fullscreenInputActive) return null
@@ -770,29 +1101,83 @@ object CarUiCaster {
                 fun sameMap() = samePage() && MapController.fullscreenInputActive &&
                     mapDisplay == MapController.fullscreenDisplayId
                 return CarTouchGesture.Target(
-                    isCurrent = { sameMap() && CarReceiverUi.state.value.screenOwned != false },
+                    isCurrent = { sameMap() && screenAllowed() },
                     send = { MapController.onTouch(it, page, grantCurrent) },
                     cancel = { frame ->
                         if (sameMap()) MapController.onTouch(frame, page, grantCurrent)
-                        else MapController.cancelFullscreenTouch(page)
+                        else MapController.cancelRetiredFullscreenTouch()
                     },
                 )
             }
-            val activity = CarHomeActivity.instance?.takeIf { it.display?.displayId == displayId } ?: return null
+            val home = CarHomeWindow.current?.takeIf { it.displayId == displayId && it.root.isAttachedToWindow } ?: return null
             return CarTouchGesture.Target(
                 isCurrent = {
-                    activity === CarHomeActivity.instance && samePage() &&
-                        activity.display?.displayId == displayId && CarReceiverUi.state.value.screenOwned != false
+                    home === CarHomeWindow.current && samePage() && home.root.isAttachedToWindow &&
+                        home.displayId == displayId && screenAllowed()
                 },
-                send = activity::dispatchCarTouch,
+                send = home::dispatchCarTouch,
             )
         }
     }
 
-    /** The home layout changes on the main thread. Fullscreen map gestures use their own page. */
+    internal fun dispatchYadeaTouch(action: Int, x: Int, y: Int, sessionCurrent: () -> Boolean): Boolean {
+        val sink = independentFrameSink ?: return false
+        val frame = CarTouchFrame.fromNative(action, intArrayOf(0, x, y)) ?: return false
+        val ticket = lifecycle.ticket()
+        val page = MapController.touchPageStamp()
+        val grant = CarTouchGesture.Grant(ticket, 0, page)
+        fun current() = independentFrameSink === sink && lifecycle.isCurrent(ticket) &&
+            !MapController.switchingVideoSource && sessionCurrent()
+        fun dispatch() {
+            yadeaTouchGesture.dispatch(frame, grant, current() && MapController.touchPageStamp() == page) {
+                targetForDown(page, ::current, ::current)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) dispatch() else main.post(::dispatch)
+        return true
+    }
+
+    private fun targetForDown(
+        page: CarTouchPage.Stamp, grantCurrent: () -> Boolean, screenAllowed: () -> Boolean,
+    ): CarTouchGesture.Target? {
+        if (!screenAllowed()) return null
+        fun samePage() = MapController.touchPageStamp() == page
+        if (page.map) {
+            if (!MapController.fullscreenInputActive) return null
+            val mapDisplay = MapController.fullscreenDisplayId.takeIf { it > 0 } ?: return null
+            fun sameMap() = samePage() && MapController.fullscreenInputActive &&
+                mapDisplay == MapController.fullscreenDisplayId
+            return CarTouchGesture.Target(
+                isCurrent = { sameMap() && screenAllowed() },
+                send = { MapController.onTouch(it, page, grantCurrent) },
+                cancel = { frame ->
+                    if (sameMap()) MapController.onTouch(frame, page, grantCurrent)
+                    else MapController.cancelRetiredFullscreenTouch()
+                },
+            )
+        }
+        val home = CarHomeWindow.current?.takeIf { it.displayId == displayId && it.root.isAttachedToWindow } ?: return null
+        return CarTouchGesture.Target(
+            isCurrent = {
+                home === CarHomeWindow.current && samePage() && home.root.isAttachedToWindow &&
+                    home.displayId == displayId && screenAllowed()
+            },
+            send = home::dispatchCarTouch,
+        )
+    }
+
+    /** Retire the page stamp immediately, then cancel a retired gesture on the UI thread. */
     internal fun cancelHomeLayoutTouches() {
         if (!MapController.invalidateHomeLayoutTouch()) return
-        touchListener?.cancelGesture()
+        cancelRetiredHomeTouches()
+    }
+
+    internal fun cancelRetiredHomeTouches() {
+        touchListener?.cancelRetiredGesture()
+        if (isYadeaSource) {
+            if (Looper.myLooper() == Looper.getMainLooper()) yadeaTouchGesture.cancelIfRetired()
+            else main.post { yadeaTouchGesture.cancelIfRetired() }
+        }
         MapPreview.cancelRetiredCardGesture()
     }
 
@@ -808,8 +1193,12 @@ object CarUiCaster {
         runCatching(block).onFailure { DexCarRepo.log("CARUI: 释放 $resource 失败 ${it.message}") }
     }
 
-    private suspend fun stopLocked(keepAudio: Boolean = false, idleDisplay: MapPreview.ProjectionDisplay? = null) {
-        if (!keepAudio) release("audio") { CarAudioCapture.stop() }
+    private suspend fun stopLocked(
+        keepAudio: Boolean = false,
+        idleDisplay: MapPreview.ProjectionDisplay? = null,
+        preserveAudioRecovery: Boolean = false,
+    ) {
+        if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         if (!running && displayId < 0 && caster == null) return
         if (dexActive) {
             runCatching { DexScreen.exit() }
@@ -820,12 +1209,15 @@ object CarUiCaster {
         }
         // Await surface detachment before destroying encoders; keep the map/navigation alive.
         release("map") { MapController.stop() }
-        release("touch") {
+        if (touchListener != null) release("touch") {
             touchListener?.retire()
             touchListener = null
             RustCoreBridge.setTouchListener(null)
         }
-        if (displayId > 0) release("display") { SpikeShell.releaseDisplay(displayId) }
+        privateHome?.let { home -> release("private home") { withContext(NonCancellable + Dispatchers.Main.immediate) { home.close() } } }
+        privateHome = null
+        if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
+        shellHomeDisplayId = -1
         release("dex wallpaper") {
             dexWallpaper?.release()
             dexWallpaper = null

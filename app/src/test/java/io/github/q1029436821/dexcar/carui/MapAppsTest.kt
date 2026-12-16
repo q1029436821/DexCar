@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MapAppsTest {
+    @Test fun amapKeepsCarWithDensityAcrossAllMapSurfaces() {
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(240))
+        assertEquals(280, MapProvider.AMAP.projectionDensityDpi(200))
+        assertEquals(200, MapProvider.BAIDU.projectionDensityDpi(200))
+        assertEquals(240, MapProvider.GOOGLE.projectionDensityDpi(240))
+    }
+
     @Test fun installedPreferredMapWinsWhenBothArePresent() {
         assertEquals(MapProvider.BAIDU, MapApps.resolve(MapProvider.BAIDU, MapProvider.entries))
         assertEquals(MapProvider.AMAP, MapApps.resolve(MapProvider.AMAP, MapProvider.entries))
@@ -69,6 +76,17 @@ class MapAppsTest {
             val command = MapProvider.AMAP.carLaunchCommand(42, presentation, initial)
             assertTrue(command.contains("--ez isUCarNaviUseVerticalScreenLayout false"))
             assertFalse(command.contains("--ez isUCarNaviUseVerticalScreenLayout true"))
+        }
+    }
+
+    @Test fun amapProjectionKeepsItsNativeDisplayMetricsInBothPresentations() {
+        for (presentation in MapPresentation.entries) {
+            for (entry in listOf(AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP)) {
+                assertFalse(amapStartArguments(42, presentation, entry).contains("isActivityMetricsFirst"))
+            }
+            for (entry in listOf(AmapEntry.PHONE_LAUNCHER, AmapEntry.PHONE_SPLASH)) {
+                assertFalse(amapStartArguments(42, presentation, entry).contains("isActivityMetricsFirst"))
+            }
         }
     }
 

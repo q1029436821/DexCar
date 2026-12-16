@@ -1,7 +1,9 @@
 package io.github.q1029436821.dexcar.session
 
 import android.bluetooth.BluetoothManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import io.github.q1029436821.dexcar.perm.AppPermissions
 import io.github.q1029436821.dexcar.perm.PermGroup
@@ -11,7 +13,16 @@ import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 object StartupRequirements {
     const val CARWITH_PACKAGE = "com.miui.carlink"
     internal val SYSTEM_CARLIFE_PACKAGES = listOf("com.samsung.android.carlink",
-        "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", "com.baidu.carlife.honor", "com.baidu.carlife")
+        "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", "com.baidu.carlife.honor",
+        "com.baidu.carlife", JoviCarLifeShortcut.ENGINE_PACKAGE)
+
+    // Capture discovery is independent of which package provides the settings shortcut.
+    internal val SYSTEM_MAP_PACKAGES = SYSTEM_CARLIFE_PACKAGES + "com.baidu.carlife.xiaomi"
+
+    @Suppress("DEPRECATION")
+    internal fun systemMapPackage(context: Context): String? = SYSTEM_MAP_PACKAGES.singleOrNull {
+        runCatching { context.packageManager.getApplicationInfo(it, 0).enabled }.getOrDefault(false)
+    }
 
     @Suppress("DEPRECATION")
     fun systemCarLifePackage(context: Context): String? = SYSTEM_CARLIFE_PACKAGES.firstOrNull {
@@ -21,6 +32,7 @@ object StartupRequirements {
     /** Explicit user action only: never call from the source dialer/reconnect callback. */
     fun openSystemCarLife(context: Context): Boolean {
         val pkg=systemCarLifePackage(context) ?: return false
+        if (pkg == JoviCarLifeShortcut.ENGINE_PACKAGE) return false
         if (pkg == "com.samsung.android.carlink") {
             val opened=runCatching {
                 context.startActivity(android.content.Intent().setClassName(pkg,
@@ -34,9 +46,16 @@ object StartupRequirements {
         return runCatching {context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));true}.getOrDefault(false)
     }
 
+    internal fun carWithSourceProvider(context: Context): CarWithSourceProvider? =
+        CarWithSourceProvider.entries.firstOrNull { canLaunchCarWith(context, it) }
+
     @Suppress("DEPRECATION")
-    fun carWithInstalled(context: Context): Boolean = runCatching {
-        context.packageManager.getApplicationInfo(CARWITH_PACKAGE, 0).enabled
+    internal fun canLaunchCarWith(context: Context, provider: CarWithSourceProvider): Boolean = runCatching {
+        val component = ComponentName(provider.packageName, provider.activityName)
+        val info = context.packageManager.getActivityInfo(component, 0)
+        val permission = info.permission
+        info.applicationInfo.enabled && info.enabled && info.exported &&
+            (permission.isNullOrEmpty() || context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED)
     }.getOrDefault(false)
 
     fun read(context: Context): StartupReadiness = StartupReadiness(
@@ -58,7 +77,8 @@ object StartupRequirements {
         }.getOrDefault(false),
         locationEnabled = AppPermissions.isLocationServiceOn(context),
         shizukuReady = ShizukuTools.isReady,
-        carWithInstalled = carWithInstalled(context),
+        carWithInstalled = canLaunchCarWith(context, CarWithSourceProvider.Xiaomi),
         overlayAllowed = AppPermissions.hasOverlay(context),
+        carPlusInstalled = canLaunchCarWith(context, CarWithSourceProvider.Oppo),
     )
 }

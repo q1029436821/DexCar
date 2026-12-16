@@ -37,7 +37,9 @@ internal object HeadUnitPicker {
         "receiver" to "桌面接收端",
         "uncategorized" to "未分类",
     )
-    private val groupOrder = listOf("brand:toyota") + specialGroups.keys
+    private val groupOrder = listOf(
+        "brand:toyota", "brand:lincoln", "brand:honda", "brand:cadillac", "brand:lantonda",
+    ) + specialGroups.keys
     // Volkswagen ID.7 and BMW ID7 are different models.
     private val punctuation = Regex("[^\\p{L}\\p{N}.]+")
     private val wordSeparator = Regex("\\s+")
@@ -47,7 +49,10 @@ internal object HeadUnitPicker {
         val label: String,
         val profiles: List<HeadUnitProfile> = emptyList(),
         val electricVehicles: List<ElectricVehicleProfile> = emptyList(),
-    )
+    ) {
+        fun displayLabel(language: ProfileLanguage): String = if (id.startsWith("brand:"))
+            profiles.first().displayText(language).brandName else language.text(label)
+    }
 
     fun groups(profiles: List<HeadUnitProfile>): List<Group> =
         (profiles.groupBy { profile ->
@@ -60,7 +65,7 @@ internal object HeadUnitPicker {
         } + Group(ELECTRIC_VEHICLE_GROUP, ELECTRIC_VEHICLE_LABEL, electricVehicles = electricVehicles()))
             .sortedBy { groupOrder.indexOf(it.id) }
 
-    fun search(profiles: List<HeadUnitProfile>, query: String): List<HeadUnitProfile> {
+    fun search(profiles: List<HeadUnitProfile>, query: String, languages: List<ProfileLanguage> = emptyList()): List<HeadUnitProfile> {
         val words = searchWords(query)
         if (words.isEmpty()) return profiles
         return profiles.filter { profile ->
@@ -68,16 +73,20 @@ internal object HeadUnitPicker {
             val fields = listOf(profile.id, profile.label, profile.model, listing.brandId,
                 listing.brandName, listing.platformName, specialGroups[listing.category.key].orEmpty()) +
                 listing.vehicleModels + listing.aliases
-            val searchable = fields.map(::normalize)
+            val remoteTerms = profile.translations.values.flatMap {
+                listOfNotNull(it.label, it.model, it.brandName, it.platformName) + it.vehicleModels.orEmpty()
+            }
+            val searchable = (fields + remoteTerms + languages.flatMap { fields.map(it::text) }).map(::normalize)
             words.all { word -> searchable.any { word in it } }
         }
     }
 
-    fun electricVehicles(query: String = ""): List<ElectricVehicleProfile> {
+    fun electricVehicles(query: String = "", languages: List<ProfileLanguage> = emptyList()): List<ElectricVehicleProfile> {
         val words = searchWords(query)
         return ElectricVehicleProfile.entries.filter { profile ->
-            val fields = listOf(profile.id, profile.label, profile.model, ELECTRIC_VEHICLE_LABEL).map(::normalize)
-            words.all { word -> fields.any { word in it } }
+            val fields = listOf(profile.id, profile.label, profile.model, ELECTRIC_VEHICLE_LABEL)
+            val searchable = (fields + languages.flatMap { fields.map(it::text) }).map(::normalize)
+            words.all { word -> searchable.any { word in it } }
         }
     }
 

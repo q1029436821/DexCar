@@ -2,32 +2,53 @@ package io.github.q1029436821.dexcar.carui
 
 import android.content.Context
 import android.os.SystemClock
+import io.github.q1029436821.dexcar.R
 
 enum class MapPresentation(val mode: Int) { CARD(2), FULLSCREEN(1) }
 
-enum class MapProvider(val id: String, val label: String, val packageName: String) {
-    AMAP("amap", "高德地图", "com.autonavi.minimap"),
-    BAIDU("baidu", "百度地图", "com.baidu.BaiduMap"),
-    GOOGLE("google", "Google 地图", "com.google.android.apps.maps");
+internal enum class AmapEntry { CAR_SPLASH, CAR_MAP, PHONE_LAUNCHER, PHONE_SPLASH }
+
+internal fun amapStartArguments(displayId: Int, presentation: MapPresentation, entry: AmapEntry): Array<String> {
+    val display = arrayOf("--display", displayId.toString())
+    val pkg = "com.autonavi.minimap"
+    val activity = "com.autonavi.map.activity."
+    return when (entry) {
+        AmapEntry.PHONE_LAUNCHER -> arrayOf("start", "--activity-single-top", "-a", "android.intent.action.MAIN",
+            "-c", "android.intent.category.LAUNCHER", "-p", pkg) + display
+        AmapEntry.PHONE_SPLASH -> arrayOf("start", "--activity-clear-task", "-n", "$pkg/${activity}SplashActivity") + display
+        AmapEntry.CAR_SPLASH, AmapEntry.CAR_MAP -> {
+            val component = if (entry == AmapEntry.CAR_SPLASH) "UcarSplashActivity" else "UcarMapActivity"
+            val category = if (presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
+            // Both modes use the same horizontal task with the virtual display's own metrics.
+            arrayOf("start", "--activity-single-top", "-n", "$pkg/$activity$component",
+                "-a", "com.ucar.intent.action.UCAR", "-c", "com.ucar.intent.category.$category",
+                "--ez", "isUcarMode", "true", "--ei", "screenMode", presentation.mode.toString(),
+                "--ei", "displayId", displayId.toString(), "--ez", "isUCarNaviUseVerticalScreenLayout", "false") + display
+        }
+    }
+}
+
+enum class MapProvider(val id: String, @androidx.annotation.StringRes val labelRes: Int, val packageName: String) {
+    AMAP("amap", R.string.car_amap, "com.autonavi.minimap"),
+    BAIDU("baidu", R.string.car_baidu_maps, "com.baidu.BaiduMap"),
+    GOOGLE("google", R.string.car_google_maps, "com.google.android.apps.maps");
 
     internal val usesCarInterface: Boolean get() = this != GOOGLE
 
+    // AMap's activity relaunches on a density change, even when Android keeps its task ID.
+    internal fun projectionDensityDpi(defaultDpi: Int): Int = if (this == AMAP) 280 else defaultDpi
+
     fun carLaunchCommand(displayId: Int, presentation: MapPresentation, initial: Boolean): String {
         val activity = when (this) {
-            AMAP -> "com.autonavi.map.activity." + if (initial) "UcarSplashActivity" else "UcarMapActivity"
+            AMAP -> return "am " + amapStartArguments(displayId, presentation,
+                if (initial) AmapEntry.CAR_SPLASH else AmapEntry.CAR_MAP).joinToString(" ")
             BAIDU -> "com.baidu.hicar.HiCarWelcomeScreen"
             GOOGLE -> return "am start --activity-single-top -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName --display $displayId"
         }
-        // CarWith uses the native preview contract, not a crop of the full map scene.
-        val category = if (this == AMAP && presentation == MapPresentation.CARD) "MAP_PREVIEW" else "UCAR"
-        val mode = if (this == AMAP) presentation.mode else 1
-        // Amap reads this option only in loadMainMap(), not when screenMode changes.
-        // Our card and full-screen share one activity, so both must initialize horizontal
-        // navigation. A portrait preview option would leak into full-screen and enlarge/crop UI.
         return "am start --activity-single-top -n $packageName/$activity " +
-            "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.$category " +
-            "--ez isUcarMode true --ei screenMode $mode --ei displayId $displayId " +
+            "-a com.ucar.intent.action.UCAR -c com.ucar.intent.category.UCAR " +
+            "--ez isUcarMode true --ei screenMode 1 --ei displayId $displayId " +
             "--ez isUCarNaviUseVerticalScreenLayout false --display $displayId"
     }
 
@@ -48,7 +69,6 @@ internal fun hasResumedUcarActivity(summary: String, displayId: Int): Boolean {
 }
 
 object MapApps {
-    internal const val INSTALL_HINT = "请在手机安装高德地图、百度地图或 Google 地图"
     private const val NAVIGATION_PACKAGE_CHECK_MS = 1_000L
     private data class InstalledMaps(val providers: List<MapProvider>, val checkedAt: Long)
     @Volatile private var installedMaps: InstalledMaps? = null
@@ -62,13 +82,15 @@ object MapApps {
 
     fun selected(context: Context): MapProvider? = resolve(CarUiSettings.defaultMap, installed(context))
 
-    internal fun supportsAmapOutputs(context: Context): Boolean {
+    internal fun selectedForNavigation(context: Context): MapProvider? {
         // The navigation and encoder callbacks poll this gate frequently.
         val now = SystemClock.elapsedRealtime()
         val providers = installedMaps?.takeIf { now - it.checkedAt < NAVIGATION_PACKAGE_CHECK_MS }?.providers
             ?: installed(context)
-        return supportsAmapOutputs(CarUiSettings.defaultMap, providers)
+        return resolve(CarUiSettings.defaultMap, providers)
     }
+
+    internal fun supportsAmapOutputs(context: Context): Boolean = selectedForNavigation(context) == MapProvider.AMAP
 
     internal fun supportsAmapOutputs(preferred: MapProvider, installed: List<MapProvider>): Boolean =
         resolve(preferred, installed) == MapProvider.AMAP

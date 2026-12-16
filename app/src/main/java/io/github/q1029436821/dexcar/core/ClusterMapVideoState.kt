@@ -1,27 +1,81 @@
 package io.github.q1029436821.dexcar.core
 
+import io.github.q1029436821.dexcar.navigation.CarWithClusterRoute
 import io.github.q1029436821.dexcar.navigation.ClusterNavigationRoute
 import io.github.q1029436821.dexcar.navigation.NavigationCue
 import io.github.q1029436821.dexcar.navigation.isUsableInstrumentGuidance
 
-/** The map selection belongs to the AirPlay session. Navigation only changes the overlay. */
+/** Map selection belongs to the AirPlay session. Navigation changes framing and guidance in place. */
 internal class ClusterMapVideoState {
-    data class Observation(val packedStatus: Long, val revision: Long, val cue: NavigationCue?) {
+    data class Observation(
+        val packedStatus: Long, val revision: Long, val sceneRevision: Long, val routeActive: Boolean, val cue: NavigationCue?,
+        val recoveringService: Boolean, val waitingForDisplay: Boolean,
+    ) {
         val ready: Boolean get() = packedStatus and 1L != 0L
+
+        // The active bit keeps an existing allocation alive. Only the ready bit can
+        // admit a sample, SETUP or write. Never expose a stale card during recovery.
+        fun nativeFields(card: Long, permissionRevision: Long?, xiaomiDisplay: Boolean = false): LongArray {
+            // Match MapRecovery in cluster_screen.rs. A new grant can precede
+            // the observer's next check. It never authorizes a write on its own.
+            val recovery = when {
+                // Only a still-enabled Xiaomi session can wait for its own projected display.
+                waitingForDisplay && xiaomiDisplay -> 3L
+                !recoveringService -> 0L
+                permissionRevision != null -> 2L
+                else -> 1L
+            }
+            return longArrayOf(packedStatus, if (ready) card else 0L, revision, sceneRevision, recovery,
+                permissionRevision ?: 0L)
+        }
     }
 
+    private data class Scene(val routeRound: Long, val hasGuidance: Boolean)
+
+    class Routes(val owner: Long?) {
+        val self = ClusterNavigationRoute()
+        val carWith = CarWithClusterRoute()
+    }
+
+    private var routes = Routes(null)
     private var guidance: ClusterNavigationRoute.Status? = null
     private var revision = 0L
+    private var scene: Scene? = null
+    private var sceneRevision = 0L
 
-    fun observe(route: ClusterNavigationRoute.Status, allowed: Boolean, bound: Boolean, blocked: Boolean): Observation {
+    // A disconnect can lose the route end entirely. Keep continuity through page changes
+    // and brief gaps in guidance only within the same projection. Never reuse frame revisions.
+    fun routesFor(owner: Long?): Routes {
+        if (routes.owner != owner) {
+            routes = Routes(owner)
+            guidance = null
+            scene = null
+            revision++
+            sceneRevision++
+        }
+        return routes
+    }
+
+    fun observe(route: ClusterNavigationRoute.Status, allowed: Boolean, bound: Boolean, blocked: Boolean,
+                gatewaySelected: Boolean = false): Observation {
+        // Use the same permission snapshot for recovery and readiness: a regrant
+        // between two reads must not publish even one inactive observation.
+        val recoveringService = gatewaySelected && !allowed && !blocked
         val ready = allowed && bound && !blocked
         val next = route.takeIf { allowed && !blocked && it.active && it.cue?.isUsableInstrumentGuidance() == true }
-        if (next != guidance) {
+        val nextScene = route.takeIf { allowed && !blocked && it.active }?.let { Scene(it.round, next != null) }
+        val sceneChanged = scene != nextScene
+        if (sceneChanged) {
+            scene = nextScene
+            sceneRevision++
+        }
+        if (next != guidance || sceneChanged) {
             guidance = next
             revision++
         }
-        val packedStatus = (MAP_ROUND shl 2) or (if (allowed) 2L else 0L) or (if (ready) 1L else 0L)
-        return Observation(packedStatus, revision, next?.cue?.takeIf { ready })
+        val packedStatus = (MAP_ROUND shl 2) or (if (allowed || recoveringService) 2L else 0L) or (if (ready) 1L else 0L)
+        return Observation(packedStatus, revision, sceneRevision, nextScene != null, next?.cue?.takeIf { ready },
+            recoveringService, gatewaySelected && allowed && !blocked && !bound)
     }
 
     companion object {

@@ -1,9 +1,16 @@
 package io.github.q1029436821.dexcar.session
 
+import io.github.q1029436821.dexcar.core.LinkState
+import io.github.q1029436821.dexcar.headunit.HeadUnitProfiles
 import io.github.q1029436821.dexcar.iap2.RfcommClose
 
 /** Manual retry may restart an invite-wait round; ACL flaps only rediscover, never pause. */
 internal object WaitingInvitationRetryPolicy {
+    // Idle and Failed can still describe the previous round while a new job starts.
+    fun stalled(profileId: String?, link: LinkState, jobFinished: Boolean, hasTransport: Boolean): Boolean =
+        profileId == HeadUnitProfiles.LANTONDA_T113_ID && jobFinished && !hasTransport &&
+            (link is LinkState.Failed || link is LinkState.Idle)
+
     fun shouldSoftRestart(
         manual: Boolean,
         awaitingInvitation: Boolean,

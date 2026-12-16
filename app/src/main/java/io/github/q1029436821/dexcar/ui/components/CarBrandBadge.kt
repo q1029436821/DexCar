@@ -1,5 +1,7 @@
 package io.github.q1029436821.dexcar.ui.components
 
+import androidx.compose.ui.res.stringResource
+import io.github.q1029436821.dexcar.R
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,13 +24,13 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.res.painterResource
-import io.github.q1029436821.dexcar.R
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -44,22 +46,26 @@ import java.util.Locale
 
 /** Local vector badges: shared by settings and home, with a fallback for future remote profiles. */
 @Composable
-fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifier, size: Dp = 44.dp, framed: Boolean = true) {
-    val identity = "$profileId $label".lowercase(Locale.ROOT)
+fun CarBrandBadge(badgeKey: String, label: String, modifier: Modifier = Modifier, size: Dp = 44.dp, framed: Boolean = true) {
+    val identity = badgeKey.lowercase(Locale.ROOT)
     val brand = when {
-        profileId == ElectricVehicleProfile.Yadea.id -> "雅迪"
+        badgeKey == ElectricVehicleProfile.Yadea.id -> "Yadea"
         "bmw" in identity || "宝马" in identity -> "BMW"
         "mercedes" in identity || "奔驰" in identity -> "Mercedes-Benz"
         "audi" in identity || "奥迪" in identity -> "Audi"
         "volkswagen" in identity || "大众" in identity -> "Volkswagen"
         "citroen" in identity || "citroën" in identity || "雪铁龙" in identity -> "Citroën"
         "toyota" in identity || "丰田" in identity -> "Toyota"
+        "lincoln" in identity || "林肯" in identity -> "Lincoln"
+        "honda" in identity || "本田" in identity -> "Honda"
+        "cadillac" in identity || "凯迪拉克" in identity -> "Cadillac"
+        "lantonda" in identity || "联安通达" in identity -> "Lantonda"
         "winplay" in identity || "diplay" in identity -> "desktop"
         else -> "generic"
     }
     val icon = when {
-        profileId == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
-        profileId == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
+        badgeKey == HeadUnitPicker.ELECTRIC_VEHICLE_GROUP -> Icons.Rounded.ElectricScooter
+        badgeKey == HeadUnitProfiles.MOTORCYCLE_ID -> Icons.Rounded.TwoWheeler
         brand == "desktop" -> Icons.Rounded.DesktopWindows
         brand == "generic" -> Icons.Rounded.DirectionsCar
         else -> null
@@ -67,10 +73,14 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
     val dark = LocalAppPalette.current.dark
     val frame = if (framed) Modifier.background(
         if (icon != null) SurfaceInset else Color(0xFF17202C), RoundedCornerShape(12.dp))
-        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp)).padding(6.dp) else Modifier
+        .border(1.dp, StrokeGlass.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+        .padding(if (brand == "Lantonda") 3.dp else 6.dp) else Modifier
+    val description = if (icon != null) label else stringResource(
+        R.string.phone_brand_logo, if (brand == "Yadea") stringResource(R.string.phone_brand_yadea) else brand,
+    )
     Box(
         modifier.size(size).then(frame).semantics {
-            contentDescription = if (icon != null) label else "$brand 品牌标识"
+            contentDescription = description
         },
         contentAlignment = Alignment.Center,
     ) {
@@ -80,9 +90,17 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
         } else if (brand == "BMW") {
             Image(painterResource(if (framed || dark) R.drawable.ic_brand_bmw_light else R.drawable.ic_brand_bmw),
                 contentDescription = null, modifier = Modifier.size(size))
-        } else if (brand == "雅迪") {
+        } else if (brand == "Yadea") {
             Image(painterResource(R.drawable.ic_brand_yadea), contentDescription = null,
                 modifier = Modifier.size(size * 0.68f))
+        } else if (brand == "Cadillac") {
+            Image(painterResource(R.drawable.ic_brand_cadillac), contentDescription = null,
+                modifier = Modifier.size(size * 0.78f),
+                colorFilter = ColorFilter.tint(if (framed || dark) Color.White else Color.Black))
+        } else if (brand == "Lantonda") {
+            Image(painterResource(R.drawable.ic_brand_lantonda), contentDescription = null,
+                modifier = Modifier.size(size),
+                colorFilter = if (framed || dark) ColorFilter.tint(Color(0xFF9FCFFF)) else null)
         } else {
             Canvas(Modifier.size(size)) {
                 val chrome = if (framed || dark) listOf(Color(0xFFF9FAFC), Color(0xFF8E9AA9), Color(0xFFE6EBF2))
@@ -138,6 +156,60 @@ fun CarBrandBadge(profileId: String, label: String, modifier: Modifier = Modifie
                             drawOval(silver, Offset(4f, 14f), Size(56f, 36f), style = stroke)
                             drawOval(silver, Offset(23f, 14f), Size(18f, 36f), style = stroke)
                             drawOval(silver, Offset(10f, 14f), Size(44f, 19f), style = stroke)
+                        }
+                        "Lincoln" -> {
+                            val outline = Path().apply {
+                                moveTo(23f, 13f)
+                                quadraticTo(32f, 10f, 41f, 13f)
+                                quadraticTo(45f, 32f, 41f, 51f)
+                                quadraticTo(32f, 54f, 23f, 51f)
+                                quadraticTo(19f, 32f, 23f, 13f)
+                                close()
+                            }
+                            drawPath(outline, silver, style = Stroke(2.5f))
+                            val compass = Path().apply {
+                                moveTo(32f, 3f)
+                                lineTo(34.6f, 29.1f)
+                                lineTo(50f, 32f)
+                                lineTo(34.6f, 34.9f)
+                                lineTo(32f, 61f)
+                                lineTo(29.4f, 34.9f)
+                                lineTo(14f, 32f)
+                                lineTo(29.4f, 29.1f)
+                                close()
+                            }
+                            drawPath(compass, silver)
+                        }
+                        "Honda" -> {
+                            val outline = Path().apply {
+                                moveTo(14f, 12f)
+                                quadraticTo(32f, 9f, 50f, 12f)
+                                quadraticTo(58f, 13f, 57f, 24f)
+                                lineTo(54f, 44f)
+                                quadraticTo(53f, 51f, 46f, 52f)
+                                quadraticTo(32f, 54f, 18f, 52f)
+                                quadraticTo(11f, 51f, 10f, 44f)
+                                lineTo(7f, 24f)
+                                quadraticTo(6f, 13f, 14f, 12f)
+                                close()
+                            }
+                            val h = Path().apply {
+                                moveTo(15f, 17f)
+                                lineTo(23f, 17f)
+                                lineTo(26f, 30f)
+                                quadraticTo(32f, 31f, 38f, 30f)
+                                lineTo(41f, 17f)
+                                lineTo(49f, 17f)
+                                lineTo(44f, 47f)
+                                lineTo(37f, 47f)
+                                lineTo(36f, 38f)
+                                quadraticTo(32f, 37f, 28f, 38f)
+                                lineTo(27f, 47f)
+                                lineTo(20f, 47f)
+                                close()
+                            }
+                            drawPath(outline, silver, style = Stroke(2.5f))
+                            drawPath(h, silver)
                         }
                     }
                 }

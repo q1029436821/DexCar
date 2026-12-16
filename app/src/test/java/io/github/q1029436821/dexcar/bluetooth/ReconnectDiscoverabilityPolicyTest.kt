@@ -1,6 +1,9 @@
 package io.github.q1029436821.dexcar.bluetooth
 
 import io.github.q1029436821.dexcar.headunit.HeadUnitProfiles
+import io.github.q1029436821.dexcar.iap2.CarPlayDiscoveryGate
+import io.github.q1029436821.dexcar.iap2.RecoveringListener
+import io.github.q1029436821.dexcar.session.AclDiscoverabilityTicket
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -13,6 +16,28 @@ class ReconnectDiscoverabilityPolicyTest {
     private val second = "AA:BB:CC:DD:EE:02"
     private val desktop = "AA:BB:CC:DD:EE:03"
 
+    @Test fun markerWaitDoesNotConsumeAnAclOrOpenAfterInboundSessionStarts() {
+        for (inbound in listOf(false, true)) {
+            val gate = CarPlayDiscoveryGate {}
+            val policy = ReconnectDiscoverabilityPolicy(immediatePreparation = true)
+            val primary = RecoveringListener.Diagnostics(registrations = 1)
+            val ticket = AclDiscoverabilityTicket(bmw, 0, bmw, "bmw_id85", 0)
+            ticket.assign(1)
+            fun poll(now: Long, phone: Boolean, started: Boolean): Boolean {
+                val ready = gate.ready(primary, discovery = true, phone = phone, now = now)
+                return policy.shouldAttempt(true, "wifi", ready, started, now,
+                    preparationKey = bmw.takeIf { ready },
+                    aclPreparationKey = bmw.takeIf { ready && ticket.pendingFor(1) },
+                    aclObservedAt = ticket.receivedAt, claimAclPreparation = { ticket.take(1) })
+            }
+            assertFalse(poll(0, phone = false, started = false))
+            assertTrue(ticket.pendingFor(1))
+            assertEquals(!inbound, poll(5_000, phone = true, started = inbound))
+            assertEquals(!inbound, ticket.takenBy(1))
+            assertFalse(poll(6_000, phone = true, started = false))
+        }
+    }
+
     private fun automaticKey(
         bonded: Map<String, String?>,
         history: Set<String>,
@@ -20,6 +45,56 @@ class ReconnectDiscoverabilityPolicyTest {
         listening: Boolean = true,
         allowed: Boolean = true,
     ) = ReconnectDiscoverability.automaticBmwPreparationKey(profile, listening, allowed, history) { bonded[it] }
+
+    @Test fun expiredAclCanConfirmAfterShellFailureOnlyWhileItsAttemptAndLinkRemainCurrent() {
+        val ticket = AclDiscoverabilityTicket(bmw, 100, bmw, "bmw_id6", 0)
+        ticket.assign(1)
+        assertTrue(ticket.take(1))
+        var now = 101L
+        var attempt = 1L
+        var sameAclConnected = true
+        val readiness = DiscoverabilityWindowReadiness(
+            current = { attempt == 1L },
+            preparationReady = { false },
+            claimedAcl = bmw,
+            freshAcl = { ticket.isFresh(now, bmw, "bmw_id6", 0) },
+            connectedAcl = { peer -> peer == bmw && ticket.takenBy(1) && sameAclConnected },
+        )
+        assertTrue(readiness.canStart())
+        assertEquals(ShellDiscoverabilityStart.START, readiness.shellStart())
+
+        now = 12_100L
+        assertFalse(readiness.canStart())
+        assertTrue(readiness.canConfirmAfterShellFailure())
+        assertEquals(ShellDiscoverabilityStart.FALLBACK, readiness.shellStart())
+
+        sameAclConnected = false
+        assertFalse(readiness.canConfirmAfterShellFailure())
+        assertEquals(ShellDiscoverabilityStart.SKIP, readiness.shellStart())
+        sameAclConnected = true
+        attempt = 2
+        assertFalse(readiness.canConfirmAfterShellFailure())
+        assertEquals(ShellDiscoverabilityStart.SKIP, readiness.shellStart())
+    }
+
+    @Test fun aclClaimIsOnlyCommittedAfterTheWindowAndCooldownAllowIt() {
+        val policy = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        var claims = 0
+        fun attempt(at: Long, leaseOpen: Boolean = false, claim: Boolean = true) =
+            policy.shouldAttempt(true, null, false, false, at, leaseOpen = leaseOpen, aclPreparationKey = bmw) {
+                claims += 1
+                claim
+            }
+        assertFalse(attempt(1, leaseOpen = true))
+        assertEquals(0, claims)
+        assertFalse(attempt(1, claim = false))
+        assertTrue(attempt(1))
+        policy.noteWindowClosed()
+        assertFalse(attempt(3))
+        assertEquals(2, claims)
+        assertTrue(attempt(30_000))
+        assertEquals(3, claims)
+    }
 
     @Test fun handoffKeepsWindowDuringTeardownAndOnlyForPublishedLiveSuccessor() {
         val moving = DiscoverabilityHandoff(origin = 42)
@@ -141,6 +216,8 @@ class ReconnectDiscoverabilityPolicyTest {
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, false, true, true))
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, true, false, true))
         assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, true, true, false))
+        assertEquals(DiscoverabilityRoute.SYSTEM_CONFIRMATION, discoverabilityRoute(false, false, false, true, fromAcl = true))
+        assertEquals(DiscoverabilityRoute.SKIP, discoverabilityRoute(false, false, false, false, fromAcl = true))
     }
 
     @Test fun manualStartOpensOnFirstReadyCheckForEveryProfileAndDoesNotRearm() {
@@ -304,6 +381,12 @@ class ReconnectDiscoverabilityPolicyTest {
         assertTrue(knownBondedCar(true, bmw, null, false, bmw))
         assertFalse(knownBondedCar(true, second, null, false, null))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = false, discoverableAlreadyOn = false))
+        assertTrue(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = false,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
+        assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = false, iap2Started = false,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
+        assertFalse(shouldDiscoverForCarAcl(autoConnect = false, knownBonded = true, iap2Started = true,
+            discoverableAlreadyOn = false, manualAttemptCurrent = true))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = false, iap2Started = false, discoverableAlreadyOn = false))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = true, discoverableAlreadyOn = false))
         assertFalse(shouldDiscoverForCarAcl(autoConnect = true, knownBonded = true, iap2Started = false, discoverableAlreadyOn = true))
@@ -324,8 +407,7 @@ class ReconnectDiscoverabilityPolicyTest {
         assertFalse(p.discoverableWindowOpen())
         assertFalse(p.shouldAttempt(true, "car", true, false, 2_000))
         assertFalse(p.shouldAttempt(true, "car", true, false, 32_000))
-        assertTrue(p.shouldAttempt(true, null, false, false, 33_000, aclPreparationKey = bmw))
-        p.noteWindowClosed() // A failed shell start/bind uses the same state transition.
+        assertFalse(p.shouldAttempt(true, null, false, false, 33_000, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 33_001))
         assertFalse(p.shouldAttempt(true, "car", true, true, 34_000, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 35_000, aclPreparationKey = bmw))
@@ -371,5 +453,46 @@ class ReconnectDiscoverabilityPolicyTest {
         assertFalse(p.shouldAttempt(true, null, false, false, 100, leaseOpen = true, aclPreparationKey = bmw))
         assertFalse(p.shouldAttempt(true, null, false, false, 31_000))
         assertTrue(p.shouldAttempt(true, null, false, false, 32_000, aclPreparationKey = bmw))
+    }
+
+    @Test fun bmwAllowsOneFreshAclAfterAnEarlierWindowCloses() {
+        val p = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        val reservation = DiscoverabilityReservation()
+        assertTrue(p.shouldAttempt(true, null, false, false, 1_000, aclPreparationKey = bmw))
+        assertTrue(reservation.acquire())
+        reservation.start()
+        reservation.release(now = 31_000)
+        p.noteWindowClosed()
+        assertFalse(p.shouldAttempt(true, null, false, false, 31_100, aclPreparationKey = bmw,
+            aclObservedAt = 30_900, leaseClosedAt = reservation.lastWindowClosedAt))
+        assertFalse(p.shouldAttempt(true, null, false, false, 45_000, aclPreparationKey = bmw,
+            aclObservedAt = 43_000, leaseClosedAt = 44_000))
+        assertFalse(p.shouldAttempt(true, null, false, false, 32_000, aclPreparationKey = "00:11:22:33:44:55"))
+        assertTrue(p.shouldAttempt(true, null, false, false, 61_000, aclPreparationKey = bmw))
+        p.noteWindowClosed()
+        assertFalse(p.shouldAttempt(true, null, false, false, 121_000, aclPreparationKey = bmw))
+    }
+
+    @Test fun bmwSecondAclHasACooldownEvenWhenTheFirstWindowFailsImmediately() {
+        val p = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        assertTrue(p.shouldAttempt(true, null, false, false, 1_000, aclPreparationKey = bmw))
+        p.noteWindowClosed()
+        assertFalse(p.shouldAttempt(true, null, false, false, 15_999, aclPreparationKey = bmw))
+        assertTrue(p.shouldAttempt(true, null, false, false, 16_000, aclPreparationKey = bmw))
+    }
+
+    @Test fun bmwCanUseANewAclObservedDuringADeclinedSystemConfirmation() {
+        val p = ReconnectDiscoverabilityPolicy(allowSecondAclWindow = true)
+        val reservation = DiscoverabilityReservation()
+        assertTrue(p.shouldAttempt(true, null, false, false, 1_000, aclPreparationKey = bmw))
+        assertTrue(reservation.acquire())
+        // Shell failed and the Activity owns the fallback prompt. ACL B arrives after the cooldown.
+        val secondObservedAt = 17_000L
+        assertFalse(p.shouldAttempt(true, null, false, false, secondObservedAt, aclPreparationKey = bmw))
+        reservation.release(now = 18_000)
+        p.noteWindowClosed()
+
+        assertTrue(p.shouldAttempt(true, null, false, false, 18_000, aclPreparationKey = bmw,
+            aclObservedAt = secondObservedAt, leaseClosedAt = reservation.lastWindowClosedAt))
     }
 }

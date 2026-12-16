@@ -104,8 +104,6 @@ import io.github.q1029436821.dexcar.ui.theme.DexCarTheme
 import io.github.q1029436821.dexcar.ui.theme.MintGreen
 import io.github.q1029436821.dexcar.ui.theme.SurfaceInset
 import io.github.q1029436821.dexcar.ui.theme.SurfaceNavBar
-import io.github.q1029436821.dexcar.update.UpdateCenter
-import io.github.q1029436821.dexcar.update.UpdateUiState
 import io.github.q1029436821.dexcar.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import io.github.q1029436821.dexcar.ui.theme.TextSecondary
@@ -327,58 +325,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         permissionLauncher.launch(all)
     }
 
-    // ---- 自动更新：启动时按 6 小时节流检查一次；有新版弹一次（可"稍后"）----
-    val updateState by UpdateCenter.state.collectAsStateWithLifecycle()
-    var updateDialogClosed by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        if (UpdateCenter.shouldAutoCheck(context)) UpdateCenter.check(context)
-    }
-    val newRelease = (updateState as? UpdateUiState.Available)?.info
-    if (newRelease != null && !updateDialogClosed &&
-        !UpdateCenter.isDismissed(context, newRelease.tag)
-    ) {
-        AlertDialog(
-            onDismissRequest = { updateDialogClosed = true },
-            containerColor = SurfaceInset,
-            title = {
-                Text(
-                    text = "发现新版本 ${newRelease.version}",
-                    color = TextPrimary,
-                )
-            },
-            text = {
-                Text(
-                    text = buildString {
-                        append("当前版本 ${UpdateCenter.currentVersion}。")
-                        if (newRelease.notes.isNotBlank()) {
-                            append("\n\n")
-                            append(newRelease.notes.take(600))
-                        }
-                    },
-                    color = TextSecondary,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    val url = newRelease.apkUrl ?: newRelease.pageUrl
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                }) { Text("去下载", color = ElectricCyan) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    updateDialogClosed = true
-                    UpdateCenter.dismiss(context, newRelease.tag)
-                }) { Text("稍后", color = TextSecondary) }
-            },
-        )
-    }
+    UpdateDialogs()
 
     Scaffold(
         containerColor = DeepSpace,

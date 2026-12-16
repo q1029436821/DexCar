@@ -4,28 +4,42 @@ import io.github.q1029436821.dexcar.headunit.HeadUnitProfile
 import io.github.q1029436821.dexcar.headunit.HeadUnitProfiles
 import io.github.q1029436821.dexcar.net.CarNetworkReuse
 import io.github.q1029436821.dexcar.settings.CarWithDisplay
+import io.github.q1029436821.dexcar.settings.PairedReceiver
 import io.github.q1029436821.dexcar.settings.SettingsStore
 
 /** Entry lifecycle uses the attempt snapshot; wire protocol is negotiated separately in Rust. */
 internal object CarLifeSourcePolicy {
-    private val systemCarLifeTripProfiles = setOf(
-        HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.WINPLAY.id,
-    )
-
     fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
-    fun allowsLinkTrip(source: String, protocolProfileId: String) =
-        source == "carwith" || source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
+    fun receiverTheme(source: String, provider: CarWithSourceProvider?) =
+        source == "system_carlife" || source == "carwith" && provider == CarWithSourceProvider.Xiaomi
+    fun allowsInstrumentMap(source: String, provider: CarWithSourceProvider?) =
+        source == "carwith" && (provider == CarWithSourceProvider.Xiaomi || provider == CarWithSourceProvider.Oppo)
+
+    // Pin the provider at connection start. This alone never permits capture or a type-111 offer.
+    fun instrumentMapCandidate(source: String, provider: CarWithSourceProvider?, systemPackage: String?,
+                               enabled: Boolean): String? = when {
+        !enabled -> null
+        allowsInstrumentMap(source, provider) -> provider?.packageName
+        source == "system_carlife" -> systemPackage?.takeIf { it in StartupRequirements.SYSTEM_MAP_PACKAGES }
+        else -> null
+    }
+
+    fun allowsLinkTrip(source: String) = isGateway(source)
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
-    fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio
+    fun allowsCallAudio(source: String, systemCallAudio: Boolean, shizukuReady: Boolean) =
+        source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
 
-    fun allowsSelfCallAudio(source: String, enabled: Boolean) = enabled && source == "car_ui"
+    fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
+        enabled && shizukuReady && source == "car_ui"
 
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup
+
+    fun recoverMissingFirstFrame(source: String, profile: HeadUnitProfile, provider: CarWithSourceProvider?) =
+        source == "carwith" && profile.id == HeadUnitProfiles.GENERIC.id && provider == CarWithSourceProvider.Xiaomi
 
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else
@@ -48,7 +62,7 @@ internal object CarLifeSourcePolicy {
         val selected=mac(target)
         val address=mac(receiver) ?: selected ?: return null
         val remembered=paired.firstOrNull { mac(it.substringBefore('|')) == address }
-            ?.substringAfter('|')?.substringBeforeLast('|')?.takeIf { it.isNotBlank() }
+            ?.let(PairedReceiver::fromRecord)?.protocolName?.takeIf { it.isNotBlank() }
         val name=targetName?.takeIf { selected == address && it.isNotBlank() } ?: remembered ?: address
         return HuIdentity(address,name.trim().take(128))
     }

@@ -15,6 +15,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.github.q1029436821.dexcar.DexCarApp
 import io.github.q1029436821.dexcar.R
+import io.github.q1029436821.dexcar.bluetooth.ReconnectDiscoverability
+import io.github.q1029436821.dexcar.session.AutomaticConnectionPolicy.Standby
 import io.github.q1029436821.dexcar.session.DexCarRepo
 import io.github.q1029436821.dexcar.session.ProjectionTargetEpoch
 import io.github.q1029436821.dexcar.settings.ProjectionTarget
@@ -50,6 +52,7 @@ class DexCarService : Service() {
     @Volatile private var keeperGeneration: Any? = null
     private var foregroundTypes = 0
     private var projectionWatcher: Job? = null
+    private var discoveryNotificationWatcher: Job? = null
 
     private fun observeProjection() {
         if (projectionWatcher != null) return
@@ -108,16 +111,34 @@ class DexCarService : Service() {
     private fun startCurrentCommand(intent: Intent?, startId: Int, automatic: Boolean, device: BluetoothDevice?,
                                     serviceStart: ProjectionTargetEpoch.ServiceStart?): Int {
         val autoEnabled = SettingsStore.autoConnect
+        if (intent?.action == ACTION_STANDBY) {
+            val shown = Standby.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_STANDBY) }
+            if (serviceStart != null && shown != null && listeningOnly && isRunning)
+                DexCarRepo.standbyNotificationAction(applicationContext, serviceStart, shown)
+            return ignoreServiceStart(startId)
+        }
         if (intent?.action == ACTION_COMPANION && !CompanionWakePolicy.accepts(
                 autoEnabled, SettingsStore.targetCarMac, intent.getStringExtra(EXTRA_ADDRESS),
             )) {
             return ignoreServiceStart(startId)
         }
         val paused = autoEnabled && io.github.q1029436821.dexcar.session.DexCarRepo.automaticPauseRemaining > 0
+        val suspended = autoEnabled && automatic && SettingsStore.standbyPaused
         val requestedIdentity = intent?.action == ACTION_IDENTITY || (intent == null && paused)
         if (automatic && io.github.q1029436821.dexcar.session.DexCarRepo.hasCurrentSession &&
             (requestedIdentity || intent == null || intent.action == ACTION_LISTEN)) {
             return if (isRunning) START_STICKY else ignoreServiceStart(startId)
+        }
+        if (suspended && intent?.action != ACTION_STOP) {
+            if (DexCarRepo.hasCurrentSession) return ignoreServiceStart(startId)
+            // Keep the notification only. Do not forward ACL wakes, acquire locks or keep SDP.
+            projectionAllowed.value = false
+            listeningOnly = true
+            identityOnly = false
+            releaseLocks()
+            startForegroundSafe()
+            isRunning = true
+            return START_STICKY
         }
         if (automatic && paused) {
             if (io.github.q1029436821.dexcar.session.DexCarRepo.hasCurrentSession) {
@@ -136,18 +157,21 @@ class DexCarService : Service() {
         identityOnly = requestedIdentity && paused
         if (automatic && autoEnabled && !identityOnly && !io.github.q1029436821.dexcar.session.DexCarRepo.hasCurrentSession) {
             val readiness = io.github.q1029436821.dexcar.session.StartupRequirements.read(this)
-            if (readiness.automaticStandbyIssues.isNotEmpty()) {
+            val pendingWake = readiness.waitingOnlyForShizuku && serviceStart?.source != null
+            val keepListener = readiness.waitingForStandbyGrant && DexCarRepo.hasStandbyListener &&
+                (intent == null || intent.action == ACTION_LISTEN)
+            if (!pendingWake && !keepListener && readiness.automaticStandbyIssues.isNotEmpty()) {
                 // A sticky restart may restore standby, but it has no original request to authorize a preference write.
                 if (serviceStart != null && !DexCarRepo.isCarPlayServiceStartCurrent(serviceStart, automatic)) {
                     return ignoreServiceStart(startId)
                 }
-                if (readiness.bluetoothEnabled && serviceStart != null) {
+                if (readiness.bluetoothEnabled && !readiness.waitingForStandbyGrant && serviceStart != null) {
                     DexCarRepo.disableAutoConnectAfterServiceCheck(this, serviceStart)
                 }
                 leaveForeground()
                 releaseLocks()
                 isRunning = false
-                stopSelf()
+                stopSelfResult(startId)
                 return START_NOT_STICKY
             }
         }
@@ -166,6 +190,11 @@ class DexCarService : Service() {
         if (listeningOnly) releaseLocks() else acquireLocks()
         isRunning = true
         observeProjection()
+        if (discoveryNotificationWatcher == null) discoveryNotificationWatcher = serviceScope.launch {
+            ReconnectDiscoverability.bmwInvitationOffer.collect {
+                if (isRunning && foregroundTypes != 0) refreshNotification()
+            }
+        }
         if (device != null && serviceStart?.source is ProjectionTargetEpoch.Wake.Acl) {
             runCatching {
                 AutoStart.handler?.invoke(applicationContext, device, true, serviceStart.source.observedAt, serviceStart)
@@ -278,8 +307,11 @@ class DexCarService : Service() {
 
     private suspend fun watchHeartbeat(owner: Long, generation: Any, scheduler: String) = ProjectionHeartbeat.monitor { gap ->
         serviceScope.launch(Dispatchers.IO) {
+            if (!projectionCurrent(owner, generation)) return@launch
+            val state = if (DexCarRepo.logRecording)
+                io.github.q1029436821.dexcar.session.AudioScheduling.backgroundState(this@DexCarService) else ""
             if (projectionCurrent(owner, generation))
-                DexCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs}")
+                DexCarRepo.log("FREEZE: engine=$owner scheduler=$scheduler elapsed_gap_ms=${gap.elapsedMs} uptime_gap_ms=${gap.uptimeMs} suspend_ms=${gap.suspendMs} $state")
         }
     }
 
@@ -307,11 +339,32 @@ class DexCarService : Service() {
     }
 
     /** 渠道已在 DexCarApp 创建（CHANNEL_LINK + R.string.notification_channel_link）。 */
+    private var notificationLocales: android.os.LocaleList? = null
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (notificationLocales == newConfig.locales) return
+        if (foregroundTypes == 0) return
+        refreshNotification()
+    }
+
+    private fun refreshNotification() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        getSystemService(android.app.NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
+    }
+
     private fun buildNotification(starting: Boolean = false): Notification {
+        notificationLocales = resources.configuration.locales
+        val standby = if (!starting && listeningOnly && SettingsStore.autoConnect && !DexCarRepo.hasCurrentSession)
+            DexCarRepo.standbyMode else null
+        val aclDiscovery = !starting && standby != Standby.MANUAL_PAUSE &&
+            ReconnectDiscoverability.bmwInvitationOffer.value?.urgent == true
         // **点通知回 App 首页**（2026-10-31）：之前这条例行通知点了没反应。
         // 用 MainActivity 的 launcher intent，FLAG_ACTIVITY_SINGLE_TOP+RESET_TASK_IF_NEEDED
         // 保证不叠任务栈、回到已存在的实例（不会重建界面丢状态）。
         val open = Intent(this, io.github.q1029436821.dexcar.ui.MainActivity::class.java).apply {
+            if (aclDiscovery) action = io.github.q1029436821.dexcar.ui.MainActivity.ACTION_SHOW_PROJECTION
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -324,16 +377,38 @@ class DexCarService : Service() {
             open,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
         )
+        val status = when {
+            starting -> getString(R.string.notification_start)
+            aclDiscovery -> getString(R.string.notification_allow_discoverability)
+            standby == Standby.MANUAL_PAUSE -> getString(R.string.notification_standby_paused)
+            identityOnly -> getString(R.string.notification_identity)
+            listeningOnly -> getString(R.string.notification_listen)
+            else -> getString(R.string.notification_connected)
+        }
         return NotificationCompat.Builder(this, DexCarApp.CHANNEL_LINK)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle(getString(R.string.notification_link_title))
-            .setContentText(when {
-                starting -> "正在启动车机连接"
-                identityOnly -> "iPhone 身份已保留，自动连接暂停中"
-                listeningOnly -> "正在监听车机，等待自动连接"
-                else -> "正在保持与车机的连接"
-            })
+            .setContentText(status)
             .setContentIntent(pending)
+            .apply {
+                if (standby != null && !aclDiscovery) {
+                    val pause = standby == Standby.LISTENING
+                    val command = serviceIntent(this@DexCarService, ACTION_STANDBY)
+                        .putExtra(EXTRA_STANDBY, standby.name)
+                    val action = android.app.PendingIntent.getForegroundService(this@DexCarService, 810 + standby.ordinal,
+                        command, android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+                    val label = getString(if (pause) R.string.notification_pause else R.string.notification_resume)
+                    // Some system shades hide action rows. Expose the same command when collapsed.
+                    setCustomContentView(android.widget.RemoteViews(packageName, R.layout.notification_standby).apply {
+                        setTextViewText(R.id.standby_status, status)
+                        setTextViewText(R.id.standby_action, label)
+                        setOnClickPendingIntent(R.id.standby_action, action)
+                    })
+                    setStyle(NotificationCompat.BigTextStyle().bigText(status))
+                    addAction(if (pause) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, label, action)
+                }
+            }
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setAutoCancel(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -357,6 +432,8 @@ class DexCarService : Service() {
         /** 上车：车机 ACL 连上时（经 AutoStart.handler）拉起本服务。 */
         const val ACTION_START = "io.github.q1029436821.dexcar.action.AUTO_START"
         private const val ACTION_IDENTITY = "io.github.q1029436821.dexcar.action.IDENTITY_ONLY"
+        private const val ACTION_STANDBY = "io.github.q1029436821.dexcar.action.STANDBY"
+        private const val EXTRA_STANDBY = "io.github.q1029436821.dexcar.extra.STANDBY"
         private const val ACTION_LISTEN = "io.github.q1029436821.dexcar.action.LISTEN"
         private const val ACTION_SESSION = "io.github.q1029436821.dexcar.action.SESSION"
         private const val ACTION_COMPANION = "io.github.q1029436821.dexcar.action.COMPANION"

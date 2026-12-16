@@ -239,3 +239,9 @@ private fun QuickCard(
         }
     }
 }
+
+
+internal fun io.github.q1029436821.dexcar.session.StartupReadiness.radioSettingsEntries(): List<Pair<Int, String>> = buildList {
+    if (!bluetoothEnabled) add(io.github.q1029436821.dexcar.R.string.phone_open_bluetooth_settings to android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)
+    if (!wifiEnabled) add(io.github.q1029436821.dexcar.R.string.phone_open_wifi_settings to android.provider.Settings.ACTION_WIFI_SETTINGS)
+}

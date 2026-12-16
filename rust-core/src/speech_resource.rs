@@ -8,15 +8,17 @@ use crate::{bplist,modes::{AuxTransition,CallAudioTransition,Modes},rtsp::RtspCh
 pub use crate::modes::{SpeechLease,NavigationLease};
 pub(crate) use crate::modes::CallAudioLease;
 use crate::aux_audio::NavigationOutput;
+use crate::call_audio::CallTrace;
 
-pub(crate) struct BmwNavigationAudio {
+pub(crate) struct NavigationAudio {
+    pub profile: &'static str,
     pub input: Arc<crate::aux_audio::Input>,
     pub self_capture: bool,
     pub independent_output: bool,
     pub pipeline: Arc<Mutex<crate::pipeline::Pipeline>>,
 }
 
-impl BmwNavigationAudio {
+impl NavigationAudio {
     fn output(&self, modes: &Modes) -> NavigationOutput {
         self.with_output(modes, |output| output)
     }
@@ -45,7 +47,7 @@ impl BmwNavigationAudio {
                 pipeline.audio_packets_written, pipeline.audio_signal_packets)
         };
         let mono_ns = crate::timing::monotonic_nanos();
-        crate::emit_log(&format!("NAVIGATION-RESOURCE: RTSP#{rtsp} profile=bmw_id85 route={route} appStateID=3 declaration={declaration} mono_ns={mono_ns}"));
+        crate::emit_log(&format!("NAVIGATION-RESOURCE: RTSP#{rtsp} profile={} route={route} appStateID=3 declaration={declaration} mono_ns={mono_ns}", self.profile));
         crate::emit_log(&format!("AUDIO-SOURCE: RTSP#{rtsp} route={route} navigation_output={output:?} main_type={stream:?} codec={codec} sender_ready={ready} owner_phone={owner_phone} rtp_packets={sent} signal_packets={signal} receiver_audio=unknown mono_ns={mono_ns}"));
     }
 }
@@ -68,7 +70,7 @@ pub(crate) fn with_projected_route_write(generation: Option<u64>, write: &mut dy
     }), write)
 }
 
-enum CallAck { Accepted, Rejected, Unconfirmed }
+enum CallAck { Accepted, Rejected, Withdrawn, Unconfirmed }
 
 pub struct SpeechResource {
     pub control:Arc<RtspChannel>,
@@ -85,7 +87,7 @@ impl SpeechResource {
     pub fn speech_valid(&self,lease:&SpeechLease)->bool {lease.valid(&self.modes.lock())}
     #[cfg(test)]
     fn navigation_valid(&self,lease:&NavigationLease)->bool {lease.valid(&self.modes.lock())}
-    pub(crate) async fn borrow_for_call(&self, attempted: &mut Option<(u64, u64, u64)>,
+    pub(crate) async fn borrow_for_call(&self, attempted: &mut Option<(u64, u64, u64)>, trace: CallTrace,
         offer_is_live: impl FnOnce() -> bool) -> Option<CallAudioLease> {
         let _serial = self.serial.lock().await;
         if !offer_is_live() { return None; }
@@ -97,27 +99,36 @@ impl SpeechResource {
             *attempted = Some(epochs);
             proposal
         };
-        let reconcile = match self.call_declaration(&proposal.declaration()).await {
+        let reconcile = match self.call_declaration(&proposal.declaration(), "borrow_for_call", 1, trace,
+            |modes| proposal.is_current(modes)).await {
             CallAck::Accepted => {
                 if self.commit_call_audio(&proposal) { return Some(lease); }
                 true
             }
-            CallAck::Rejected => false,
+            CallAck::Rejected | CallAck::Withdrawn => false,
             CallAck::Unconfirmed => true,
         };
-        if reconcile && !self.reconcile_call_modes().await {
+        if reconcile && !self.reconcile_call_modes(trace).await {
             crate::emit_log("CALL-AUDIO: pending borrow state could not be reconciled; close session");
             self.control.close();
         }
         None
     }
 
-    pub(crate) async fn return_call_borrow(&self, lease: &CallAudioLease) -> bool {
+    pub(crate) async fn return_call_borrow(&self, lease: &CallAudioLease, trace: CallTrace) -> bool {
         let _serial = self.serial.lock().await;
         let proposal = self.modes.lock().call_audio_end(lease);
-        let Some(proposal) = proposal else { return true; };
-        matches!(self.call_declaration(&proposal.declaration()).await, CallAck::Accepted)
-            && self.commit_call_audio(&proposal)
+        let Some(proposal) = proposal else {
+            trace.log(format_args!("phase=return_call_borrow outcome=lease_no_longer_current"));
+            return true;
+        };
+        if !matches!(self.call_declaration(&proposal.declaration(), "return_call_borrow", 0, trace,
+            |modes| proposal.is_current(modes)).await, CallAck::Accepted) {
+            return false;
+        }
+        let committed = self.commit_call_audio(&proposal);
+        trace.log(format_args!("phase=return_call_borrow committed={committed}"));
+        committed
     }
 
     fn commit_call_audio(&self, proposal: &CallAudioTransition) -> bool {
@@ -134,48 +145,70 @@ impl SpeechResource {
         true
     }
 
-    async fn call_declaration(&self, body: &[u8]) -> CallAck {
-        let reply = self.control.request("POST", "/command", body, "application/x-apple-binary-plist", &[],
-            std::time::Duration::from_secs(2)).await;
-        match reply {
-            Ok(reply) if response_accepted(reply.status(), &reply.body) => CallAck::Accepted,
-            Ok(reply) if response_rejected(reply.status(), &reply.body) => CallAck::Rejected,
-            _ => CallAck::Unconfirmed,
+    async fn call_declaration(&self, body: &[u8], phase: &str, entity: i64, trace: CallTrace,
+        is_current: impl Fn(&Modes) -> bool + Sync) -> CallAck {
+        trace.log(format_args!("phase={phase} request phoneEntity={entity}"));
+        let reply = self.control.request_call_modes(body, &is_current).await;
+        let ack = match &reply {
+            Ok(reply) if response_accepted(reply.status(), &reply.body) => (CallAck::Accepted, "accepted"),
+            Ok(reply) if response_rejected(reply.status(), &reply.body) => (CallAck::Rejected, "rejected"),
+            Err(crate::rtsp::RequestError::Withdrawn) => (CallAck::Withdrawn, "withdrawn_before_write"),
+            _ => (CallAck::Unconfirmed, "unconfirmed"),
+        };
+        match &reply {
+            Ok(reply) => {
+                let business = bplist::parse_rtsp(&reply.body).ok().and_then(|value| value.get("status").and_then(bplist::Value::as_int));
+                trace.log(format_args!("phase={phase} phoneEntity={entity} cseq={:?} rtspStatus={} businessStatus={business:?} bodyBytes={} ack={}",
+                    reply.cseq(), reply.status(), reply.body.len(), ack.1));
+            }
+            Err(_) => trace.log(format_args!("phase={phase} phoneEntity={entity} ack={}", ack.1)),
         }
+        ack.0
     }
 
-    async fn reconcile_call_modes(&self) -> bool {
+    async fn reconcile_call_modes(&self, trace: CallTrace) -> bool {
         for _ in 0..2 {
-            let (epochs, body) = {
+            let (epochs, entity, body) = {
                 let modes = self.modes.lock();
-                (modes.call_audio_epochs(), modes.declaration())
+                (modes.call_audio_epochs(), modes.phone_entity(), modes.declaration())
             };
-            if !matches!(self.call_declaration(&body).await, CallAck::Accepted) { return false; }
-            if self.modes.lock().call_audio_epochs() == epochs { return true; }
+            match self.call_declaration(&body, "reconcile_phone", entity, trace,
+                |modes| modes.call_audio_epochs() == epochs).await {
+                CallAck::Accepted if self.modes.lock().call_audio_epochs() == epochs => return true,
+                CallAck::Accepted | CallAck::Withdrawn => continue,
+                CallAck::Rejected | CallAck::Unconfirmed => return false,
+            }
         }
         false
     }
 
-    pub(crate) async fn set_phone_call(&self, active: bool) -> bool {
+    pub(crate) async fn set_phone_call(&self, active: bool, trace: CallTrace) -> bool {
         let _serial = self.serial.lock().await;
-        let (current, body) = {
+        let phase = if active { "phone_set" } else { "phone_clear" };
+        let (epochs, entity, body) = {
             let modes = self.modes.lock();
             let current = modes.phone_entity();
-            let next = i64::from(active);
-            if current == next && active { return true; }
-            if current == 2 { return !active; }
+            if active && current == 1 { return true; }
+            if active && current == 2 { return false; }
             if active && !modes.audio_owned() { return false; }
+            // An in-flight phone-owned declaration may have reached the receiver
+            // while a receiver-owned call replaced it locally. Reassert that call's
+            // entity to clear the phone's claim without ending the receiver's call.
+            let entity = if !active && current == 2 { 2 } else { i64::from(active) };
             let mut proposed = modes.clone();
-            proposed.set_phone_entity(next);
-            (current, proposed.declaration())
+            proposed.set_phone_entity(entity);
+            (modes.call_audio_epochs(), entity, proposed.declaration())
         };
-        let accepted = self.control.request("POST", "/command", &body, "application/x-apple-binary-plist", &[],
-            std::time::Duration::from_secs(2)).await.is_ok_and(|reply| response_accepted(reply.status(), &reply.body));
-        if !accepted { return false; }
-        let mut modes = self.modes.lock();
-        if modes.phone_entity() != current { return false; }
-        modes.set_phone_entity(i64::from(active));
-        true
+        if !matches!(self.call_declaration(&body, phase, entity, trace,
+            |modes| modes.call_audio_epochs() == epochs).await, CallAck::Accepted) { return false; }
+        let committed = {
+            let mut modes = self.modes.lock();
+            let current = modes.call_audio_epochs() == epochs;
+            if current { modes.set_phone_entity(entity); }
+            current
+        };
+        trace.log(format_args!("phase={phase} phoneEntity={entity} phoneEpoch={} audioEpoch={} committed={committed}", epochs.0, epochs.1));
+        committed
     }
     pub async fn begin_speech(&self,user_initiated:bool)->Option<SpeechLease> {
         let _serial=self.serial.lock().await;
@@ -219,7 +252,7 @@ impl SpeechResource {
     pub(crate) async fn follow_navigation_route(&self, shutdown: Arc<crate::shutdown::EngineShutdown>,
         route_generation: impl Fn() -> Option<Option<u64>> + Sync,
         with_route_write: impl Fn(Option<u64>, &mut dyn FnMut() -> std::io::Result<usize>) -> Option<std::io::Result<usize>> + Sync,
-        bmw_audio: Option<BmwNavigationAudio>) {
+        navigation_audio: Option<NavigationAudio>) {
         const POLL: Duration = Duration::from_millis(250);
         const RETRY: Duration = Duration::from_secs(1);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + POLL, POLL);
@@ -241,9 +274,9 @@ impl SpeechResource {
             let (receiver_epoch, audio_output) = {
                 let modes = self.modes.lock();
                 (modes.navigation_receiver_epoch(),
-                    source_route.and_then(|route| bmw_audio.as_ref().map(|audio| (route, audio.output(&modes)))))
+                    source_route.and_then(|route| navigation_audio.as_ref().map(|audio| (route, audio.output(&modes)))))
             };
-            if let Some(audio) = &bmw_audio {
+            if let Some(audio) = &navigation_audio {
                 self.control.set_unclaimed_hud_route(source_route, receiver_epoch);
                 if audio_output != logged_output {
                     logged_output = audio_output;
@@ -283,15 +316,15 @@ impl SpeechResource {
             let previous_wire_state = Mutex::new(None);
             let expected_output = if active { NavigationOutput::Independent } else { NavigationOutput::Mixed };
             let audio_path_current = || source_route.is_none() ||
-                bmw_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == expected_output);
+                navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == expected_output);
             let check = |write: &mut dyn FnMut() -> std::io::Result<usize>| {
                 // Match the cluster sender's modes -> shutdown -> RTSP lock order.
                 let mut modes = self.modes.lock();
-                if !modes.aux_transition_current(&proposal) { return None; }
+                if !modes.navigation_write_current(&proposal) { return None; }
                 let mut changed = false;
                 let result = shutdown.while_running(|| self.control.while_session_live(|| {
                     self.control.without_pending_native_navigation(|| with_route_write(source_route, &mut || {
-                        let Some(audio) = bmw_audio.as_ref().filter(|_| source_route.is_some()) else { return write(); };
+                        let Some(audio) = navigation_audio.as_ref().filter(|_| source_route.is_some()) else { return write(); };
                         audio.with_output(&modes, |output| {
                             if output != expected_output {
                                 changed = true;
@@ -328,7 +361,7 @@ impl SpeechResource {
                 // change. Retain that lease for release, but require fresh proof for replay.
                 let confirmed = generation.zip(new_lease.clone())
                     .filter(|(route, _)| route_generation() == Some(Some(*route)) &&
-                        bmw_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == NavigationOutput::Independent));
+                        navigation_audio.as_ref().is_none_or(|audio| audio.output(&self.modes.lock()) == NavigationOutput::Independent));
                 *self.control.navigation_confirmation.lock() = confirmed;
                 lease = new_lease;
                 crate::emit_log(&format!("NAVIGATION-RESOURCE: route active={active} acknowledged"));
@@ -363,13 +396,13 @@ impl SpeechResource {
     }
 }
 fn response_rejected(status: u16, body: &[u8]) -> bool {
-    (400..500).contains(&status) || (status == 200 && bplist::parse(body).ok()
+    (400..500).contains(&status) || (status == 200 && bplist::parse_rtsp(body).ok()
         .and_then(|body| body.get("status").and_then(bplist::Value::as_int)).is_some_and(|status| status != 0))
 }
 fn response_accepted(status:u16,body:&[u8])->bool {
     if status!=200 {return false;}
     if body.is_empty() {return true;}
-    let Ok(value)=bplist::parse(body) else {return false;};
+    let Ok(value)=bplist::parse_rtsp(body) else {return false;};
     value.as_dict().is_some() && match value.get("status") {None=>true,Some(status)=>status.as_int()==Some(0)}
 }
 
@@ -410,6 +443,36 @@ mod tests {
         let (control, _) = RtspChannel::spawn(r, w, None);
         let modes = Arc::new(Mutex::new(Modes::box_initial()));
         (Arc::new(SpeechResource::new(control, modes, Arc::new(AtomicBool::new(false)))), peer)
+    }
+
+    #[tokio::test]
+    async fn queued_call_cleanup_drops_the_old_receiver_call_at_the_writer() {
+        let (resource, mut peer) = route_fixture().await;
+        let trace = CallTrace::new(resource.control.trace_id(), 1, 1);
+        resource.modes.lock().set_phone_entity(2);
+        let writer = resource.control.hold_writer_for_test().await;
+        let old_cleanup = resource.set_phone_call(false, trace);
+        tokio::pin!(old_cleanup);
+        tokio::select! {
+            biased;
+            _ = &mut old_cleanup => panic!("cleanup should wait for the RTSP writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        resource.modes.lock().set_phone_entity(0);
+        drop(writer);
+
+        assert!(!tokio::time::timeout(Duration::from_millis(200), &mut old_cleanup).await
+            .expect("superseded cleanup should finish without waiting for a reply"));
+        assert!(tokio::time::timeout(Duration::from_millis(30), peer.read_u8()).await.is_err());
+        let cleanup = resource.set_phone_call(false, trace);
+        let acknowledge = async {
+            let message = request(&mut peer).await;
+            let body = bplist::parse(&message.body).unwrap();
+            let apps = body.get("params").unwrap().get("appStates").unwrap().as_array().unwrap();
+            assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(0));
+            ack(&mut peer, &message, 200).await;
+        };
+        assert!(tokio::join!(cleanup, acknowledge).0);
     }
 
     fn receiver_navigation(modes: &mut Modes, active: bool) {
@@ -531,15 +594,20 @@ mod tests {
 
     #[tokio::test]
     async fn bmw_mixed_navigation_keeps_hud_without_claiming_the_car_audio_source() {
-        assert_bmw_hud_without_audio_claim(false).await;
+        assert_hud_without_audio_claim("bmw_id85", false).await;
+    }
+
+    #[tokio::test]
+    async fn cadillac_mixed_navigation_keeps_hud_without_claiming_the_car_audio_source() {
+        assert_hud_without_audio_claim("gm_cadillac", false).await;
     }
 
     #[tokio::test]
     async fn bmw_hud_does_not_wait_for_independent_navigation_audio() {
-        assert_bmw_hud_without_audio_claim(true).await;
+        assert_hud_without_audio_claim("bmw_id85", true).await;
     }
 
-    async fn assert_bmw_hud_without_audio_claim(independent_output: bool) {
+    async fn assert_hud_without_audio_claim(profile: &'static str, independent_output: bool) {
         let (resource, mut peer) = route_fixture().await;
         let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
         let worker = tokio::spawn({
@@ -548,8 +616,8 @@ mod tests {
             async move {
                 resource.follow_navigation_route(shutdown, || Some(Some(7)),
                     |route, write| (route == Some(7)).then(write),
-                    Some(BmwNavigationAudio {
-                        input: Arc::new(crate::aux_audio::Input::default()), self_capture: false,
+                    Some(NavigationAudio {
+                        profile, input: Arc::new(crate::aux_audio::Input::default()), self_capture: false,
                         independent_output, pipeline: Arc::new(Mutex::new(crate::pipeline::Pipeline::new())),
                     })).await
             }
@@ -798,6 +866,76 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             while resource.modes.lock().navigation_begin().is_some() { tokio::task::yield_now().await; }
         }).await.unwrap();
+        shutdown.request(false);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_lincoln_announces_full_modes_on_route_start_and_end() {
+        for profile in ["bmw_id85", "lincoln_generic"] {
+            let (resource, mut peer) = route_fixture().await;
+            resource.modes.lock().set_receiver_profile(profile);
+            let active = Arc::new(AtomicBool::new(true));
+            let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+            let worker = tokio::spawn({
+                let (resource, active, shutdown) = (resource.clone(), active.clone(), shutdown.clone());
+                async move { resource.follow_test_navigation_route(shutdown, || Some(active.load(Ordering::Acquire).then_some(1))).await }
+            });
+            for entity in [1, 0] {
+                let msg = request(&mut peer).await;
+                assert_eq!(navigation_entity(&msg), entity);
+                let mode = bplist::parse(&msg.body).unwrap();
+                let params = mode.get("params").unwrap();
+                let apps = params.get("appStates").unwrap().as_array().unwrap();
+                if profile == "lincoln_generic" {
+                    assert_eq!(apps.len(), 3);
+                    assert_eq!(apps[0].get("speechMode").and_then(Value::as_int), Some(-1));
+                    assert_eq!(apps[1].get("entity").and_then(Value::as_int), Some(if entity == 1 { 0 } else { 2 }));
+                    let snapshot = resource.modes.lock().snapshot();
+                    assert_eq!(bplist::encode(params.get("resources").unwrap()), bplist::encode(snapshot.get("resources").unwrap()));
+                } else {
+                    assert_eq!(apps.len(), 1);
+                    assert!(params.get("resources").is_none());
+                }
+                ack(&mut peer, &msg, 200).await;
+                if entity == 1 {
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while !resource.control.confirmed_navigation(1) { tokio::task::yield_now().await; }
+                    }).await.unwrap();
+                    assert!(resource.control.with_hud_lane_grant(1, None, |_| ()).is_some());
+                    resource.modes.lock().set_phone_entity(2);
+                    active.store(false, Ordering::Release);
+                }
+            }
+            shutdown.request(false);
+            worker.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn lincoln_rebuilds_queued_navigation_snapshot_but_ack_preserves_later_changes() {
+        let (resource, mut peer) = route_fixture().await;
+        resource.modes.lock().set_receiver_profile("lincoln_generic");
+        let shutdown = Arc::new(crate::shutdown::EngineShutdown::new());
+        let writer = resource.control.hold_writer_for_test().await;
+        let worker = tokio::spawn({
+            let (resource, shutdown) = (resource.clone(), shutdown.clone());
+            async move { resource.follow_test_navigation_route(shutdown, || Some(Some(5))).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while resource.control.last_cseq_for_test() == 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        resource.modes.lock().set_phone_entity(2);
+        drop(writer);
+        let msg = request(&mut peer).await;
+        let expected = resource.modes.lock().navigation_begin().unwrap().0.declaration();
+        assert_eq!(msg.body, expected);
+        resource.modes.lock().set_phone_entity(0);
+        ack(&mut peer, &msg, 200).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !resource.control.confirmed_navigation(5) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(resource.modes.lock().phone_entity(), 0);
         shutdown.request(false);
         worker.await.unwrap();
     }

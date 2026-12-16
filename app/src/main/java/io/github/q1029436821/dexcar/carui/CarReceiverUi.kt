@@ -52,17 +52,19 @@ internal data class ReceiverFocus(val rect: DisplayRect, val direction: Int, val
     }
 
     companion object {
+        fun directionForHeading(heading: Int): Int? = when (heading) {
+            1 -> View.FOCUS_UP
+            2 -> View.FOCUS_DOWN
+            4 -> View.FOCUS_LEFT
+            8 -> View.FOCUS_RIGHT
+            16 -> View.FOCUS_FORWARD
+            32 -> View.FOCUS_BACKWARD
+            else -> null
+        }
+
         fun from(p: JSONObject): ReceiverFocus? {
             fun number(key: String) = (p.opt(key) as? Number)?.toLong()?.takeIf { it in -65535L..65535L }?.toInt()
-            val direction = when (number("focusHeading")) {
-                1 -> View.FOCUS_UP
-                2 -> View.FOCUS_DOWN
-                4 -> View.FOCUS_LEFT
-                8 -> View.FOCUS_RIGHT
-                16 -> View.FOCUS_FORWARD
-                32 -> View.FOCUS_BACKWARD
-                else -> return null
-            }
+            val direction = number("focusHeading")?.let(::directionForHeading) ?: return null
             val rect = DisplayRect(number("originXPixels") ?: return null, number("originYPixels") ?: return null,
                 number("widthPixels")?.takeIf { it >= 0 } ?: return null,
                 number("heightPixels")?.takeIf { it >= 0 } ?: return null)
@@ -83,6 +85,8 @@ internal data class ReceiverUiState(
     val uiNight: Boolean? = null,
     val mapNight: Boolean? = null,
     val limits: UiLimits = UiLimits(),
+    val electronicTollCollectionActive: Boolean? = null,
+    val navigationAidedDrivingActive: Boolean? = null,
     val destination: CarUiDestination? = null,
     val route: UiRequest<CarUiDestination>? = null,
     val focus: UiRequest<ReceiverFocus>? = null,
@@ -96,10 +100,17 @@ internal open class ReceiverUiStore {
     val state = current.asStateFlow()
     private var sequence = 0L
 
-    @Synchronized fun handle(kind: String, payload: String) {
+    @Synchronized fun handle(kind: String, payload: String, externalSource: Boolean = false) {
+        // External sources own primary navigation/focus. Their instrument
+        // renderer still consumes receiver restrictions from this session.
+        if (externalSource && kind != "setLimitedUI" && kind != "updateVehicleInformation") return
         val p = runCatching { JSONObject(payload) }.getOrNull() ?: return
         val old = current.value
         current.value = when (kind) {
+            "updateVehicleInformation" -> old.copy(
+                electronicTollCollectionActive = p.opt("ElectronicTollCollection") as? Boolean ?: old.electronicTollCollectionActive,
+                navigationAidedDrivingActive = p.opt("NavigationAidedDriving") as? Boolean ?: old.navigationAidedDrivingActive,
+            )
             "uiAppearanceUpdate" -> old.copy(uiNight = p.opt("night") as? Boolean ?: return)
             "mapAppearanceUpdate" -> old.copy(mapNight = p.opt("night") as? Boolean ?: return)
             "setLimitedUI" -> {

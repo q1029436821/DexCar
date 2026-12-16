@@ -6,6 +6,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteProfilesTest {
+    @Test fun updatedCatalogBrandCannotChangeBmwCtrlRecovery() {
+        val remote = RemoteProfiles.parseSnapshot("""{"_schema":${RemoteProfiles.SCHEMA},"profiles":[
+            {"id":"bmw_id6","brandId":"mini"},
+            {"id":"bmw_id85","brandId":"mini"},
+            {"id":"bmw_id9","brandId":"mini"},
+            {"id":"motorcycle_generic","brandId":"bmw"},
+            {"id":"generic","brandId":"bmw"},
+            {"id":"bmw_remote_receiver","brandId":"bmw"}
+        ]}""")
+        val effective = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, remote)
+        for ((id, brand) in listOf("bmw_id6" to "mini", "bmw_id85" to "mini", "bmw_id9" to "mini",
+            "motorcycle_generic" to "bmw", "generic" to "bmw", "bmw_remote_receiver" to "bmw")) {
+            val selection = effective.select(id)
+            assertTrue(id, selection.remote)
+            assertEquals(id, brand, selection.profile?.listing?.brandId)
+        }
+        assertEquals(setOf("bmw_id6", "bmw_id85", "bmw_id9", "wireless_carplay_box"),
+            effective.profiles.filter { it.usesBmwCtrlRecovery }.map { it.id }.toSet())
+    }
+
+    @Test fun metadataOnlyCatalogRefreshKeepsTheCoordinatorForAnEligibleProfile() {
+        val original = HeadUnitProfiles.BMW_ID85
+        val remote = RemoteProfiles.parseSnapshot("""{"_schema":${RemoteProfiles.SCHEMA},"versionedProfiles":[
+            {"id":"bmw_id85","label":"iDrive","brandId":"mini","minVersionCode":10716}
+        ]}""")
+        val refreshed = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, remote, 10716)
+            .profiles.single { it.id == original.id }
+        assertEquals("mini", refreshed.listing.brandId)
+        assertEquals(10716, refreshed.minVersionCode)
+        assertTrue(original.matchesCoordinatorProfile(refreshed))
+    }
+
     @Test fun mguUsesResourceLifecycleWithoutChangingBootstrapOrActivationPolicy() {
         val mgu = HeadUnitProfiles.BMW_ID85
         assertTrue(mgu.screenResourceLifecycleEnabled(false))
@@ -47,7 +79,6 @@ class RemoteProfilesTest {
             .single { it.id == "volkswagen_mib" }
         assertEquals(HeadUnitProfiles.VOLKSWAGEN, effective)
         assertTrue(effective.verified)
-        assertTrue(HeadUnitProfiles.MERCEDES_MBUX.verified)
     }
 
     @Test fun cachedSchemaSixCannotDisableAudiHandshakeMessages() {
@@ -216,10 +247,12 @@ class RemoteProfilesTest {
         assertNull(older.select("remote_car").profile)
         assertEquals("Remote Car", older.select("remote_car").label)
         assertTrue(older.select("remote_car").blockReason.orEmpty().contains("10716"))
+        assertEquals(ProfileBlockReason(10716), older.select("remote_car").block)
         assertEquals(HeadUnitProfiles.BMW_ID85, older.select("bmw_id85").profile)
         assertNull(older.select("bmw_id85").blockReason)
         assertNull(older.select("removed_car").profile)
         assertNotNull(older.select("removed_car").blockReason)
+        assertEquals(ProfileBlockReason(null), older.select("removed_car").block)
         val eligible = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, updates, 10716)
         assertEquals("Remote Car", eligible.select("remote_car").profile?.label)
         assertNull(eligible.select("remote_car").blockReason)
@@ -261,6 +294,22 @@ class RemoteProfilesTest {
         val remote = RemoteProfiles.parse(config).associateBy { it.id }
         assertEquals(HeadUnitProfiles.builtin.map { it.id }.toSet(), remote.keys)
         assertEquals(10716, remote.getValue(HeadUnitProfiles.MOTORCYCLE_ID).minVersionCode)
+        assertEquals(10759, remote.getValue(HeadUnitProfiles.LINCOLN_ID).minVersionCode)
+        assertEquals(10764, remote.getValue(HeadUnitProfiles.HONDA_HFT1_ID).minVersionCode)
+        assertEquals(10773, remote.getValue(HeadUnitProfiles.GM_CADILLAC_ID).minVersionCode)
+        assertEquals(10789, remote.getValue(HeadUnitProfiles.LANTONDA_T113_ID).minVersionCode)
+        assertEquals(10788, remote.getValue("citroen_visteon").minVersionCode)
+        assertEquals(10788, remote.getValue("wireless_carplay_box").minVersionCode)
+        assertEquals(10790, remote.getValue(HeadUnitProfiles.AUDI_HCP3_ID).minVersionCode)
+        val old = HeadUnitProfiles.builtin.filterNot { it.id == HeadUnitProfiles.AUDI_HCP3_ID }
+        val snapshot = RemoteProfiles.parseSnapshot(config)
+        for (version in listOf(10788, 10789)) {
+            val oldCatalog = RemoteProfiles.mergeCatalog(old, snapshot, version)
+            assertNull(oldCatalog.select(HeadUnitProfiles.AUDI_HCP3_ID).profile)
+            assertEquals(HeadUnitProfiles.AUDI_MIB3, oldCatalog.select("audi_mib3").profile)
+        }
+        val current = RemoteProfiles.mergeCatalog(HeadUnitProfiles.builtin, snapshot, 10790)
+        assertTrue(current.select(HeadUnitProfiles.AUDI_HCP3_ID).profile?.preserveAudioAfterRfcomm == true)
         for (builtin in HeadUnitProfiles.builtin) {
             // Display copy may differ, transport and lifecycle policies must not drift.
             val actual = remote.getValue(builtin.id)
@@ -269,6 +318,20 @@ class RemoteProfilesTest {
                 pairingHint = actual.pairingHint, minVersionCode = actual.minVersionCode,
             ), actual)
         }
+    }
+
+    @Test fun lincolnRemainsInboundWhenAProfileOverrideEnablesDialing() {
+        val id = HeadUnitProfiles.LINCOLN_ID
+        assertFalse(RemoteProfiles.canOverrideBuiltin(id, 12))
+        val override = RemoteProfiles.parse("""{"_schema":13,"profiles":[
+            {"id":"$id","allowOutboundIap2":true,"dropProfilesBeforeIap2":true,"openEaSessions":true,
+             "advertiseOnCurrentWifi":true}
+        ]}""")
+        val profile = RemoteProfiles.merge(HeadUnitProfiles.builtin, override, 13).single { it.id == id }
+        assertFalse(profile.allowOutboundIap2)
+        assertFalse(profile.dropProfilesBeforeIap2)
+        assertFalse(profile.openEaSessions)
+        assertFalse(profile.advertiseOnCurrentWifi)
     }
     @Test fun cachedSchemaFourCannotReenableBmwAudioProfileDrops() {
         val stale = RemoteProfiles.parse("""{"_schema":4,"profiles":[

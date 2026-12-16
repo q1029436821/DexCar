@@ -63,6 +63,9 @@ internal class YadeaTransport(
                 throw IOException("无法连接仪表投屏端口 TCP $tcpPort（${error.localizedMessage}）", error)
             }
             opened.udp.connect(InetSocketAddress(address, udpPort))
+            runCatching {
+                opened.udp.sendBufferSize = maxOf(opened.udp.sendBufferSize, UDP_SEND_BUFFER_BYTES)
+            }
 
             val active = Session(opened)
             active.write(YadeaWire.startup(LocalDateTime.now()))
@@ -81,11 +84,16 @@ internal class YadeaTransport(
     }
 
     /** The caller supplies an encoded frame and paces delivery at the returned display FPS. */
-    fun sendJpeg(jpeg: ByteArray, capturedAtMs: Long = System.currentTimeMillis()) {
+    fun sendJpeg(
+        jpeg: ByteArray,
+        capturedAtMs: Long = System.currentTimeMillis(),
+        canSend: () -> Boolean = { true },
+    ): Boolean {
         require(jpeg.isNotEmpty()) { "Yadea JPEG is empty" }
+        if (!canSend()) return false
         val active = activeSession()
-        try {
-            YadeaWire.forEachImageDatagram(jpeg, active.nextSequence++, capturedAtMs) { datagram ->
+        return try {
+            YadeaWire.forEachImageDatagram(jpeg, active.nextSequence++, capturedAtMs, canSend) { datagram ->
                 active.sockets.udp.send(DatagramPacket(datagram, datagram.size))
             }
         } catch (error: IOException) {
@@ -213,6 +221,7 @@ internal class YadeaTransport(
         const val STOP_TIMEOUT_MS = 5_000L
         const val HEALTH_READ_TIMEOUT_MS = 1
         const val HEARTBEAT_INTERVAL_NANOS = 1_000_000_000L
+        const val UDP_SEND_BUFFER_BYTES = 1_048_576
         val stopTimer = ScheduledThreadPoolExecutor(1) { task ->
             Thread(task, "yadea-stop-deadline").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }

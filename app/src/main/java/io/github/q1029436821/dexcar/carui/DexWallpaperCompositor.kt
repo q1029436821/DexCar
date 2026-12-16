@@ -1,9 +1,12 @@
 package io.github.q1029436821.dexcar.carui
 
+import android.app.WallpaperManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -349,10 +352,67 @@ void main() {
             return compositor
         }
 
-        /** 相册里选好的图片会拷到应用私有目录，这里只负责解码。 */
-        fun loadWallpaper(context: android.content.Context): Bitmap? {
-            val path = CarUiSettings.dexWallpaperPath ?: return null
-            return runCatching { BitmapFactory.decodeFile(path) }.getOrNull()
+        /**
+         * 壁纸来源：
+         * 1. 应用内「DeX 桌面壁纸」选的图片（私有目录文件）；
+         * 2. 没选过时回退到系统当前壁纸。用户在三星 DeX 桌面长按 → 壁纸 设置完成后，
+         *    虚拟屏没有 wallpaper 窗口，只能由这里读出系统壁纸再垫到底下。
+         */
+        fun loadWallpaper(context: Context): Bitmap? {
+            val path = CarUiSettings.dexWallpaperPath
+            if (path != null) {
+                BitmapFactory.decodeFile(path)?.let { return it }
+            }
+            return loadSystemWallpaper(context)
+        }
+
+        /**
+         * 三星 DeX 桌面壁纸是独立的 WallpaperManager 类型（dumpsys wallpaper 里 mWhich=0x9，
+         * 文件 /data/system/users/0/wallpaper_desktop；标准 FLAG_SYSTEM=1、FLAG_LOCK=2，
+         * 三星扩展位 8）。优先取 9；取不到再退回普通系统壁纸。
+         */
+        private const val DEX_WALLPAPER_WHICH = 9
+
+        private fun loadSystemWallpaper(context: Context): Bitmap? {
+            val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull() ?: return null
+            runCatching {
+                wm.getWallpaperFile(DEX_WALLPAPER_WHICH)?.use { pfd ->
+                    BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor)
+                }
+            }.getOrNull()?.let { return it }
+            runCatching { wm.getDrawable(DEX_WALLPAPER_WHICH) }.getOrNull()?.let { drawable ->
+                drawableToBitmap(drawable)?.let { return it }
+            }
+            return runCatching { wm.drawable }.getOrNull()?.let { drawableToBitmap(it) }
+        }
+
+        private fun drawableToBitmap(drawable: android.graphics.drawable.Drawable): Bitmap? {
+            if (drawable is BitmapDrawable) return drawable.bitmap
+            val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1920
+            val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: 1080
+            return runCatching {
+                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                    Canvas(bmp).also { canvas ->
+                        drawable.setBounds(0, 0, canvas.width, canvas.height)
+                        drawable.draw(canvas)
+                    }
+                }
+            }.getOrNull()
+        }
+
+        /** 用于会话期间检测壁纸变化；自定义壁纸看文件时间，否则看系统/DeX 壁纸 id。 */
+        fun wallpaperSignature(context: Context): String {
+            val path = CarUiSettings.dexWallpaperPath
+            if (path != null) {
+                val file = java.io.File(path)
+                return "file:${file.lastModified()}:${file.length()}"
+            }
+            return runCatching {
+                val wm = WallpaperManager.getInstance(context)
+                val dexId = runCatching { wm.getWallpaperId(DEX_WALLPAPER_WHICH) }.getOrDefault(-1)
+                val sysId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
+                "system:$dexId:$sysId"
+            }.getOrDefault("system:?")
         }
     }
 }

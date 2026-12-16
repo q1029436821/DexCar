@@ -44,7 +44,8 @@ object Iap2Csm {
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
     class Parser {
         private var buffer = ByteArray(0)
-        private var receivedBytes = 0L
+        internal var receivedBytes = 0L
+            private set
 
         internal val pendingFrameOffset: Long? get() =
             (receivedBytes - buffer.size).takeIf { buffer.firstOrNull() == 0x40.toByte() }
@@ -56,6 +57,10 @@ object Iap2Csm {
         internal fun pendingMayBe(messageId: Int): Boolean = buffer.firstOrNull() == 0x40.toByte() &&
             (buffer.size < 5 || buffer[4] == (messageId ushr 8).toByte()) &&
             (buffer.size < HEADER_BYTES || buffer[5] == messageId.toByte())
+
+        internal fun pendingMayBeEmpty(messageId: Int): Boolean = buffer.size < HEADER_BYTES &&
+            (buffer.size < 3 || buffer[2] == 0.toByte()) &&
+            (buffer.size < 4 || buffer[3] == HEADER_BYTES.toByte()) && pendingMayBe(messageId)
 
         fun offer(chunk: ByteArray): List<Frame> = buildList {
             offerWithOffsets(chunk) { frame, _ -> add(frame) }

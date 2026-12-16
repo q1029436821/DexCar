@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.settings
 
 import android.content.SharedPreferences
+import io.github.q1029436821.dexcar.bluetooth.CarTargetPolicy
 import io.github.q1029436821.dexcar.net.PhoneIdentitySnapshot
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.test.runTest
@@ -12,6 +13,54 @@ class PhoneIdentityPreferencesTest {
     private val receiverB = "24:66:77:88:99:00"
     private val generated = "F6:6F:1B:BF:FC:CE"
     private val hardware = "84:AE:DE:56:D3:76"
+
+    @Test fun invalidLegacyTargetCannotBlockFirstPairing() {
+        for (address in listOf("24:11:22:33:44", "FF:FF:FF:FF:FF:FF", " ff:ff:ff:ff:ff:ff ")) {
+            withPreferences(mapOf("target_car_mac" to address, "target_car_name" to "Old car",
+                "paired_cars" to setOf("$receiverA|Previously paired|1"))) {
+                assertNull(address, SettingsStore.targetCarMac)
+                assertNull(address, SettingsStore.targetCarName)
+                assertTrue(address, CarTargetPolicy.acceptsIncoming(SettingsStore.targetCarMac, receiverB))
+                assertTrue(address, SettingsStore.isCarPaired(receiverA))
+            }
+        }
+    }
+
+    @Test fun validLegacyTargetAndItsNameKeepTheirPairingFilter() = withPreferences(
+        mapOf("target_car_mac" to receiverA.lowercase(), "target_car_name" to "Selected car")
+    ) {
+        assertEquals(receiverA, SettingsStore.targetCarMac)
+        assertEquals("Selected car", SettingsStore.targetCarName)
+        assertTrue(CarTargetPolicy.acceptsIncoming(SettingsStore.targetCarMac, receiverA))
+        assertFalse(CarTargetPolicy.acceptsIncoming(SettingsStore.targetCarMac, receiverB))
+        for (address in listOf("24:66:77:88:99", "FF:FF:FF:FF:FF:FF")) {
+            SettingsStore.setTargetCar(address, "Invalid target")
+            assertNull(address, SettingsStore.targetCarMac)
+            assertNull(address, SettingsStore.targetCarName)
+        }
+    }
+
+    @Test fun profileFallbackIsLocalizedOnlyForDisplayAndNeverBecomesATargetAlias() = withPreferences {
+        SettingsStore.markCarPaired(receiverA, "丰田 Toyota", "toyota_wildlander")
+        val history = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+        assertEquals("Toyota", history.displayName { id -> "Toyota".takeIf { id == "toyota_wildlander" } })
+        assertNull(history.deviceName)
+        assertTrue(SettingsStore.isCarPaired(receiverA))
+        assertNotNull(SettingsStore.pairedCarAt(receiverA))
+
+        SettingsStore.markCarPaired(receiverA, "丰田 Toyota")
+        val named = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+        assertEquals("丰田 Toyota", named.displayName { "Toyota" })
+        assertEquals("丰田 Toyota", named.deviceName)
+    }
+
+    @Test fun unnamedReconnectPreservesAnAmbiguousHistoricalAlias() =
+        withPreferences(mapOf("paired_cars" to setOf("$receiverA|丰田 Toyota|1"))) {
+            SettingsStore.markCarPaired(receiverA, "丰田 Toyota", "toyota_wildlander")
+            val historical = PairedReceiver.fromRecord(SettingsStore.pairedCars.single())!!
+            assertEquals("丰田 Toyota", historical.deviceName)
+            assertEquals("丰田 Toyota", historical.displayName { "Toyota" })
+        }
 
     @Test fun clearingManualAddressAlsoRevokesThePreviousControllerObservation() =
         withPreferences(mapOf("bmw_id85_observed_hardware_mac" to hardware)) { values ->

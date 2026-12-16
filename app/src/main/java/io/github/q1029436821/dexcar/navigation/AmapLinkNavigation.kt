@@ -1,15 +1,21 @@
 package io.github.q1029436821.dexcar.navigation
 
+import io.github.q1029436821.dexcar.core.RustCoreBridge
+import io.github.q1029436821.dexcar.core.StatusStrings
 import io.github.q1029436821.dexcar.session.DexCarRepo
 
 /** Actual Link type 4 fields, verified against the installed app and a real navigation callback.
  * Maneuver IDs follow AMap's ManeuverIconID, not CarLife TurnKind or CarPlay maneuver enums. */
-internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long = System::currentTimeMillis) {
+internal class AmapLinkNavigationState(private val signalStrings: StatusStrings? = null, private val wallClockMillis: () -> Long = System::currentTimeMillis) {
     private data class NotificationTakeover(
         val displacedGuidance: NavigationCue?,
         var notification: ClusterRouteObservation,
         var joined: Boolean = false,
     )
+    private data class Segment(val icon: Int, val length: Long, val ends: List<AmapTrafficSignal.End>)
+    private var signal: AmapTrafficSignal.Reading? = null
+    private var signalEventAt = Long.MIN_VALUE
+    private data class RoutePlan(val path: Long, val segments: List<Segment?>)
 
     private var counter = 0L
     private var token = 0L
@@ -31,11 +37,25 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private var notificationGuidanceFloor: Long? = null
     private var stoppedByNotification = false
     private var fullGuidanceAt = 0L
+    // Car+ supplies its own arrow. Its Link samples must not confer instrument ownership.
+    private var carPlusEpoch = 0L
+    private var carPlusStartedAt: Long? = null
+    private var carPlusCrossedAt: Long? = null
+    private var pendingCarPlusPath: Long? = null
+    private var selectedFromEpoch: Long? = null
+    private var pendingFromEpoch: Long? = null
+    private val retiredCarPlusPaths = mutableSetOf<Long>()
+    private data class CrossingOrigin(val distance: Long, val remaining: Long)
+    private var beforeDirection: CrossingOrigin? = null
     private var replanning: TimedNavigationCue? = null
     private var lanesAt: Long? = null
     private var initialLanes = emptyList<NavigationLane>()
+    private var routePlan: RoutePlan? = null
+    private var currentPath: Long? = null
+    private var currentSegment: Int? = null
     @Synchronized fun begin(): Long {
         token = ++counter
+        signalEventAt = Long.MIN_VALUE
         resetBindingGuidance()
         cue = null; rawManeuver = null; clearLanes(); replanning = null
         return token
@@ -55,9 +75,24 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
             }
         }
     }
-    @Synchronized fun accept(source: Long, type: Int, data: org.json.JSONObject?, now: Long): Boolean {
+    @Synchronized fun accept(source: Long, type: Int, data: org.json.JSONObject?, now: Long,
+                             carPlus: Boolean = false, receivedAt: Long = now): Boolean {
         if (source == 0L || source != token) return false
         val next = when (type) {
+            1 -> {
+                val plannedPath = pathId(data?.opt("highlightPathID")) ?: return false
+                if (plannedPath != currentPath) signalEventAt = maxOf(signalEventAt, receivedAt)
+                expectCarPlusPath(plannedPath)
+                if (routePlan?.path != plannedPath) replaceRoutePlan(null)
+                return true
+            }
+            2 -> {
+                val plan = parseRoutePlan(data)
+                if (plan != routePlan) signalEventAt = maxOf(signalEventAt, receivedAt)
+                replaceRoutePlan(plan)
+                routePlan?.path?.let(::expectCarPlusPath)
+                return routePlan != null
+            }
             4 -> {
                 // Link may deliver a final guidance sample after the end event. Keep the
                 // terminal cue long enough for the iAP2 worker to publish it.
@@ -78,16 +113,59 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val road = info.optString("nextRouteName").replace('\u0000', ' ').trim().take(100)
                 val currentRoad = info.optString("curRouteName").replace('\u0000', ' ').trim().take(100)
                 val action = maneuvers[maneuver]
+                val path = pathId(info.opt("pathID"))
+                // Only a new route selection can re-enable an earlier path on this binding.
+                // Reject before touching segment, lanes, freshness or route generation.
+                if (carPlus) {
+                    // After a reroute, an anonymous turn cannot prove which trip it belongs to.
+                    if (path == null && retiredCarPlusPaths.isNotEmpty()) return false
+                    if (path in retiredCarPlusPaths || pendingCarPlusPath != null && path != pendingCarPlusPath) return false
+                }
+                val segment = integer(info.opt("curSegIdx"), Int.MAX_VALUE.toLong())?.toInt()
                 // A partial turn can withdraw the old distance on a current route,
                 // but cannot establish or refresh a route by itself.
                 if (distance == null && (action == null || cue?.state != 1 || guidanceExpired(now))) return false
-                val guidance = NavigationCue(listOfNotNull(action?.second, road.takeIf { it.isNotEmpty() }).joinToString(" "),
-                    action?.first, distance, nextRoad = road, currentRoad = currentRoad,
+                val guidance = NavigationCue(listOfNotNull(action?.canonical, road.takeIf { it.isNotEmpty() }).joinToString(" "),
+                    action?.wireType, distance, nextRoad = road, currentRoad = currentRoad, generatedTurnLabel = action?.label,
                     remainingDistanceMeters = routeDistance, remainingTimeSeconds = routeRemainingSeconds,
                     estimatedArrivalEpochSeconds = estimatedArrival)
                 if (!acceptsTakeoverGuidance(guidance, now)) return false
                 val previous = cue
+                val segmentChanged = currentPath != null && path != null &&
+                    (path != currentPath || segment != null && currentSegment != null && segment != currentSegment)
+                // A partial turn also advances currentPath below. Retire the previous
+                // trip now so the next complete sample must establish a new epoch.
+                if (path != null && currentPath != null && path != currentPath) {
+                    if (carPlus) currentPath?.let(retiredCarPlusPaths::add)
+                    carPlusStartedAt = null
+                }
+                val origin = beforeDirection?.takeIf { rawManeuver == maneuver }
+                beforeDirection = null
+                if (pendingCarPlusPath != null && path != pendingCarPlusPath) {
+                    carPlusStartedAt = null
+                    carPlusCrossedAt = null
+                } else if (distance != null && (carPlusStartedAt == null || now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS)) {
+                    selectedFromEpoch = pendingFromEpoch?.takeIf { path == pendingCarPlusPath }
+                    pendingFromEpoch = null
+                    pendingCarPlusPath = null
+                    carPlusEpoch++
+                    carPlusStartedAt = now
+                    carPlusCrossedAt = null
+                } else if (segmentChanged || distance == null) {
+                    // Car+ can repeat its start message as AMap advances to the next segment.
+                    // Require progress on the same path, not just a similar road name.
+                    val oldRemaining = origin?.remaining ?: previous?.remainingDistanceMeters
+                    val oldDistance = origin?.distance ?: previous?.distanceMeters
+                    carPlusCrossedAt = now.takeIf {
+                        distance != null && path != null && path == currentPath && segment != null &&
+                            currentSegment?.let { old -> segment > old } == true &&
+                            oldDistance != null && oldDistance in 0..15 && distance > oldDistance &&
+                            oldRemaining != null && routeDistance != null && routeDistance in distance..oldRemaining &&
+                            now - fullGuidanceAt in 0..5_000
+                    }
+                }
                 val sameJunction = distance != null && previous?.state == 1 && rawManeuver == maneuver &&
+                    !segmentChanged &&
                     (previous.nextRoad.isEmpty() || road.isEmpty() || previous.nextRoad == road) &&
                     (previous.currentRoad.isEmpty() || currentRoad.isEmpty() || previous.currentRoad == currentRoad) &&
                     previous.distanceMeters?.let {
@@ -97,16 +175,56 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                         val progressing = routeDistance != null && previousTotal != null && routeDistance < previousTotal
                         increase < 50 && (it > 15 || increase < if (progressing) 3 else 10)
                     } != false
+                // A crossing can outlive its type-4 packet until Car+ repeats START, but
+                // only while subsequent samples still describe that exact segment.
+                if (carPlusCrossedAt != null && !segmentChanged &&
+                    (!sameJunction || path == null || segment == null || currentSegment == null ||
+                        previous?.nextRoad != road || routeDistance == null ||
+                        previous.remainingDistanceMeters?.let { routeDistance <= it } != true)) {
+                    carPlusCrossedAt = null
+                }
                 if (distance != null && !sameJunction) {
                     // CarWith can still report the preceding turn with the same maneuver and road.
                     sameRoadJunctionChangedAt = now.takeIf { previous?.state == 1 && rawManeuver == maneuver &&
                         road.isNotEmpty() && road == previous.nextRoad }
                 }
+                val passedLight = signal?.let { distance != null && distance < it.metersToTurn } == true
+                if (!sameJunction || path != currentPath || segment != currentSegment || guidanceExpired(now) || passedLight) {
+                    signal = null
+                    signalEventAt = maxOf(signalEventAt, receivedAt)
+                }
                 if ((previous != null && !sameJunction) || !lanesFresh(now)) clearLanes()
                 val lanes = if (previous == null) initialLanes else previous.lanes.takeIf { sameJunction && lanesFresh(now) }.orEmpty()
                 initialLanes = emptyList()
                 rawManeuver = maneuver
-                guidance.copy(lanes = lanes)
+                if (path != null && currentPath != null && path != currentPath && routePlan?.path == currentPath) {
+                    replaceRoutePlan(null)
+                }
+                if (path != null) currentPath = path
+                currentSegment = segment.takeIf { path != null }
+                guidance.copy(lanes = lanes, upcomingManeuver = preview(path, segment, maneuver, distance, routeDistance))
+            }
+            12, 13 -> {
+                if (receivedAt < signalEventAt) return false
+                signalEventAt = receivedAt
+                val old = signal?.takeIf { it.fresh(now) }
+                signal = null
+                val current = cue
+                val plan = routePlan
+                val index = currentSegment
+                if (type == 12 && now - receivedAt in 0 until AmapTrafficSignal.MAX_AGE_MS && current?.state == 1 && current.distanceMeters != null &&
+                    now - fullGuidanceAt in 0..3_000L && pendingCarPlusPath == null && replanning == null &&
+                    plan != null && plan.path == currentPath && index != null &&
+                    data != null && (!data.has("pathID") || pathId(data.opt("pathID")) == currentPath) &&
+                    (!data.has("curSegIdx") || integer(data.opt("curSegIdx"), Int.MAX_VALUE.toLong()) == index.toLong())) {
+                    val segment = plan.segments.getOrNull(index)
+                    if (segment != null && segment.icon == rawManeuver && current.distanceMeters <= segment.length) {
+                        signal = AmapTrafficSignal.read(data, segment.ends, current.distanceMeters, current.maneuver, receivedAt)
+                            ?.takeIf { it.fresh(now) }
+                    }
+                }
+                // A signal never advances the route lease, guidance or lane timestamps.
+                return old != signal
             }
             14 -> {
                 val current = cue
@@ -133,16 +251,24 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
                 val unchanged = rawManeuver == maneuver
                 rawManeuver = maneuver
                 if (unchanged) current else {
+                    signal = null
+                    signalEventAt = maxOf(signalEventAt, receivedAt)
                     // A new direction can arrive before its segment info. Never reuse the old road/distance.
+                    // Preserve only crossing evidence until the next type 4, never for display.
+                    beforeDirection = if (current.distanceMeters != null && current.remainingDistanceMeters != null &&
+                        current.distanceMeters in 0..15 && carPlusStartedAt != null)
+                        CrossingOrigin(current.distanceMeters, current.remainingDistanceMeters) else null
+                    carPlusCrossedAt = null
                     clearLanes()
-                    current.copy(instruction = action?.second.orEmpty(), maneuver = action?.first, distanceMeters = null,
-                        nextRoad = "", currentRoad = "", lanes = emptyList())
+                    current.copy(instruction = action?.canonical.orEmpty(), maneuver = action?.wireType, generatedTurnLabel = action?.label, distanceMeters = null,
+                        nextRoad = "", currentRoad = "", lanes = emptyList(), upcomingManeuver = null)
                 }
             }
             100, 200 -> {
                 if (routeStartedAt == null && notificationTakeover?.joined == false) return false
                 rawManeuver = null
                 clearLanes()
+                clearRoutePlan()
                 val stopped = NavigationCue("", null, null, state = 0)
                 when (type) {
                     100 -> cue?.takeIf { it.state == 2 } ?: stopped
@@ -192,8 +318,20 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     @Synchronized fun routeInProgress(): Boolean? = cue?.let { it.state == 1 }
     @Synchronized fun explicitRouteEnd(): Long = lastExplicitRouteEnd
 
-    @Synchronized fun clusterRoute(now: Long): ClusterRouteObservation {
-        return ClusterRouteObservation(if (stoppedByNotification || guidanceExpired(now)) null else snapshot(now), bindingGuidanceAt,
+    private fun NavigationCue.forHud(now: Long): NavigationCue {
+        val light = signal?.display(now, distanceMeters, signalStrings) ?: return this
+        return copy(hudSignal = light)
+    }
+
+    @Synchronized fun carPlusTrip(now: Long, forHud: Boolean = false): CarPlusLinkTrip? {
+        val start = carPlusStartedAt ?: return null
+        val turn = snapshot(now)?.takeIf { it.state == 1 && it.distanceMeters != null } ?: return null
+        return CarPlusLinkTrip(if (forHud) turn.forHud(now) else turn, carPlusEpoch, start, fullGuidanceAt, lanesAt, sameRoadJunctionChangedAt, carPlusCrossedAt, selectedFromEpoch)
+    }
+
+    @Synchronized fun clusterRoute(now: Long, forHud: Boolean = false): ClusterRouteObservation {
+        val current = if (stoppedByNotification || guidanceExpired(now)) null else snapshot(now)
+        return ClusterRouteObservation(if (forHud) current?.forHud(now) else current, bindingGuidanceAt,
             lastExplicitRouteEnd.takeIf { it != 0L }, endedRouteStartedAt = endedRouteStartedAt,
             guidanceAt = lastUsableGuidanceAt, routeGeneration = routeGeneration,
             notificationGuidanceFloor = notificationGuidanceFloor, sameRoadJunctionChangedAt = sameRoadJunctionChangedAt)
@@ -242,8 +380,8 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
 
     private fun acceptsTakeoverGuidance(guidance: NavigationCue, now: Long): Boolean {
         val takeover = notificationTakeover ?: return true
-        // Link has no route identifier in this callback. Keep the new notification's route
-        // until a Link sample agrees with its turn, distance and any explicit next road.
+        // The notification cannot attest to a Link path ID. Match its turn,
+        // distance and any explicit next road before allowing Link to take over.
         val displaced = takeover.displacedGuidance
         if (displaced != null && guidance.maneuver == displaced.maneuver &&
             guidance.nextRoad == displaced.nextRoad && guidance.currentRoad == displaced.currentRoad &&
@@ -264,10 +402,76 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
     private fun ClusterRouteObservation.guidanceWithinLease(now: Long): Boolean =
         guidanceAt?.let { now - it in 0..ROUTE_OWNERSHIP_GRACE_MS } == true
 
+    // A highlighted path change can precede its first full guidance packet.
+    // Keep late packets from the old path out of the Car+ join in that interval.
+    private fun expectCarPlusPath(path: Long) {
+        if (pendingCarPlusPath == path || pendingCarPlusPath == null && path == currentPath) return
+        pendingCarPlusPath?.let(retiredCarPlusPaths::add)
+        retiredCarPlusPaths.remove(path)
+        pendingFromEpoch = carPlusEpoch.takeIf { currentPath != null && path != currentPath }
+        pendingCarPlusPath = path
+        signal = null
+        beforeDirection = null
+        carPlusStartedAt = null
+        carPlusCrossedAt = null
+    }
+
     private fun resetBindingGuidance() {
+        retiredCarPlusPaths.clear()
+        selectedFromEpoch = null
+        pendingFromEpoch = null
+        beforeDirection = null
+        pendingCarPlusPath = null
+        carPlusStartedAt = null
+        carPlusCrossedAt = null
+        clearRoutePlan()
         bindingGuidanceAt = null
         lastUsableGuidanceAt = null
         sameRoadJunctionChangedAt = null
+    }
+
+    private fun clearRoutePlan() {
+        signal = null
+        replaceRoutePlan(null)
+        currentPath = null
+        currentSegment = null
+    }
+
+    private fun replaceRoutePlan(plan: RoutePlan?) {
+        if (routePlan == plan) return
+        routePlan = plan
+        signal = null
+        cue = cue?.takeIf { it.upcomingManeuver != null }?.copy(upcomingManeuver = null) ?: cue
+    }
+
+    private fun pathId(value: Any?): Long? = when (value) {
+        is Int -> value.toLong()
+        is Long -> value
+        is String -> value.toLongOrNull()
+        else -> null
+    }?.takeIf { it > 0 }
+
+    private fun parseRoutePlan(data: org.json.JSONObject?): RoutePlan? {
+        val path = pathId(data?.opt("highlightRoute")) ?: return null
+        val segments = data?.optJSONObject("info")?.optJSONObject(path.toString())
+            ?.optJSONArray("segmentInfo") ?: return null
+        if (segments.length() !in 1..4096) return null
+        return RoutePlan(path, List(segments.length()) { index ->
+            val item = segments.optJSONObject(index)
+            val icon = integer(item?.opt("iconType"), 65535)?.toInt()
+            val length = integer(item?.opt("length"), 0xffffffffL)
+            if (icon != null && length != null && length > 0) Segment(icon, length, AmapTrafficSignal.endpoints(item, length)) else null
+        })
+    }
+
+    private fun preview(path: Long?, index: Int?, rawIcon: Int, distance: Long?, remaining: Long?): UpcomingNavigationManeuver? {
+        val plan = routePlan?.takeIf { it.path == path } ?: return null
+        val current = index?.let { plan.segments.getOrNull(it) } ?: return null
+        if (current.icon != rawIcon || distance == null || distance > current.length || remaining == null) return null
+        val upcoming = plan.segments.getOrNull(index + 1) ?: return null
+        val turn = maneuvers[upcoming.icon] ?: return null
+        if (distance + upcoming.length > remaining) return null
+        return UpcomingNavigationManeuver(index + 1, turn.wireType, upcoming.length, turn.canonical, turn.label)
     }
 
     private fun guidanceExpired(now: Long) = cue?.state == 1 && now - fullGuidanceAt !in 0..GUIDANCE_MAX_AGE_MS
@@ -346,12 +550,13 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
         val fallbackAt = notification.guidanceAt
         if (fallback?.state == 5 && fallbackAt != null && fallbackAt > latest) {
             // A replanning hint for the live Link route does not start a second route.
+            signal = null
             replanning = TimedNavigationCue(fallback.copy(routeGeneration = routeGeneration ?: fallback.routeGeneration), fallbackAt)
         } else if (fallback?.state == 1 && notification.confirmedStartedAt?.let { it > latest } == true) {
             replanning = null
         }
         val currentLink = link.copy(routeGeneration = routeGeneration)
-        return replanning?.cue ?: if (link.isUsableInstrumentGuidance()) currentLink else fallback ?: currentLink
+        return replanning?.cue ?: if (link.isUsableInstrumentGuidance()) currentLink.forHud(now) else fallback ?: currentLink
     }
     private fun lanesFresh(now: Long): Boolean = lanesAt?.let { now - it in 0..15_000 } == true
 
@@ -372,30 +577,47 @@ internal class AmapLinkNavigationState(private val wallClockMillis: () -> Long =
 
         // AMap AutoSDK ManeuverIconID -> CP maneuver type. Unknowns intentionally have no arrow.
         val maneuvers = mapOf(
-            2 to (1 to "左转"), 3 to (2 to "右转"), 4 to (49 to "向左前方行驶"),
-            5 to (50 to "向右前方行驶"), 6 to (47 to "向左后方转弯"), 7 to (48 to "向右后方转弯"),
-            8 to (4 to "掉头"), 9 to (3 to "直行"), 11 to (6 to "进入环岛"), 12 to (7 to "驶出环岛"),
-            19 to (4 to "掉头"), 20 to (3 to "顺行"),
+            2 to NavigationTurn.LEFT, 3 to NavigationTurn.RIGHT, 4 to NavigationTurn.SLIGHT_LEFT,
+            5 to NavigationTurn.SLIGHT_RIGHT, 6 to NavigationTurn.SHARP_LEFT, 7 to NavigationTurn.SHARP_RIGHT,
+            8 to NavigationTurn.UTURN, 9 to NavigationTurn.STRAIGHT, 11 to NavigationTurn.ROUNDABOUT_ENTER,
+            12 to NavigationTurn.ROUNDABOUT_EXIT, 19 to NavigationTurn.UTURN, 20 to NavigationTurn.CONTINUE,
+            17 to NavigationTurn.ROUNDABOUT_ENTER, 18 to NavigationTurn.ROUNDABOUT_EXIT,
+            21 to NavigationTurn.ROUNDABOUT_LEFT, 22 to NavigationTurn.ROUNDABOUT_RIGHT,
+            23 to NavigationTurn.ROUNDABOUT_STRAIGHT, 24 to NavigationTurn.ROUNDABOUT_UTURN,
+            25 to NavigationTurn.ROUNDABOUT_LEFT, 26 to NavigationTurn.ROUNDABOUT_RIGHT,
+            27 to NavigationTurn.ROUNDABOUT_STRAIGHT, 28 to NavigationTurn.ROUNDABOUT_UTURN,
         )
     }
 }
 
 internal object AmapLinkNavigation {
-    private val state = AmapLinkNavigationState()
+    private val state = AmapLinkNavigationState(signalStrings = StatusStrings { id, args ->
+        DexCarRepo.applicationResources?.getString(id, *args).orEmpty()
+    })
     fun begin() = HudSourceWrites.publish { state.begin() }
     fun clear(token: Long) = HudSourceWrites.publish { state.clear(token) }
     fun clear() = HudSourceWrites.publish { state.clear() }
-    fun accept(token: Long, type: Int, data: org.json.JSONObject?, now: Long) =
+    fun accept(token: Long, type: Int, data: org.json.JSONObject?, now: Long, receivedAt: Long = now) =
         HudSourceWrites.publish {
+            if (type == 12 || type == 13) return@publish state.accept(token, type, data, now, receivedAt = receivedAt)
             if ((type == 4 || type == 100 || type == 200) && DexCarRepo.mapNavigationAllowed && DexCarRepo.hudNavigationAllowed) {
                 state.observeNotification(now, AmapNavigation.clusterRoute(now))
             }
-            state.accept(token, type, data, now)
+            val previousEnd = state.explicitRouteEnd()
+            val previousRoute = state.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
+            val accepted = state.accept(token, type, data, now, carPlus = DexCarRepo.carPlusLinkTripAllowed, receivedAt = receivedAt)
+            if (accepted && DexCarRepo.mapNavigationAllowed) {
+                val route = state.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
+                if (route != null && route != previousRoute) RustCoreBridge.nativeBeginNavigationRoute()
+                if (route == null && state.explicitRouteEnd() > previousEnd) RustCoreBridge.nativeEndNavigationRoute()
+            }
+            accepted
         }
     // The notification producer calls this while publishing the accepted notification.
     fun observeNotification(now: Long, notification: ClusterRouteObservation) = state.observeNotification(now, notification)
     fun routeInProgress(): Boolean? = state.routeInProgress()
-    fun clusterRoute(now: Long) = state.clusterRoute(now)
+    fun clusterRoute(now: Long, forHud: Boolean = false) = state.clusterRoute(now, forHud)
+    fun carPlusTrip(now: Long, forHud: Boolean = false) = state.carPlusTrip(now, forHud)
     fun snapshot(): NavigationCue? = state.snapshot(android.os.SystemClock.elapsedRealtime())
     fun ownedRouteGeneration(now: Long, notification: ClusterRouteObservation) = state.ownedRouteGeneration(now, notification)
     fun ownsRoute(now: Long, notification: ClusterRouteObservation) = state.ownsRoute(now, notification)

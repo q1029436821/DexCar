@@ -357,3 +357,24 @@ private fun SectionDivider() {
         modifier = Modifier.padding(vertical = 12.dp),
     )
 }
+
+
+internal class ShizukuSwitchState(saved: Boolean, connected: Boolean, shizukuReady: Boolean) {
+    // Keep the user's opt-in across a temporary service stop without showing it as active.
+    val checked = saved && shizukuReady
+    val enabled = !connected && shizukuReady
+
+    fun canChange(readyNow: Boolean, connectedNow: Boolean = false, sameSource: Boolean = true) =
+        enabled && readyNow && !connectedNow && sameSource
+}
+
+internal fun instrumentMapHint(system: Boolean, connected: Boolean, permission: io.github.q1029436821.dexcar.shizuku.ShizukuState): Int = when (permission) {
+    io.github.q1029436821.dexcar.shizuku.ShizukuState.NotInstalled -> io.github.q1029436821.dexcar.R.string.phone_instrument_map_install_shizuku
+    io.github.q1029436821.dexcar.shizuku.ShizukuState.NotRunning -> io.github.q1029436821.dexcar.R.string.phone_instrument_map_start_shizuku
+    io.github.q1029436821.dexcar.shizuku.ShizukuState.NotGranted -> io.github.q1029436821.dexcar.R.string.phone_instrument_map_authorize_shizuku
+    io.github.q1029436821.dexcar.shizuku.ShizukuState.Ready -> when {
+        connected -> io.github.q1029436821.dexcar.R.string.phone_instrument_map_disconnect
+        system -> io.github.q1029436821.dexcar.R.string.phone_system_instrument_map_hint
+        else -> io.github.q1029436821.dexcar.R.string.phone_instrument_map_hint
+    }
+}

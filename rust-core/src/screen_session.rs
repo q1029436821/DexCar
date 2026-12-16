@@ -13,6 +13,14 @@ pub(crate) struct GrantedTransport {
     pub connection_id: u64,
 }
 
+// Either SETUP or forceKeyFrame may arrive first. The handoff worker must not
+// queue behind unrelated modesChanged round trips once the pump is installed.
+#[derive(Default)]
+pub(crate) struct M2ProStart {
+    pub received: Option<std::time::Instant>,
+    pub installed: Option<GrantedTransport>,
+}
+
 #[derive(Clone)]
 pub(crate) struct MainFrameSignal {
     pub modes: Arc<Mutex<crate::modes::Modes>>,
@@ -52,6 +60,7 @@ pub struct ScreenSession {
     pub(crate) transport_failures: tokio::sync::watch::Sender<Option<GrantedTransport>>,
     pub(crate) resource_state: tokio::sync::Mutex<crate::screen_resource::ResourceStream>,
     pub(crate) first_frame_written: Option<MainFrameSignal>,
+    pub(crate) m2pro_first_request: Option<watch::Sender<M2ProStart>>,
 }
 
 impl ScreenSession {
@@ -61,7 +70,8 @@ impl ScreenSession {
 
     pub(crate) fn with_current_main_frame<T>(&self, frame: GrantedTransport, write: impl FnOnce() -> T) -> Option<T> {
         let modes = self.first_frame_written.as_ref()?.modes.lock();
-        if !modes.can_restore_screen(frame.revision) { return None; }
+        if !modes.can_write_main(frame.revision) { return None; }
+        if self.params.cadillac_bluetooth_handoff && modes.phone_entity() != 0 { return None; }
         // Match the pump's modes -> pipeline lock order and hold both through try_write.
         let pipeline = self.params.pipeline.lock();
         if !self.owned.load(Ordering::Acquire)
@@ -92,7 +102,7 @@ impl ScreenSession {
         let response=self.control.screen_setup(&body).await?;
         if response.status()!=200 { return Err(format!("屏幕 SETUP 被拒 {}",response.first_line)); }
         crate::resource_trace::validate_ack("SCREEN_SETUP", &response)?;
-        let root=bplist::parse(&response.body).map_err(|e|format!("屏幕 SETUP 解析失败 {e}"))?;
+        let root=bplist::parse_rtsp(&response.body).map_err(|e|format!("屏幕 SETUP 解析失败 {e}"))?;
         let stream=setup_stream::select(&root,110,self.software_receiver)
             .map_err(|error|format!("屏幕 {error}"))?;
         let port=airplay::port_of(stream.get("dataPort"));
@@ -106,13 +116,15 @@ impl ScreenSession {
         };
         if !current() { return Err("屏幕授权或会话已失效".into()); }
         let socket=self.factory.open_tcp(&self.params.car_ip,port,5000).ok_or_else(||format!("屏幕端口 {port} 连接失败"))?;
-        match crate::screen_qos::configure_cs4(&socket) {
+        match crate::traffic_qos::configure_cs4(&socket) {
             Ok(traffic_class) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 readback_dscp={} traffic_class=0x{traffic_class:02x}", traffic_class >> 2)),
             Err(error) => crate::emit_log(&format!("VIDEO-QOS: streamConnectionID={conn_id} requested_dscp=32 error={error}")),
         }
         let (_,write)=socket.into_split();
         let (w,h)=*self.params.encoder_size.lock();
         let mut sender=ScreenSender::new(write,cipher,w,h,self.keep_stats);
+        // #340: the Box shares ID9 bootstrap, but only its type 110 repeats SPS/PPS.
+        sender.repeat_h264_parameter_sets = self.params.is_wireless_box();
         sender.set_receiver_size(self.display);
         sender.set_hevc_allowed(self.hevc_allowed);
         sender.attach_diagnostics(self.params.pipeline.clone(),conn_id as u64);

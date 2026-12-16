@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -11,6 +12,7 @@ import android.media.MediaFormat
 import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
+import io.github.q1029436821.dexcar.carui.DisplayRect
 import io.github.q1029436821.dexcar.carui.InstrumentMapSource
 import io.github.q1029436821.dexcar.carui.MapController
 import io.github.q1029436821.dexcar.carui.MapPresentation
@@ -19,67 +21,83 @@ import io.github.q1029436821.dexcar.carui.CarReceiverUi
 import io.github.q1029436821.dexcar.iap2.WifiIap2Bridge
 import io.github.q1029436821.dexcar.navigation.AmapLinkNavigation
 import io.github.q1029436821.dexcar.navigation.AmapNavigation
-import io.github.q1029436821.dexcar.navigation.ClusterNavigationRoute
-import io.github.q1029436821.dexcar.navigation.CarWithClusterRoute
 import io.github.q1029436821.dexcar.navigation.CarWithNavigation
 import io.github.q1029436821.dexcar.navigation.NavigationCue
+import io.github.q1029436821.dexcar.navigation.clusterBannerText
 import io.github.q1029436821.dexcar.session.DexCarRepo
+import io.github.q1029436821.dexcar.shizuku.ShizukuTools
+import io.github.q1029436821.dexcar.spike.InstrumentMapCapture
 import io.github.q1029436821.dexcar.spike.SpikeCaster
+import io.github.q1029436821.dexcar.spike.SpikeShell
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 
 /** Dedicated type-111 AVC producer. Only a verified native AMap display supplies pixels. */
 class ClusterMapEncoder private constructor(
-    private val width: Int, private val height: Int, private val safe: RectF, fps: Int,
-    private val card: MapInput,
+    private val width: Int, private val height: Int, initialSafe: DisplayRect, fps: Int,
+    card: MapInput,
 ) : AutoCloseable {
     private interface MapInput {
         val generation: Long
+        val width: Int
+        val height: Int
+        val fullscreen: Boolean
         fun isCurrent(): Boolean
-        fun snapshot(w: Int, h: Int): Bitmap?
+        fun snapshot(plan: InstrumentMapCapture): Bitmap?
+        fun legacySnapshot(w: Int, h: Int) =
+            InstrumentMapCapture.plan(width, height, w, h, fillBackground = false)?.let(::snapshot)
         fun acquireWrite(): Long
         fun releaseWrite(stamp: Long)
     }
 
     private class SelfMap(private val binding: InstrumentMapSource.Binding) : MapInput {
         override val generation get() = binding.generation
+        override val width get() = binding.width
+        override val height get() = binding.height
+        override val fullscreen get() = binding.presentation == MapPresentation.FULLSCREEN
         override fun isCurrent() = MapPreview.currentInstrumentMap() === binding
-        override fun snapshot(w: Int, h: Int) = MapPreview.clusterMap(binding, w, h)
+        override fun snapshot(plan: InstrumentMapCapture) = MapPreview.clusterMap(binding, plan)
         override fun acquireWrite() = MapPreview.acquireInstrumentMapWrite(binding)
         override fun releaseWrite(stamp: Long) = MapPreview.releaseInstrumentMapWrite(stamp)
     }
 
     private class CarWithMap(private val binding: CarWithInstrumentMap.Binding) : MapInput {
+        fun forEncoder() = CarWithInstrumentMap.forEncoder(binding)?.let(::CarWithMap)
+        fun verifyWrite() = CarWithInstrumentMap.verifyWrite(binding)
         override val generation get() = binding.generation
+        override val width get() = binding.ticket.source.width
+        override val height get() = binding.ticket.source.height
+        override val fullscreen get() = binding.ticket.source.xiaomiParent
         override fun isCurrent() = CarWithInstrumentMap.isCurrent(binding)
-        override fun snapshot(w: Int, h: Int) = CarWithInstrumentMap.snapshot(binding, w, h)
+        override fun snapshot(plan: InstrumentMapCapture) = CarWithInstrumentMap.snapshot(binding, plan)
         override fun acquireWrite() = CarWithInstrumentMap.acquireWrite(binding)
         override fun releaseWrite(stamp: Long) = CarWithInstrumentMap.releaseWrite(stamp)
     }
 
     companion object {
-        private val navigationRoute = ClusterNavigationRoute()
-        private val carWithRoute = CarWithClusterRoute()
         private val videoState = ClusterMapVideoState()
         // Keep these bits in sync with map_url_options in cluster_screen.rs.
         private const val COMPASS_USER = 0b0001
         private const val SHOW_ETA = 0b0010
         private val etaFormat = DateTimeFormatter.ofPattern("HH:mm")
 
-        private fun observeMap(bound: Boolean) = synchronized(navigationRoute) {
+        private fun observeMap(bound: Boolean) = synchronized(videoState) {
+            val routes = videoState.routesFor(DexCarRepo.projectionOwner.value)
             val now = SystemClock.elapsedRealtime()
-            val route = if (DexCarRepo.carWithInstrumentMapAllowed)
-                carWithRoute.update(CarWithNavigation.snapshot())
-            else navigationRoute.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
-            videoState.observe(route, DexCarRepo.instrumentMapAllowed, bound, CarReceiverUi.state.value.limits.blockMapApp)
+            val gateway = DexCarRepo.carWithInstrumentMapAllowed
+            val route = if (gateway)
+                routes.carWith.update(CarWithNavigation.snapshot())
+            else routes.self.update(now, AmapLinkNavigation.clusterRoute(now), AmapNavigation.clusterRoute(now))
+            val allowed = DexCarRepo.instrumentMapAllowed && (!gateway || SpikeShell.isConnected())
+            videoState.observe(route, allowed, bound, CarReceiverUi.state.value.limits.blockMapApp, gateway)
         }
 
-        private fun currentMap(): MapInput? = if (DexCarRepo.carWithInstrumentMapAllowed)
-            CarWithInstrumentMap.current()?.let(::CarWithMap)
-        else MapPreview.currentInstrumentMap()?.let(::SelfMap)
+        private fun currentMap(): MapInput? = when {
+            DexCarRepo.mapNavigationAllowed -> MapPreview.currentInstrumentMap()?.let(::SelfMap)
+            DexCarRepo.carWithInstrumentMapAllowed -> CarWithInstrumentMap.current()?.let(::CarWithMap)
+            else -> null
+        }
 
         internal fun foregroundEntry(): Long {
             if (CarReceiverUi.state.value.limits.blockMapApp) return 0
@@ -94,14 +112,16 @@ class ClusterMapEncoder private constructor(
 
         internal fun mapObservation(): LongArray {
             val card = currentMap()
-            val map = observeMap(card != null)
-            return longArrayOf(map.packedStatus, card?.generation ?: 0L, map.revision)
+            val map = observeMap(card?.isCurrent() == true)
+            val revision = if (DexCarRepo.carWithInstrumentMapAllowed) ShizukuTools.currentGrant?.revision else null
+            return map.nativeFields(card?.generation ?: 0L, revision,
+                xiaomiDisplay = map.waitingForDisplay && DexCarRepo.xiaomiInstrumentMapSelected)
         }
 
         internal fun hasMapImage(cardGeneration: Long, w: Int, h: Int): Boolean {
             val card = currentMap()?.takeIf { it.generation == cardGeneration } ?: return false
             if (!observeMap(bound = card.isCurrent()).ready) return false
-            val image = card.snapshot(w, h) ?: return false
+            val image = card.legacySnapshot(w, h) ?: return false
             image.recycle()
             return observeMap(bound = card.isCurrent()).ready
         }
@@ -112,28 +132,35 @@ class ClusterMapEncoder private constructor(
                 map.ready == requireReady
         }
 
-        internal fun capable(): Boolean = DexCarRepo.instrumentMapAllowed &&
-            (!DexCarRepo.carWithInstrumentMapAllowed || CarWithInstrumentMap.canOffer()) && runCatching {
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
-                codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
-            }
-        }.getOrDefault(false)
+        // Codec enumeration can block. Do not advertise an offer from a retired grant.
+        private inline fun canOfferMap(checkCodec: () -> Boolean): Boolean {
+            if (DexCarRepo.mapNavigationAllowed) return checkCodec()
+            val access = DexCarRepo.verifyInstrumentMapAccess() ?: return false
+            return checkCodec() && DexCarRepo.verifyInstrumentMapAccess() === access
+        }
 
-        internal fun available(width: Int, height: Int): Boolean {
-            if (!DexCarRepo.instrumentMapAllowed ||
-                DexCarRepo.carWithInstrumentMapAllowed && !CarWithInstrumentMap.canOffer()) return false
+        internal fun capable(): Boolean = canOfferMap {
+            runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { codec ->
+                    codec.isEncoder && codec.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).colorFormats
+                }
+            }.getOrDefault(false)
+        }
+
+        internal fun available(width: Int, height: Int): Boolean = canOfferMap {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             }
-            return runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format) != null }.getOrDefault(false)
+            runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format) != null }.getOrDefault(false)
         }
 
         internal fun open(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? {
-            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..2 || !available(w, h) ||
+            if (round != ClusterMapVideoState.MAP_ROUND || fps !in 1..5 || !available(w, h) ||
                 sw < 64 || sh < 48 || x < 0 || y < 0 || x + sw > w || y + sh > h) return null
-            val card = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
-            val safe = RectF(x.toFloat(), y.toFloat(), (x + sw).toFloat(), (y + sh).toFloat())
+            val source = currentMap()?.takeIf { it.generation == cardGeneration } ?: return null
+            val card = if (source is CarWithMap) source.forEncoder() ?: return null else source
+            val safe = DisplayRect(x, y, sw, sh)
             val encoder = ClusterMapEncoder(w, h, safe, fps, card)
             return try {
                 encoder.caster.startEncoder()
@@ -143,25 +170,44 @@ class ClusterMapEncoder private constructor(
         }
     }
 
-    private data class Frame(val cue: NavigationCue?, val map: Bitmap, val guidance: Long)
-    private data class Sample(val bytes: ByteArray, val pts: Long)
-    private val samples = ArrayBlockingQueue<Sample>(2)
-    private var submittedPts = 0L
+    private data class Frame(val source: MapInput, val cue: NavigationCue?, val map: Bitmap,
+                             val crop: Rect?, val guidance: Long)
+    private val samples = ClusterMapSamples()
     private var lastSampleGuidance = 0L
-    private var codecClockOffset: Long? = null
-    @Volatile private var overflow = false
     private val caster = SpikeCaster(width, height, fps = fps, bitrate = 1_200_000, tag = "CLUSTER",
-        independentOutput = { bytes, pts -> if (!samples.offer(Sample(bytes, pts))) overflow = true })
+        independentOutput = { bytes, pts, _ -> samples.offer(bytes, pts) })
     private var bridge: CodecSurfaceBridge? = null
     private val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    @Volatile private var card = card
+    private var layout = ClusterMapLayout(initialSafe, initialSafe)
+    private data class CaptureLog(val card: Long, val view: DisplayRect, val safe: DisplayRect,
+                                  val width: Int, val height: Int, val nativeCrop: Boolean, val cropLeft: Int,
+                                  val routeActive: Boolean)
+    private var lastCaptureLog: CaptureLog? = null
+    private var lastGrid = 0
+    private var gridChangedAt = 0L
+    private var lastProgressAt = 0L
+    private var captureMisses = 0L
+    private var codecTimeouts = 0L
 
     private var uiNight: Boolean? = null
     private var mapNight = false
 
     // Rust serializes presentation and capture on the stream's sampling path.
-    fun setPresentation(x: Int, y: Int, w: Int, h: Int, uiMode: Int, mapMode: Int) {
+    fun setPresentation(x: Int, y: Int, w: Int, h: Int, uiMode: Int, mapMode: Int,
+                        backgroundX: Int, backgroundY: Int, backgroundWidth: Int, backgroundHeight: Int) {
         require(w in 64..width && h in 48..height && x in 0..width - w && y in 0..height - h)
-        safe.set(x.toFloat(), y.toFloat(), (x + w).toFloat(), (y + h).toFloat())
+        val safe = DisplayRect(x, y, w, h)
+        val view = if (backgroundWidth == 0 && backgroundHeight == 0) {
+            safe
+        } else {
+            require(backgroundWidth in w..width && backgroundHeight in h..height &&
+                backgroundX in 0..minOf(x, width - backgroundWidth) &&
+                backgroundY in 0..minOf(y, height - backgroundHeight) &&
+                x + w <= backgroundX + backgroundWidth && y + h <= backgroundY + backgroundHeight)
+            DisplayRect(backgroundX, backgroundY, backgroundWidth, backgroundHeight)
+        }
+        layout = ClusterMapLayout(view, safe)
         uiNight = when (uiMode) { 0 -> false; 1 -> true; else -> null }
         mapNight = mapMode == 1
     }
@@ -169,61 +215,131 @@ class ClusterMapEncoder private constructor(
     private val panelColor get() = if (uiNight == false) 0xEAF4F7F9.toInt() else 0xEA10232B.toInt()
     private val labelColor get() = if (uiNight == false) 0xFF13242C.toInt() else Color.WHITE
 
-    // Every access unit belongs to the map binding that supplied the first snapshot.
+    // The Rust sampler rebinds between writes. Both bindings must use the same source's write lock.
+    fun rebindCard(generation: Long): Boolean {
+        val next = currentMap() ?: return false
+        if (next.generation != generation || next.javaClass != card.javaClass || !next.isCurrent()) return false
+        card = next
+        return true
+    }
+
     fun isCardCurrent(): Boolean = card.isCurrent()
+
+    // rebindCard only accepts the same source class for this encoder's lifetime.
+    fun needsCardVerification(): Boolean = card is CarWithMap
+
+    fun verifyCardWrite(): Boolean {
+        val source = card as? CarWithMap ?: return false
+        return source.verifyWrite() && card === source
+    }
 
     fun acquireCardWrite(): Long = card.acquireWrite()
 
     fun releaseCardWrite(stamp: Long) = card.releaseWrite(stamp)
 
-    private fun mapSample() = if (isCardCurrent()) observeMap(bound = true).takeIf { it.ready } else null
+    private fun mapSample(source: MapInput = card) =
+        if (card === source && source.isCurrent()) observeMap(bound = true).takeIf { it.ready } else null
+
+    // Observe only the visible base map, before rendering any changing turn or ETA text.
+    // A static grid is diagnostic only. It must never suppress a stationary map.
+    private fun observeGrid(map: Bitmap, crop: Rect?, changedSource: Boolean) {
+        val left = crop?.left ?: 0
+        val top = crop?.top ?: 0
+        val w = crop?.width() ?: map.width
+        val h = crop?.height() ?: map.height
+        var grid = 1
+        for (y in 1..6) for (x in 1..8) {
+            grid = 31 * grid + map.getPixel(left + x * w / 9, top + y * h / 7)
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (changedSource || grid != lastGrid) gridChangedAt = now
+        lastGrid = grid
+    }
 
     private fun snapshot(): Frame? {
-        val before = mapSample() ?: return null
-        val map = card.snapshot(safe.width().toInt(), safe.height().toInt()) ?: return null
-        if (mapSample()?.revision == before.revision) {
-            return Frame(before.cue, map, before.revision)
+        val source = card
+        val before = mapSample(source) ?: return null
+        val areaWidth = layout.view.width
+        val areaHeight = layout.view.height
+        val fullscreenGuidance = source.fullscreen && before.routeActive
+        val beganAt = SystemClock.elapsedRealtime()
+        val plan = layout.capture(source.width, source.height, fullscreenGuidance) ?: return null
+        val native = source.snapshot(plan)
+        val fallback = if (native == null && source.isCurrent()) plan.fallback(source.width, source.height) else null
+        val map = native ?: fallback?.let(source::snapshot) ?: return null
+        if (mapSample(source)?.revision == before.revision) {
+            // Only the legacy capture contains the full display. Never crop the native sample twice.
+            val crop = fallback?.visibleCrop(map.width, map.height)?.let {
+                Rect(it.x, it.y, it.right, it.bottom)
+            }
+            val capture = CaptureLog(source.generation, layout.view, layout.safe, map.width, map.height,
+                native != null, crop?.left ?: plan.left, before.routeActive)
+            observeGrid(map, crop, lastCaptureLog != capture)
+            if (lastCaptureLog != capture) {
+                lastCaptureLog = capture
+                DexCarRepo.log("CLUSTER: map sample card=${capture.card} area=${areaWidth}x$areaHeight " +
+                    "sample=${map.width}x${map.height} nativeCrop=${capture.nativeCrop} " +
+                    "source=${source.width}x${source.height} crop=(${plan.left},${plan.top},${plan.width},${plan.height}) " +
+                    "fallbackCrop=${crop?.toShortString() ?: "none"} fullscreenGuidance=$fullscreenGuidance routeActive=${before.routeActive} " +
+                    "bannerTop=${layout.bannerTop.toInt()} bannerHeight=${layout.bannerHeight.toInt()} " +
+                    "elapsed=${SystemClock.elapsedRealtime() - beganAt}ms")
+            }
+            return Frame(source, before.cue, map, crop, before.revision)
         }
         map.recycle()
         return null
     }
 
-    private fun paintFrame(frame: Frame?, options: Int = 0) {
+    private fun paintFrame(frame: Frame?, options: Int = 0): Boolean {
         val compositor = checkNotNull(bridge)
-        val surface = compositor.input
-        val canvas = surface.lockCanvas(null)
-        try {
+        val pts = System.nanoTime() / 1000
+        samples.begin(pts)
+        val drawn = compositor.renderFreshCanvas(pts) { canvas ->
             canvas.drawColor(Color.BLACK)
             if (frame != null) drawMap(canvas, frame, options)
-        } finally { surface.unlockCanvasAndPost(canvas) }
-        submittedPts = SystemClock.elapsedRealtimeNanos() / 1000
-        compositor.render(submittedPts)
+        }
+        if (!drawn) samples.clear()
+        return drawn
     }
 
+    private fun DisplayRect.toRectF() = RectF(x.toFloat(), y.toFloat(), right.toFloat(), bottom.toFloat())
+
     private fun drawMap(canvas: android.graphics.Canvas, frame: Frame, options: Int) {
-        canvas.clipRect(safe)
         val map = frame.map
-        val left = safe.centerX() - map.width / 2f
-        val top = safe.centerY() - map.height / 2f
+        val bounds = layout.view.toRectF()
+        val mapWidth = frame.crop?.width() ?: map.width
+        val mapHeight = frame.crop?.height() ?: map.height
+        val scale = maxOf(bounds.width() / mapWidth, bounds.height() / mapHeight)
+        val halfWidth = mapWidth * scale / 2f
+        val halfHeight = mapHeight * scale / 2f
+        val mapClip = canvas.save()
+        canvas.clipRect(bounds)
         paint.color = Color.WHITE
-        canvas.drawBitmap(map, null, RectF(left, top, left + map.width, top + map.height), paint)
+        canvas.drawBitmap(map, frame.crop, RectF(bounds.centerX() - halfWidth, bounds.centerY() - halfHeight,
+            bounds.centerX() + halfWidth, bounds.centerY() + halfHeight), paint)
         if (mapNight) canvas.drawARGB(64, 0, 0, 0)
+        canvas.restoreToCount(mapClip)
         val cue = frame.cue ?: return
+        val safe = layout.safe.toRectF()
+        canvas.clipRect(safe)
         paint.color = panelColor
-        val banner = minOf(safe.height() * 0.36f, safe.width() * 0.22f)
-        canvas.drawRect(safe.left, safe.bottom - banner, safe.right, safe.bottom, paint)
+        val banner = layout.bannerHeight
+        canvas.drawRect(safe.left, layout.bannerTop, safe.right, layout.bannerBottom, paint)
         paint.color = labelColor
-        paint.textSize = banner * 0.47f
         val eta = cue.estimatedArrivalEpochSeconds?.takeIf { it > 0 && options and SHOW_ETA != 0 }?.let {
             runCatching { Instant.ofEpochSecond(it).atZone(ZoneId.systemDefault()).format(etaFormat) }.getOrNull()
         }
-        val padding = banner * 0.16f
-        val baseline = safe.bottom - banner * 0.5f - (paint.ascent() + paint.descent()) / 2
-        val etaWidth = eta?.let { paint.measureText(it) + padding } ?: 0f
-        val text = listOfNotNull(cue.distanceMeters?.let { "${it}米" }, cue.instruction).joinToString("  ")
-        val label = TextUtils.ellipsize(text, paint, (safe.width() - padding * 2 - etaWidth).coerceAtLeast(0f), TextUtils.TruncateAt.END)
-        canvas.drawText(label.toString(), safe.left + padding, baseline, paint)
-        if (eta != null) canvas.drawText(eta, safe.right - etaWidth, baseline, paint)
+        val resources = DexCarRepo.applicationResources ?: return
+        val text = cue.clusterBannerText(StatusStrings(resources::getString))
+        val fit = layout.fitBanner(text, eta) { value, size ->
+            paint.textSize = size
+            paint.measureText(value)
+        }
+        paint.textSize = fit.size
+        val baseline = layout.bannerTop + banner * 0.5f - (paint.ascent() + paint.descent()) / 2
+        val label = TextUtils.ellipsize(text, paint, fit.labelWidth, TextUtils.TruncateAt.END)
+        canvas.drawText(label.toString(), safe.left + fit.padding, baseline, paint)
+        if (eta != null) canvas.drawText(eta, fit.etaX, baseline, paint)
         // The source supplies map pixels, not a reliable speed limit. For the compass,
         // use only a fresh course from the current iAP2 link.
         if (options and COMPASS_USER != 0) {
@@ -231,14 +347,14 @@ class ClusterMapEncoder private constructor(
             val course = fix?.bearingDegrees?.takeIf {
                 System.nanoTime() / 1_000_000 - fix.receivedAtMillis in 0L until 10_000L
             }
-            if (course != null) drawCompass(canvas, banner, course.toFloat())
+            if (course != null) drawCompass(canvas, safe, course.toFloat())
         }
     }
 
-    private fun drawCompass(canvas: android.graphics.Canvas, banner: Float, course: Float) {
-        val radius = banner * 0.42f
+    private fun drawCompass(canvas: android.graphics.Canvas, safe: RectF, course: Float) {
+        val radius = layout.compassRadius
         val x = safe.right - radius * 1.25f
-        val y = safe.top + radius * 1.25f
+        val y = layout.compassY
         paint.color = panelColor
         canvas.drawCircle(x, y, radius, paint)
         paint.color = labelColor
@@ -255,19 +371,6 @@ class ClusterMapEncoder private constructor(
         canvas.restore()
     }
 
-    // Only return the sample submitted by this draw. Delayed codec callbacks may arrive after a timeout.
-    private fun currentSample(timeout: Long): ByteArray? {
-        val deadline = SystemClock.elapsedRealtime() + timeout
-        while (!overflow) {
-            val remaining = deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0) break
-            val sample = samples.poll(remaining, TimeUnit.MILLISECONDS) ?: break
-            val offset = codecClockOffset ?: (sample.pts - submittedPts).also { codecClockOffset = it }
-            if (kotlin.math.abs(sample.pts - offset - submittedPts) <= 1000L) return sample.bytes
-        }
-        return null
-    }
-
     fun firstSample(options: Int): ByteArray? = renderSample(false, options, 1000)
 
     fun clearSample(requireReady: Boolean): ByteArray? {
@@ -275,8 +378,8 @@ class ClusterMapEncoder private constructor(
             (mapSample() != null) == requireReady
         if (!permitted()) return null
         caster.requestSyncFrame()
-        paintFrame(null)
-        return currentSample(700)?.takeIf { permitted() }
+        if (!paintFrame(null)) return null
+        return samples.await(700)?.takeIf { permitted() }
     }
 
     fun nextSample(sync: Boolean, options: Int): ByteArray? = renderSample(sync, options, 700)
@@ -284,13 +387,25 @@ class ClusterMapEncoder private constructor(
     fun lastSampleGuidance(): Long = lastSampleGuidance
 
     private fun renderSample(sync: Boolean, options: Int, timeout: Long): ByteArray? {
-        val next = snapshot() ?: return null
+        val next = snapshot()
+        val now = SystemClock.elapsedRealtime()
+        if (next == null) captureMisses++
+        if (lastProgressAt == 0L) lastProgressAt = now
+        if (now - lastProgressAt >= 15_000L) {
+            lastProgressAt = now
+            val gridAge = if (next == null) -1L else now - gridChangedAt
+            DexCarRepo.log("CLUSTER: source progress card=${card.generation} grid_unchanged_ms=$gridAge " +
+                "capture_misses=$captureMisses codec_timeouts=$codecTimeouts discarded_callbacks=${samples.discarded}")
+        }
+        if (next == null) return null
         try {
             if (sync) caster.requestSyncFrame()
-            paintFrame(next, options)
+            if (!paintFrame(next, options)) return null
         } finally { next.map.recycle() }
-        return currentSample(timeout)?.takeIf { mapSample()?.revision == next.guidance }
-            ?.also { lastSampleGuidance = next.guidance }
+        val bytes = samples.await(timeout) ?: run { codecTimeouts++; return null }
+        if (mapSample(next.source)?.revision != next.guidance) return null
+        lastSampleGuidance = next.guidance
+        return bytes
     }
 
     override fun close() {

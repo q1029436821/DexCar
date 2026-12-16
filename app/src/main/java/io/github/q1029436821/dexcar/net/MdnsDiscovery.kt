@@ -9,7 +9,7 @@ import kotlin.coroutines.resumeWithException
 
 /** Dual-family discovery loop. All IO is multicast on transports supplied by the bound network. */
 internal class MdnsDiscovery(private val log: (String) -> Unit) {
-    data class Reply(val bytes: ByteArray, val scopeId: Int = 0)
+    data class Reply(val bytes: ByteArray, val scopeId: Int = 0, val peer: String? = null)
     interface Transport : AutoCloseable {
         fun send(query: ByteArray)
         fun receive(timeoutMillis: Int): Reply?
@@ -17,6 +17,8 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
 
     suspend fun browse(timeoutMillis: Long, open: (Int) -> Transport,
         startQuery: () -> Boolean = { true },
+        continueQuery: () -> Boolean = { true },
+        directIpv4Only: Boolean = false,
         accept: (AirplayDnsRecords.Endpoint) -> Boolean): AirplayDnsRecords.Endpoint? = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { continuation ->
             val guard = Any()
@@ -29,7 +31,8 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
             continuation.invokeOnCancellation { closeAll() }
             try {
                 val deadline = System.nanoTime() / 1_000_000 + timeoutMillis.coerceAtLeast(0)
-                for (family in listOf(4, 6)) {
+                // Identical IPv6 announcements must not replace IPv4 sender evidence during collection.
+                for (family in if (directIpv4Only) listOf(4) else listOf(4, 6)) {
                     if (!continuation.isActive) break
                     try {
                         val transport = open(family)
@@ -43,7 +46,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                 val attempts = mutableMapOf<AirplayDnsRecords.Question, Pair<Long, Int>>()
                 var collectUntil = Long.MAX_VALUE
                 var started = false
-                while (continuation.isActive && System.nanoTime() / 1_000_000 < deadline) {
+                while (continuation.isActive && System.nanoTime() / 1_000_000 < deadline && continueQuery()) {
                     val active = synchronized(guard) { transports.toList() }
                     if (active.isEmpty()) break
                     val now = System.nanoTime() / 1_000_000
@@ -78,7 +81,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                         try {
                             val reply = transport.receive(minOf(50L, remaining).toInt())
                             if (reply != null) {
-                                records.accept(reply.bytes, reply.bytes.size, reply.scopeId)
+                                records.accept(reply.bytes, reply.bytes.size, reply.scopeId, reply.peer)
                             }
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (error: Exception) {
@@ -97,7 +100,7 @@ internal class MdnsDiscovery(private val log: (String) -> Unit) {
                         if (collectedAt >= collectUntil) break
                     }
                 }
-                if (continuation.isActive) continuation.resume(records.first(accept))
+                if (continuation.isActive) continuation.resume(if (continueQuery()) records.first(accept) else null)
             } catch (error: Throwable) {
                 if (continuation.isActive) continuation.resumeWithException(error)
             } finally { closeAll() }

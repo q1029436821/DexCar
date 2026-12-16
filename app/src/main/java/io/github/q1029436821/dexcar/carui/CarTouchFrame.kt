@@ -2,6 +2,7 @@ package io.github.q1029436821.dexcar.carui
 
 import android.view.InputDevice
 import android.view.MotionEvent
+import java.util.concurrent.atomic.AtomicReference
 
 /** The ordered touch snapshot for a single Android action and its changed pointer. */
 internal class CarTouchFrame private constructor(val action: Int, private val points: IntArray) {
@@ -47,15 +48,22 @@ internal class CarTouchFrame private constructor(val action: Int, private val po
     }
 
     companion object {
-        fun fromView(event: MotionEvent, viewWidth: Int, viewHeight: Int, width: Int, height: Int): CarTouchFrame? {
+        fun fromView(
+            event: MotionEvent, viewWidth: Int, viewHeight: Int, width: Int, height: Int,
+            region: ProjectionRegion? = null, viewRegion: ProjectionRegion? = null,
+        ): CarTouchFrame? {
             if (viewWidth <= 0 || viewHeight <= 0 || width <= 0 || height <= 0 || event.pointerCount > 16) return null
             val points = IntArray(event.pointerCount * 3)
-            val sx = width.toFloat() / viewWidth
-            val sy = height.toFloat() / viewHeight
+            val inputWidth = viewRegion?.width ?: viewWidth
+            val inputHeight = viewRegion?.height ?: viewHeight
+            val sx = width.toFloat() / inputWidth
+            val sy = height.toFloat() / inputHeight
             for (i in 0 until event.pointerCount) {
+                val x = event.getX(i) - (viewRegion?.left ?: 0)
+                val y = event.getY(i) - (viewRegion?.top ?: 0)
                 points[i * 3] = event.getPointerId(i)
-                points[i * 3 + 1] = (event.getX(i) * sx).toInt().coerceIn(0, width - 1)
-                points[i * 3 + 2] = (event.getY(i) * sy).toInt().coerceIn(0, height - 1)
+                points[i * 3 + 1] = region?.sourceX(x, inputWidth) ?: (x * sx).toInt().coerceIn(0, width - 1)
+                points[i * 3 + 2] = region?.sourceY(y, inputHeight) ?: (y * sy).toInt().coerceIn(0, height - 1)
             }
             return fromNative(event.action, points)
         }
@@ -85,9 +93,23 @@ internal class CarTouchFrame private constructor(val action: Int, private val po
     }
 }
 
+/** Bounds of app content in virtual-display pixels, including any compositor scaling. */
+internal data class ProjectionRegion(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width get() = right - left
+    val height get() = bottom - top
+
+    fun contains(x: Float, y: Float) = x >= left && x < right && y >= top && y < bottom
+
+    fun sourceX(x: Float, viewWidth: Int) = left + (x * ((right - left).toFloat() / viewWidth))
+        .toInt().coerceIn(0, right - left - 1)
+
+    fun sourceY(y: Float, viewHeight: Int) = top + (y * ((bottom - top).toFloat() / viewHeight))
+        .toInt().coerceIn(0, bottom - top - 1)
+}
+
 /** Keeps a gesture with the page that received its initial DOWN. Called on the UI thread. */
 internal class CarTouchGesture {
-    data class Grant(val engine: Long, val screen: Long)
+    data class Grant(val engine: Long, val screen: Long, val page: CarTouchPage.Stamp)
 
     class Target(
         val isCurrent: () -> Boolean,
@@ -124,6 +146,10 @@ internal class CarTouchGesture {
         origin.send(frame)
     }
 
+    fun cancelIfRetired() {
+        if (target?.isCurrent?.invoke() == false) cancel()
+    }
+
     fun cancel() {
         val origin = target
         val frame = cancelFrame
@@ -136,27 +162,36 @@ internal class CarTouchGesture {
 
 /** Page changes and the final map injection share one ordering boundary. */
 internal class CarTouchPage {
-    data class Stamp(val map: Boolean, val revision: Long)
+    data class Stamp(val map: Boolean, val revision: Long, val screenCycle: Long)
 
-    @Volatile private var current = Stamp(false, 0)
+    private val current = AtomicReference(Stamp(false, 0, 0))
 
-    fun snapshot() = current
+    fun snapshot(): Stamp = current.get()
+
+    // A screen event invalidates Binder admission even while the shell holds the page monitor.
+    fun advanceScreenCycle(): Long = current.updateAndGet { it.copy(screenCycle = it.screenCycle + 1) }.screenCycle
 
     @Synchronized fun showMap(map: Boolean) {
-        if (map != current.map) current = Stamp(map, current.revision + 1)
+        current.updateAndGet { if (map == it.map) it else it.copy(map = map, revision = it.revision + 1) }
     }
 
     fun invalidateHomeLayout(): Boolean {
         // A fullscreen injection can hold the page lock during a shell call.
-        if (current.map) return false
+        if (snapshot().map) return false
         return synchronized(this) {
-            if (current.map) return@synchronized false
-            current = Stamp(false, current.revision + 1)
+            if (snapshot().map) return@synchronized false
+            current.updateAndGet { it.copy(revision = it.revision + 1) }
             true
         }
     }
 
+    @Synchronized fun invalidateFullscreenLayout(expected: Stamp): Stamp? {
+        if (!expected.map) return null
+        val replacement = expected.copy(revision = expected.revision + 1)
+        return replacement.takeIf { current.compareAndSet(expected, it) }
+    }
+
     @Synchronized fun dispatch(stamp: Stamp, action: () -> Unit) {
-        if (current == stamp) action()
+        if (snapshot() == stamp) action()
     }
 }

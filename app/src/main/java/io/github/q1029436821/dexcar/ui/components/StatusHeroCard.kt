@@ -83,6 +83,7 @@ fun StatusHeroCard(
     autoConnectToggleEnabled: Boolean = true,
     profileLabel: String? = null,
     profileId: String = "",
+    badgeKey: String = "",
     modifier: Modifier = Modifier,
     idleHint: String? = null,
     connectedLabel: String = "控制已连接",

@@ -33,3 +33,14 @@
 -dontwarn org.jetbrains.annotations.**
 -keep class kotlin.Metadata { *; }
 -keepattributes Signature,InnerClasses,EnclosingMethod
+
+# R8 8.5.2 can merge a resumed local of this coroutine as Object and emit an
+# invalid direct field read. Preserve optimization elsewhere in the app.
+-keepclassmembers,allowobfuscation class io.github.q1029436821.dexcar.session.DexCarRepo {
+    java.lang.Object runConnect(...);
+    java.lang.Object runConnect$runActivationLoop(...);
+}
+
+# BC discovers the public key converters for X509Certificate.getPublicKey by name.
+-keep class org.bouncycastle.jcajce.provider.asymmetric.EC$Mappings { public <init>(); }
+-keep class org.bouncycastle.jcajce.provider.asymmetric.RSA$Mappings { public <init>(); }

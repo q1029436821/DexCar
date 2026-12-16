@@ -2,14 +2,44 @@ package io.github.q1029436821.dexcar.session
 
 /** A remembered SSID is only a discovery hint; AirPlay must still verify this receiver's identity. */
 object KnownCarNetworkPolicy {
-    internal fun id85CtrlProof(
+    internal fun conflictingBssid(expected: String?, observed: String?): Boolean =
+        expected != null && observed != null && !expected.equals(observed, ignoreCase = true)
+
+    internal fun bmwSessionBssid(previous: String?, verifiedCredentials: String?, observed: String?): String? =
+        verifiedCredentials ?: previous ?: observed
+
+    internal fun bmwSessionApConflicts(expected: String?, observed: String?, proofActive: Boolean,
+                                       announcedReplacement: String?): Boolean =
+        conflictingBssid(expected, observed) &&
+            (proofActive || !observed.equals(announcedReplacement, ignoreCase = true))
+
+    internal fun bmwLivePeer(activePeer: String?, roundAclPeer: String?, pairedPeer: String,
+                             isAclOnline: (String) -> Boolean): String? =
+        activePeer ?: roundAclPeer ?: pairedPeer.takeIf(isAclOnline)
+
+    internal fun bmwPublishedApMatches(
+        expectedSsid: String, expectedBssid: String?, visibleSsid: String?, visibleBssid: String?,
+        ownedRequestBssid: String?, monitorSsid: String? = null, monitorBssid: String? = null,
+    ): Boolean {
+        if (!bmwApObservationsAgree(expectedSsid, visibleSsid, visibleBssid, monitorSsid, monitorBssid)) return false
+        val bssid = visibleBssid ?: monitorBssid ?: ownedRequestBssid
+        return expectedBssid == null || expectedBssid.equals(bssid, ignoreCase = true)
+    }
+
+    /** The capabilities query and callback can catch up at different times after an AP change. */
+    internal fun bmwApObservationsAgree(
+        expectedSsid: String, queriedSsid: String?, queriedBssid: String?, observedSsid: String?, observedBssid: String?,
+    ): Boolean = (queriedSsid == null || queriedSsid == expectedSsid) &&
+        (observedSsid == null || observedSsid == expectedSsid) && !conflictingBssid(queriedBssid, observedBssid)
+
+    internal fun bmwCtrlProof(
         currentPeer: String?, savedPeer: String, ssid: String, visibleSsid: String?,
         savedBssid: String?, liveBssid: String?, retainedRequest: Boolean,
-        verifiedPeerMayChangeAp: Boolean = false,
+        liveBluetoothPeer: String? = null,
         verifiedReservedSsid: String? = null,
     ): String? {
         val observedSsid = visibleSsid ?: verifiedReservedSsid
-        val allowsApChange = verifiedPeerMayChangeAp && (retainedRequest || observedSsid == ssid)
+        val allowsApChange = retainedRequest || savedPeer.equals(liveBluetoothPeer, ignoreCase = true) && observedSsid == ssid
         if (!savedPeer.equals(currentPeer, ignoreCase = true) ||
             observedSsid != null && observedSsid != ssid ||
             !allowsApChange && savedBssid != null && liveBssid != null &&
@@ -26,13 +56,25 @@ object KnownCarNetworkPolicy {
     internal fun <T : Any> sessionSsid(network: T, visibleSsid: String?, joinedNetwork: T?, joinedSsid: String?): String? =
         visibleSsid ?: joinedSsid.takeIf { joinedNetwork == network }
 
+    internal fun <N, A> uniqueStationLink(networks: List<N>, address: A, addresses: (N) -> List<A>): N? =
+        networks.singleOrNull { address in addresses(it) }
+
     internal fun <T : Any> singleStationNetwork(before: List<T>?, current: () -> List<T>): T? =
         before?.singleOrNull()?.takeIf { current().singleOrNull() == it }
 
+    internal fun withLegacyEndpoint(saved: Set<String>, endpoint: String, target: String?): Set<String> {
+        // The legacy endpoint has no receiver. Only the selected receiver may supply its pairing evidence.
+        val ssid = endpoint.substringAfter('|', "")
+        return if (ssid.isNotBlank() && target != null) saved + "$ssid|$target" else saved
+    }
+
     /** Secondary Wi-Fi has no default-station identity. Require one handle and a unique saved SSID owner. */
-    internal fun <T> associatedHotspot(live: List<Pair<T, String>>, saved: Set<String>, peer: String?): Pair<T, String>? {
-        if (peer.isNullOrBlank()) return null
-        return live.singleOrNull { (_, ssid) -> receiver(ssid, saved, null).equals(peer, ignoreCase = true) }
+    internal fun <T> bmwRecoveryHotspot(
+        live: List<Pair<T, String>>, saved: Set<String>, peer: String?, verifiedReceiver: (String) -> String?,
+    ): Pair<T, String>? = live.singleOrNull { (_, ssid) ->
+        val owner = receiver(ssid, saved, null)
+        owner != null && (peer == null || peer.equals(owner, ignoreCase = true)) &&
+            owner.equals(verifiedReceiver(ssid), ignoreCase = true)
     }
 
     fun receiver(ssid: String?, networks: Set<String>, targetMac: String?): String? {
