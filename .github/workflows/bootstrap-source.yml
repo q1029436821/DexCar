@@ -10,15 +10,21 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Import source tree from archive
+      - name: Download archive
+        run: |
+          curl -fL --retry 3 "https://aka.doubaocdn.com/s/Y6u3nQXM8D" -o /tmp/src.zip || { echo "::error::download failed"; exit 1; }
+          ls -l /tmp/src.zip
+      - name: Extract archive
+        run: |
+          unzip -q -o /tmp/src.zip -d /tmp/src || { echo "::error::unzip failed"; exit 1; }
+          ls /tmp/src | head
+      - name: Commit and push
         run: |
           set -e
-          curl -fL --retry 3 "https://aka.doubaocdn.com/s/Y6u3nQXM8D" -o /tmp/src.zip
-          unzip -q -o /tmp/src.zip -d /tmp/src
           rsync -a --exclude='.git' /tmp/src/ ./
           git rm -f .github/workflows/bootstrap-source.yml
           git config user.name "DexCar Bootstrap"
           git config user.email "q1029436821@users.noreply.github.com"
           git add -A
-          git commit -m "Import DexCar 0.2.0.0 open-source source tree"
-          git push origin HEAD:main
+          git commit -m "Import DexCar 0.2.0.0 open-source source tree" || { echo "::error::commit failed"; exit 1; }
+          git push origin HEAD:main || { echo "::error::push failed"; exit 1; }
