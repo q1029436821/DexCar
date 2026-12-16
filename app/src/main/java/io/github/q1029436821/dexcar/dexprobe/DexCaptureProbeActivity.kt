@@ -17,7 +17,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.github.q1029436821.dexcar.carui.DexDisplay
-import io.github.q1029436821.dexcar.carui.DexOverlayWindow
 import io.github.q1029436821.dexcar.spike.SpikeShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,7 +48,6 @@ class DexCaptureProbeActivity : Activity() {
     private var reader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var displayId = -1
-    private var overlay: DexOverlayWindow? = null
     private lateinit var status: TextView
     private lateinit var stats: TextView
 
@@ -151,11 +149,6 @@ class DexCaptureProbeActivity : Activity() {
             displayId = id
             setStatus("displayId=$id\n启动 DeX SecondaryLauncher…\n$created")
             val prepared = withContext(Dispatchers.IO) { DexDisplay.prepare(id) }
-            // 仅用于实机验证：把真实悬浮控制条画到这块虚显上，捕获帧里应能看到它。
-            runCatching {
-                overlay = DexOverlayWindow(this@DexCaptureProbeActivity, id).also { it.show() }
-                Log.i(TAG, "overlay shown display=$id")
-            }.onFailure { Log.w(TAG, "overlay show failed", it) }
             setStatus(
                 "displayId=$id · 等待 DeX 出帧\n$prepared\n\n" +
                     "如果帧数持续增长，说明 ImageReader 捕获链路打通。"
@@ -187,8 +180,6 @@ class DexCaptureProbeActivity : Activity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(ticker)
-        runCatching { overlay?.dismiss() }
-        overlay = null
         scope.cancel()
         if (displayId > 0) {
             runCatching { SpikeShell.releaseDisplay(displayId) }

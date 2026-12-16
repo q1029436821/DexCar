@@ -7,7 +7,7 @@
 ## 功能
 
 - **DeX 投屏**：在手机上创建三星 DeX 虚拟显示，实时编码为 H.264/H.265 并通过无线 CarPlay 协议链路送到车机。分辨率、帧率与逻辑密度跟随车机 `/info` 声明自适应（无声明时可选手动 720P/1080P/1440P），不绑定特定车型或固定 1280×720 画布。
-- **车机端悬浮控制条**：DeX 画面上的常驻悬浮面板，提供时钟、音乐控制（封面/上下曲/播放暂停）、导航/音乐/电话/应用快捷入口、返回/桌面/多任务/关闭按键，以及自由窗口应用抽屉。
+- **DeX 原生桌面/自由窗口**：使用三星原生 DeX 桌面与自由窗口任务，不再叠加自绘悬浮控制条，减少与车机音乐/触摸链路的耦合。
 - **触摸与鼠标注入**：通过 Shizuku 用户服务（shell 身份）向 DeX 虚拟屏注入触摸、鼠标悬停与左/右键事件，带纯逻辑状态机（`DexTouchStateMachine`、`MouseHoverSequence`、`MouseButtonSequence`）和完整 JVM 单测。
 - **配置保护 Journal**：修改系统亮度/超时等设置前先落盘原值，异常退出后可恢复。
 - **手机端界面**：深色极简车机风（黑底 + 琥珀强调色），连接状态大卡、车机档案、画面参数、诊断日志与更新检查。
@@ -41,7 +41,7 @@ Release 签名读取仓库根目录的 `keystore.properties`（不入库）；�
 | 路径 | 说明 |
 | --- | --- |
 | `app/src/main/java/.../ui` | 手机端 Compose 界面（首页 / 设置 / 诊断 / 关于） |
-| `app/src/main/java/.../carui` | DeX 虚拟显示、AirPlay/无线 CarPlay 会话接入、车机悬浮控制条、触摸状态机 |
+| `app/src/main/java/.../carui` | DeX 虚拟显示、AirPlay/无线 CarPlay 会话接入、触摸状态机 |
 | `app/src/main/java/.../spike` | Shizuku shell 服务（建副屏、注入事件、设置读写） |
 | `app/src/main/java/.../iap2`、`net`、`session` | 无线 CarPlay / iAP2 协议链路与会话编排 |
 | `app/src/main/java/.../settings`、`headunit` | 设置存储、车机档案（兼容性特例，分辨率/帧率默认自适应） |

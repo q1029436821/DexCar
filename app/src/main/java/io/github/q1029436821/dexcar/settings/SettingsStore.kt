@@ -406,10 +406,6 @@ object SettingsStore {
         get() = p().getInt("dex_refresh", 120).takeIf { it == 30 || it == 60 || it == 120 } ?: 120
         set(v) = p().edit().putInt("dex_refresh", if (v == 30 || v == 120) v else 60).apply()
 
-    /** DeX 车机悬浮控制条：Presentation 叠在 DeX 虚显上，提供音乐/应用/导航入口。 */
-    var dexOverlay: Boolean
-        get() = p().getBoolean("dex_overlay", true)
-        set(v) = p().edit().putBoolean("dex_overlay", v).apply()
 
     internal var projectionTarget: ProjectionTarget
         get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay

@@ -196,7 +196,6 @@ private fun DisplaySection(connected: Boolean) {
             else -> "720P"
         }
     var refresh by remember(revision) { mutableStateOf(SettingsStore.dexRefresh) }
-    var overlay by remember(revision) { mutableStateOf(SettingsStore.dexOverlay) }
 
     SectionLabel("画面")
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
@@ -260,18 +259,6 @@ private fun DisplaySection(connected: Boolean) {
             },
         )
 
-        if (source == "dex") {
-            SectionDivider()
-            SwitchLine(
-                title = "DeX 悬浮控制条",
-                checked = overlay,
-                onCheckedChange = {
-                    overlay = it
-                    SettingsStore.dexOverlay = it
-                    SettingsRevision.bump()
-                },
-            )
-        }
     }
 }
 

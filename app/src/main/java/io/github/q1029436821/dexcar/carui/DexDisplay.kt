@@ -138,7 +138,7 @@ internal object DexDisplay {
         delay(350)
         // 有些固件必须等 DeX 服务启动后才接受 SECONDARY_HOME，再补一次作为兜底。
         val homeOnDisplay = isDeXHomeOnDisplay(displayId)
-        DexOverlayState.setDesktopVisible(homeOnDisplay)
+        DexDisplayState.setDesktopVisible(homeOnDisplay)
         val top = DexWindowControl.topTask(displayId)
         DexCarRepo.log(
             "DEX: home display=$displayId ok=$homeOnDisplay " +
@@ -150,7 +150,7 @@ internal object DexDisplay {
             val retryTop = DexWindowControl.topTask(displayId)
             // 第二次拉起后必须重新判定，否则桌面上来了、状态还停在第一次的失败上。
             val retryHome = isDeXHomeOnDisplay(displayId)
-            if (retryHome) DexOverlayState.setDesktopVisible(true)
+            if (retryHome) DexDisplayState.setDesktopVisible(true)
             DexCarRepo.log(
                 "DEX: home retry display=$displayId ok=$retryHome " +
                     "top=${retryTop.packageName}/${retryTop.activity?.take(80)}",
@@ -177,7 +177,7 @@ internal object DexDisplay {
         delay(900)
         val top = DexWindowControl.topTask(displayId)
         val ok = isDeXHomeOnDisplay(displayId)
-        DexOverlayState.setDesktopVisible(ok)
+        DexDisplayState.setDesktopVisible(ok)
         DexCarRepo.log(
             "DEX: desktop relaunch display=$displayId " +
                 "ok=$ok top=${top.packageName}/${top.activity?.take(80)} result=$result",

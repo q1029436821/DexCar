@@ -499,7 +499,7 @@ object CarUiCaster {
                         if (pkg != lastPkg) {
                             lastPkg = pkg
                             val desktop = pkg == "com.sec.android.app.launcher"
-                            DexOverlayState.setDesktopVisible(desktop)
+                            DexDisplayState.setDesktopVisible(desktop)
                             DexCarRepo.log("DEX: 副屏最上层=$pkg desktop=$desktop")
                         }
                         if (pkg != "com.sec.android.app.launcher") {
@@ -722,9 +722,9 @@ object CarUiCaster {
                 x = frame.x,
                 y = frame.y,
                 time = SystemClock.uptimeMillis(),
-                desktopVisible = DexOverlayState.desktopVisible,
+                desktopVisible = DexDisplayState.desktopVisible,
                 inTaskbar = inTaskbar(frame.y),
-                overlayContains = DexOverlayState.contains(frame.x.toFloat(), frame.y.toFloat()),
+                overlayContains = false,
             )
             dexTouch.onFrame(target, event, frame)
         }

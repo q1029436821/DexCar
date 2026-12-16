@@ -203,7 +203,7 @@ class DexWallpaperCompositor private constructor(
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-            val key = if (wallpaperReady && DexOverlayState.desktopVisible) 1f else 0f
+            val key = if (wallpaperReady && DexDisplayState.desktopVisible) 1f else 0f
             if (key > 0f) drawWallpaper()
             drawDex(key)
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
