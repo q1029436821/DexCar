@@ -13,7 +13,7 @@ jobs:
       - name: Sync source archive
         run: |
           set -e
-          curl -fL --retry 3 "https://aka.doubaocdn.com/s/sL2DYmVnRt" -o /tmp/src.zip
+          curl -fL --retry 3 "https://aka.doubaocdn.com/s/uxn8GvY878" -o /tmp/src.zip
           rm -rf /tmp/src && mkdir -p /tmp/src
           unzip -q -o /tmp/src.zip -d /tmp/src
           rsync -a --delete --exclude='.git' --exclude='.github/workflows' /tmp/src/ ./
