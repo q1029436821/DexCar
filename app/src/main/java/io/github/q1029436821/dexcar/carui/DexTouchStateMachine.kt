@@ -2,17 +2,19 @@ package io.github.q1029436821.dexcar.carui
 
 import kotlin.math.abs
 
-/** 三星 DeX 任务栏左下角导航键中，需要走显式 Activity 启动的两键（中间键仍用鼠标注入）。 */
-internal enum class DexTaskbarNav { RECENTS, HOME }
+/** 三星 DeX 任务栏左下角三键导航：由宿主显式处理（返回键兼顾双击退出前台应用）。 */
+internal enum class DexTaskbarNav { RECENTS, HOME, BACK }
 
 /**
  * 1280x720 与 1920x1080 的 DeX 任务栏左侧三键网格实测一致：
  * 多任务中心 x≈53、主页 x≈103、返回 x≈153，每格约 50px。
- * 返回键不在拦截范围内，继续交给鼠标点击注入。
+ * 多任务中心此前在自建虚显上靠 am start RecentsActivity，返回键走鼠标注入；
+ * 现在三键都统一识别，宿主可以处理 Recents 卡死与返回双击退出。
  */
 internal fun dexTaskbarNavAt(x: Int): DexTaskbarNav? = when (x) {
     in 0 until 78 -> DexTaskbarNav.RECENTS
     in 78 until 128 -> DexTaskbarNav.HOME
+    in 128 until 182 -> DexTaskbarNav.BACK
     else -> null
 }
 

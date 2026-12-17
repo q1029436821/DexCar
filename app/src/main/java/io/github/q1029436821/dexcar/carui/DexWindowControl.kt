@@ -43,11 +43,41 @@ internal object DexWindowControl {
         return TopTask(packageName, taskId, activity)
     }
 
-    data class DeckTask(val taskId: Int, val packageName: String, val right: Int, val bottom: Int)
+    data class DeckTask(
+        val taskId: Int,
+        val packageName: String,
+        val right: Int,
+        val bottom: Int,
+        /** 任务顶层 Activity 的类名（例如 SecondaryLauncher / RecentsActivity），用于区分同名 Launcher 任务。 */
+        val activity: String? = null,
+    )
 
     private val stackTaskPattern = Regex(
         """taskId=(\d+):\s*([A-Za-z0-9_.]+)/.*?bounds=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]""",
     )
+    private val stackTopActivityPattern = Regex(
+        """topActivity=ComponentInfo\{([^/}]+)/([^}]+)\}""",
+    )
+    private val stackTaskActivityPattern = Regex(
+        """taskId=\d+:\s*[^/\s]+/([^\s]+)""",
+    )
+
+    const val LAUNCHER_PACKAGE = "com.sec.android.app.launcher"
+
+    /** 三星多任务中心（RecentsActivity）与桌面同属 launcher 包，但属于独立任务。 */
+    fun isRecentsTask(task: DeckTask?): Boolean =
+        task?.packageName == LAUNCHER_PACKAGE &&
+            task.activity?.contains("RecentsActivity", ignoreCase = true) == true
+
+    fun isLauncherHome(task: DeckTask?): Boolean =
+        task?.packageName == LAUNCHER_PACKAGE && !isRecentsTask(task)
+
+    internal fun activityOf(taskLine: String): String? {
+        stackTopActivityPattern.find(taskLine)?.groupValues?.get(2)?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        return stackTaskActivityPattern.find(taskLine)?.groupValues?.get(1)?.trim()
+            ?.substringBefore('{')?.takeIf { it.isNotEmpty() }
+    }
 
     /** 用 `am stack list`（输出很小）读副屏最上层任务，含 taskId 和真实 bounds。 */
     suspend fun topTaskFast(displayId: Int): DeckTask? {
@@ -78,6 +108,7 @@ internal object DexWindowControl {
                 packageName = m.groupValues[2],
                 right = m.groupValues[5].toInt(),
                 bottom = m.groupValues[6].toInt(),
+                activity = activityOf(line),
             )
             if (line.contains("visible=true")) return task
             if (fallback == null) fallback = task
@@ -124,14 +155,36 @@ internal object DexWindowControl {
     suspend fun taskbarHeight(context: Context, displayId: Int): Int {
         val size = displaySize(displayId) ?: return 64
         val (screenW, screenH) = size
-        // App 的 resources 用的是主屏密度（560dpi），不能拿来换算副屏 dp，
-        // 所以兜底按副屏高度比例算，1280x720 约 65px。
-        val fallback = (screenH * 0.09f).toInt().coerceIn(48, 140)
+        // 以副屏实际 DPI 换算 56dp（DeX 任务栏标准高度）。App resources 用的是主屏密度，
+        // 不能直接拿来乘；必须读 `wm density -d <id>` 的 Override/Physical density。
+        val densityOut = runCatching {
+            ShizukuTools.exec("wm density -d $displayId", 4_000).out
+        }.getOrDefault("")
+        val dpi = Regex("""Override density:\s*(\d+)""").find(densityOut)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""Physical density:\s*(\d+)""").find(densityOut)?.groupValues?.get(1)?.toIntOrNull()
+        val estimate = if (dpi != null && dpi > 0) {
+            ((56L * dpi) / 160L).toInt().coerceIn(40, 180)
+        } else {
+            // 读不到 DPI 时按副屏高度比例兜底，1280x720 约 63px。
+            (screenH * 0.09f).toInt().coerceIn(48, 140)
+        }
         val dump = runCatching {
             ShizukuTools.exec("dumpsys window windows", 8_000).out
         }.getOrDefault("")
-        if (dump.isBlank()) return fallback
+        if (dump.isBlank()) return estimate
+        return parseTaskbarHeight(dump, screenW, screenH, estimate) ?: estimate
+    }
 
+    /**
+     * 从 `dumpsys window windows` 里挑任务栏高度。只在窗口高度与 56dp 估算值量级相符时
+     * 才采信；否则 180px 之类的扩展区域窗口会把应用压成 540px 高，导致画面比例全错。
+     */
+    internal fun parseTaskbarHeight(
+        dump: String,
+        screenW: Int,
+        screenH: Int,
+        estimate: Int,
+    ): Int? {
         val framePattern = Regex("""(?:mFrame|frame)=\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
         var best: Int? = null
         dump.lineSequence().forEach { line ->
@@ -147,11 +200,12 @@ internal object DexWindowControl {
             val atBottom = bottom >= screenH - 8 && top >= screenH * 0.8f
             val named = line.contains("Taskbar", ignoreCase = true) ||
                 line.contains("task_bar", ignoreCase = true)
-            if ((fullWidth && atBottom) || named) {
+            val plausible = h >= (estimate * 0.55f).toInt() && h <= (estimate * 1.55f).toInt()
+            if (plausible && ((fullWidth && atBottom) || named)) {
                 best = maxOf(best ?: 0, h)
             }
         }
-        return best ?: fallback
+        return best
     }
 
     /** 当前副屏的物理宽高；用于把自绘桌面铺满车机屏，而不是固定写死 720P。 */

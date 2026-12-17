@@ -1,7 +1,9 @@
 package io.github.q1029436821.dexcar.carui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DexWindowControlParseTest {
@@ -35,9 +37,46 @@ class DexWindowControlParseTest {
             RootTask id=7616 bounds=[0,0][1280,720] displayId=120 userId=0
               taskId=7616: com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher bounds=[0,0][1280,720] userId=0 visible=true topActivity=ComponentInfo{com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}
         """.trimIndent()
-        assertEquals(
-            "com.sec.android.app.launcher",
-            DexWindowControl.parseTopTask(home, 120)?.packageName,
-        )
+        val task = DexWindowControl.parseTopTask(home, 120)
+        assertEquals("com.sec.android.app.launcher", task?.packageName)
+        assertEquals("com.honeyspace.dexservice.SecondaryLauncher", task?.activity)
+        assertTrue(DexWindowControl.isLauncherHome(task))
+        assertFalse(DexWindowControl.isRecentsTask(task))
+    }
+
+    @Test
+    fun `recents activity is distinguished from launcher home on same package`() {
+        val stacks = """
+            RootTask id=7704 bounds=[0,0][1280,720] displayId=120 userId=0 mActivityType=recents
+              taskId=7704: com.sec.android.app.launcher/com.android.quickstep.RecentsActivity bounds=[0,0][1280,720] userId=0 visible=true topActivity=ComponentInfo{com.sec.android.app.launcher/com.android.quickstep.RecentsActivity}
+            RootTask id=7616 bounds=[0,0][1280,720] displayId=120 userId=0
+              taskId=7616: com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher bounds=[0,0][1280,720] userId=0 visible=false topActivity=ComponentInfo{com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}
+        """.trimIndent()
+        val task = DexWindowControl.parseTopTask(stacks, 120)
+        assertEquals(7704, task?.taskId)
+        assertEquals("com.android.quickstep.RecentsActivity", task?.activity)
+        assertTrue(DexWindowControl.isRecentsTask(task))
+        assertFalse(DexWindowControl.isLauncherHome(task))
+    }
+
+    @Test
+    fun `taskbar height rejects 180px extension window and keeps real 60px bar`() {
+        val dump = """
+            Window #1 Window{abc u0 Taskbar/Window}: mFrame=[0,540][1280,720]
+              Frame=[0,540][1280,720]
+            Window #2 Window{def u0 TaskbarWindow/Window}: frame=[0,0][1280,180]
+            Window #3 Window{ghi u0 Taskbar/Window}: frame=[0,660][1280,720]
+        """.trimIndent()
+        // estimate = 56dp * 180dpi / 160 = 63px; 180px (25% of 720) is rejected, 60px accepted.
+        assertEquals(60, DexWindowControl.parseTaskbarHeight(dump, 1280, 720, 63))
+        val onlyBad = "Window #2 Window{def u0 TaskbarWindow/Window}: frame=[0,0][1280,180]"
+        assertNull(DexWindowControl.parseTaskbarHeight(onlyBad, 1280, 720, 63))
+    }
+
+    @Test
+    fun `app task includes activity name for wallpaper state changes`() {
+        val task = DexWindowControl.parseTopTask(stackList, 120)
+        assertEquals("com.netease.cloudmusic.activity.MainActivity", task?.activity)
+        assertFalse(DexWindowControl.isRecentsTask(task))
     }
 }

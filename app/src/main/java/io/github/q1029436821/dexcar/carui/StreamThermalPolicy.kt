@@ -19,6 +19,8 @@ data class ThermalStreamTuning(
 }
 
 object StreamThermalPolicy {
+    /** DeX 活跃态上限：车机、编码器、虚拟屏与 Rust 引擎统一按同一目标配置。 */
+    const val DEX_ACTIVE_MAX_FPS = 30
     val NORMAL = ThermalStreamTuning(0, null, 1.0, "none")
 
     fun tuningFor(status: Int): ThermalStreamTuning = when {
@@ -33,6 +35,22 @@ object StreamThermalPolicy {
      * A missing /info cap must not silently launch an uncapped 120Hz 4K stream;
      * fall back to 60Hz, or to the user's fixed 30/60 choice.
      */
+    /**
+     * DeX 活跃帧率：以 30FPS 为上限，同时受车机声明上限与当前热档约束。
+     * 虚拟屏 refresh、编码器目标帧率、Rust 引擎配置都走这一个函数，避免三处各算各的。
+     */
+    fun dexActiveFps(
+        requestedRefresh: Int,
+        declaredMaxFps: Int?,
+        lowPower: Boolean,
+        thermalStatus: Int,
+    ): Int {
+        val receiverFps = effectiveDexFps(requestedRefresh, declaredMaxFps)
+        val base = receiverFps.coerceAtMost(DEX_ACTIVE_MAX_FPS)
+        val low = if (lowPower) minOf(base, DEX_ACTIVE_MAX_FPS) else base
+        return tuningFor(thermalStatus).applyFps(low).coerceIn(1, DEX_ACTIVE_MAX_FPS)
+    }
+
     fun effectiveDexFps(requestedRefresh: Int, declaredMaxFps: Int?): Int {
         // 车机声明了多少上限就按多少给（1..120 自适应范围）；未声明时保守回退 60。
         val receiverCap = declaredMaxFps?.coerceIn(1, 120)

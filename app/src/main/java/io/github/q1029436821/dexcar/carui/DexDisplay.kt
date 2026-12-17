@@ -174,7 +174,7 @@ internal object DexDisplay {
         run(
             "am start -a android.intent.action.MAIN -c android.intent.category.SECONDARY_HOME " +
                 "-n com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher " +
-                "--display $displayId"
+                "--display $displayId --user 0"
         )
 
     /** 设置页切换桌面后立即应用；没有活动车机屏时只保存偏好。 */
@@ -198,6 +198,8 @@ internal object DexDisplay {
     private suspend fun isDeXHomeOnDisplay(displayId: Int): Boolean = runCatching {
         val top = DexWindowControl.topTask(displayId)
         val activity = top.activity.orEmpty()
+        // RecentsActivity 与桌面同包名，不能当成桌面已就绪。
+        if (activity.contains("RecentsActivity", ignoreCase = true)) return@runCatching false
         top.packageName == "com.sec.android.app.launcher" ||
             activity.contains("SecondaryLauncher") ||
             activity.contains("dexservice")

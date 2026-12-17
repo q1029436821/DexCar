@@ -43,6 +43,15 @@ class StreamThermalPolicyTest {
         assertEquals(15, StreamThermalPolicy.effectiveDexFps(120, 15))
     }
 
+    @Test fun dexActiveFpsIsCappedAt30AndFollowsReceiverAndThermal() {
+        assertEquals(30, StreamThermalPolicy.dexActiveFps(120, null, lowPower = false, thermalStatus = 0))
+        assertEquals(30, StreamThermalPolicy.dexActiveFps(120, 60, lowPower = false, thermalStatus = 0))
+        assertEquals(24, StreamThermalPolicy.dexActiveFps(120, 60, lowPower = false, thermalStatus = 3))
+        assertEquals(20, StreamThermalPolicy.dexActiveFps(120, 60, lowPower = false, thermalStatus = 4))
+        assertEquals(15, StreamThermalPolicy.dexActiveFps(120, 15, lowPower = false, thermalStatus = 0))
+        assertEquals(30, StreamThermalPolicy.dexActiveFps(120, 60, lowPower = true, thermalStatus = 0))
+    }
+
     @Test fun fixedRefreshRespectsReceiverCap() {
         assertEquals(30, StreamThermalPolicy.effectiveDexFps(30, null))
         assertEquals(30, StreamThermalPolicy.effectiveDexFps(30, 60))

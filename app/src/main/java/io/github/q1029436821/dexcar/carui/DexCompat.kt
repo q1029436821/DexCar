@@ -25,9 +25,21 @@ internal object DexCompat {
     private const val FILE = "dex-compat.journal"
     private const val VERSION = "v1"
 
-    /** 已知会在长屏上强制竖屏缩成窄条的应用；按包名逐个启用，避免影响其它应用。 */
+    /**
+     * 已知会在长屏上强制竖屏、或按手机竖屏任务尺寸（如 1332x2188）打开的应用；
+     * 按包名逐个启用，避免影响其它应用。仅对已安装的包生效。
+     */
     val FORCE_RESIZE_PACKAGES = listOf(
         "com.baidu.BaiduMap",
+        "com.tencent.mm",
+        "com.tencent.mobileqq",
+        "com.autonavi.minimap",
+        "com.ss.android.ugc.aweme",
+        "com.ss.android.ugc.aweme.lite",
+        "com.xingin.xhs",
+        "com.taobao.taobao",
+        "com.eg.android.AlipayGphone",
+        "com.ximalaya.ting.android",
     )
 
     internal enum class OverrideState { DEFAULT, ENABLED, DISABLED }

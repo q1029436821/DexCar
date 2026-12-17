@@ -38,7 +38,11 @@ object SettingsStore {
     @Volatile
     private var prefs: SharedPreferences? = null
 
+    @Volatile
+    private var appContext: Context? = null
+
     fun init(context: Context) {
+        appContext = context.applicationContext
         io.github.q1029436821.dexcar.bluetooth.LocalDeviceName.init(context)
         if (prefs == null) {
             synchronized(this) {
@@ -487,6 +491,19 @@ object SettingsStore {
     val dexRefresh: Int
         get() = 120
 
+    /**
+     * DeX 会话当前活跃帧率。与 CarUiCaster 建屏/编码以及 engineConfigJson 使用同一公式，
+     * 保证虚拟屏 refresh、MediaCodec 目标帧率与 Rust 引擎请求帧率一致。
+     */
+    val dexStreamFps: Int
+        get() {
+            val thermal = appContext?.getSystemService(android.os.PowerManager::class.java)
+                ?.currentThermalStatus ?: android.os.PowerManager.THERMAL_STATUS_NONE
+            return io.github.q1029436821.dexcar.carui.StreamThermalPolicy.dexActiveFps(
+                dexRefresh, receiverMaxFps, lowPowerVideo, thermal,
+            )
+        }
+
 
     internal var projectionTarget: ProjectionTarget
         get() = if (p().getString("projection_target", null) == "yadea") ProjectionTarget.Yadea else ProjectionTarget.CarPlay
@@ -671,10 +688,11 @@ object SettingsStore {
             ?.let { (it[0].toIntOrNull() ?: 0) to (it[1].toIntOrNull() ?: 0) }
             ?.takeIf { it.first > 0 && it.second > 0 }
             ?: (fallbackW to fallbackH)
+        val streamFps = if (dexMode && !carWithSource) dexStreamFps else videoFps
         val plan = VideoEncodingPlan.fit(
             (receiverViewport?.first ?: width),
             (receiverViewport?.second ?: height),
-            videoFps,
+            streamFps,
         )
         // 自适应：编码画布直接使用按车机声明/设置拟合出的 plan，不再对特定车型强制 1280×720。
         val outputW = plan.width

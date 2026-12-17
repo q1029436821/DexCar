@@ -219,7 +219,7 @@ private fun DisplaySection(connected: Boolean) {
         Text("DeX 刷新率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
         Text(
-            "1–120Hz 自适应：上限跟随车机，操控或画面变化时提高，静止时降低",
+            "稳定 30FPS（车机声明或发热上限更低时自动跟随）；操控或画面变化时保持，静止约 2 秒后降到 10FPS，触摸立即恢复",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )
@@ -235,7 +235,7 @@ private fun DisplaySection(connected: Boolean) {
             },
         )
         Text(
-            "正常温度下限制为 30FPS；长时间静止自动降帧，触摸或画面变化时临时升帧",
+            "整段会话维持 30FPS 上限；长时间静止自动降帧，触摸或画面变化时立即恢复",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )

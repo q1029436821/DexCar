@@ -464,8 +464,10 @@ class DexTouchStateMachineTest {
         assertEquals(DexTaskbarNav.HOME, dexTaskbarNavAt(103))
         assertEquals(DexTaskbarNav.HOME, dexTaskbarNavAt(127))
         // 返回键与任务栏其余区域不拦截
-        assertNull(dexTaskbarNavAt(128))
-        assertNull(dexTaskbarNavAt(153))
+        assertEquals(DexTaskbarNav.BACK, dexTaskbarNavAt(128))
+        assertEquals(DexTaskbarNav.BACK, dexTaskbarNavAt(153))
+        assertEquals(DexTaskbarNav.BACK, dexTaskbarNavAt(180))
+        assertNull(dexTaskbarNavAt(182))
         assertNull(dexTaskbarNavAt(985))
     }
 }
