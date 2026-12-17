@@ -374,20 +374,17 @@ object SettingsStore {
      * 都没有才回退 1920×1080。关闭后使用用户显式选择的 [videoWidth] / [videoHeight]。
      * 不同车机屏幕尺寸差异很大，不再把任何单一车型的分辨率写死为全局默认。
      */
-    var dexAutoResolution: Boolean
-        get() = p().getBoolean("dex_auto_resolution", true)
-        set(v) = p().edit().putBoolean("dex_auto_resolution", v).apply()
+    val dexAutoResolution: Boolean
+        get() = true
 
-    /** 屏幕推送分辨率：自动模式下跟随车机声明，手动模式使用用户选择值。 */
+    /** 屏幕推送分辨率：始终跟随车机声明/上次成功画布，不再保留固定档位。 */
     var videoWidth: Int
-        get() = if (dexAutoResolution) (lastReceiverViewport?.first ?: DEFAULT_VIDEO_WIDTH)
-        else p().getInt(KEY_WIDTH, DEFAULT_VIDEO_WIDTH)
-        set(v) = p().edit().putInt(KEY_WIDTH, v.coerceAtLeast(2)).apply()
+        get() = lastReceiverViewport?.first ?: DEFAULT_VIDEO_WIDTH
+        set(_) = Unit
 
     var videoHeight: Int
-        get() = if (dexAutoResolution) (lastReceiverViewport?.second ?: DEFAULT_VIDEO_HEIGHT)
-        else p().getInt(KEY_HEIGHT, DEFAULT_VIDEO_HEIGHT)
-        set(v) = p().edit().putInt(KEY_HEIGHT, v.coerceAtLeast(2)).apply()
+        get() = lastReceiverViewport?.second ?: DEFAULT_VIDEO_HEIGHT
+        set(_) = Unit
 
     /**
      * 702：M11PRO 是 1280×720 的 9 寸屏。旧版默认 1080P/1440P 会被车机按 1:1
@@ -475,13 +472,20 @@ object SettingsStore {
         set(v) = p().edit().putInt(KEY_FPS, v.coerceIn(20, 60)).apply()
 
     /**
+     * 常态低功耗模式：正常温度下也把 DeX 编码上限压到 30FPS，
+     * 静止时继续降到空闲帧率，触摸操作时临时恢复到 30FPS。
+     */
+    var lowPowerVideo: Boolean
+        get() = p().getBoolean("video_low_power", false)
+        set(v) = p().edit().putBoolean("video_low_power", v).apply()
+
+    /**
      * DeX 专用刷新率上限。120 表示“自适应上限 120”：内容静止时虚拟屏可以不出帧，
      * 滑动/动画时最多到 120；实际还会被车机声明的 receiverMaxFps 夹住。
      * 30/60 是固定档，方便发热或链路不稳定时降级。
      */
-    var dexRefresh: Int
-        get() = p().getInt("dex_refresh", 120).takeIf { it == 30 || it == 60 || it == 120 } ?: 120
-        set(v) = p().edit().putInt("dex_refresh", if (v == 30 || v == 120) v else 60).apply()
+    val dexRefresh: Int
+        get() = 120
 
 
     internal var projectionTarget: ProjectionTarget
@@ -535,7 +539,8 @@ object SettingsStore {
     val carVoiceRecognition: Boolean get() = false
 
     var audioCodec: String
-        get() = p().getString("audio_codec", "auto")?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
+        get() = p().getString("audio_codec", null)?.takeIf { it in setOf("auto", "pcm", "aac") }
+            ?: if (headUnitProfileId == "mrkoo_m11pro") "aac" else "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean

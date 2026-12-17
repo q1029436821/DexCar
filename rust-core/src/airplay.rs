@@ -61,6 +61,8 @@ pub struct AirplayParams {
     pub request_receiver_stats: bool,
     pub bmw_box_bootstrap: bool,
     pub skip_bluetooth_handoff: bool,
+    /// M11PRO 等车机：资源声明后主动发送标准 disableBluetooth 接管，不依赖宝马 bootstrap。
+    pub request_wireless_handoff: bool,
     pub cadillac_bluetooth_handoff: bool,
     pub m2pro_bluetooth_handoff: bool,
     pub m2pro_can_learn: bool,
@@ -1047,6 +1049,22 @@ async fn negotiate_connection(
     let request_handoff = should_request_bluetooth_handoff(box_bootstrap, p.desktop_receiver, p.skip_bluetooth_handoff);
     let mgu_handoff = request_handoff && p.bmw_capabilities
         && (receiver_model == "MGU" || receiver_model.starts_with("MGU-"));
+    // M11PRO 等定制档案：非宝马 bootstrap 也要在资源声明后立即发送标准 disableBluetooth。
+    if p.request_wireless_handoff && !box_bootstrap && !p.desktop_receiver {
+        emit_log("HANDOFF: profile requested standard disableBluetooth after resources (no BMW bootstrap)");
+        let result = request_bluetooth_handoff(&channel, &p.device_id,
+            || crate::wifi_iap2::is_active(wifi_iap_id), stop.clone()).await;
+        match result {
+            Some(Ok(reply)) => {
+                let business = bplist::parse_rtsp(&reply.body).ok().and_then(|v| v.get("status").and_then(Value::as_int));
+                emit_log(&format!("HANDOFF: disableBluetooth rtsp_status={} business_status={business:?}; request only, keep_session_allowed={} wifi_phase={} {}",
+                    reply.status(), crate::wifi_iap2::can_keep_generation(wifi_iap_id),
+                    crate::wifi_iap2::phase(wifi_iap_id), crate::wifi_iap2::ingress_summary(wifi_iap_id)));
+            }
+            Some(Err(error)) => emit_log(&format!("HANDOFF: disableBluetooth failed: {error}; no automatic resend")),
+            None => return Err("交接请求取消或会话代次已失效".into()),
+        }
+    }
     if box_bootstrap && !p.desktop_receiver {
         if p.skip_bluetooth_handoff && !m2pro_handoff {
             emit_log("HANDOFF: disableBluetooth skipped by profile");
@@ -6141,7 +6159,7 @@ fn buffered_profile_params_for_test() -> AirplayParams {
         car_ip:"127.0.0.1".into(), airplay_port:7000, device_id:String::new(), device_name:String::new(),
         wifi_mac_address:None, identity_path:String::new(), receiver_id:None, receiver_model:None, receiver_previously_connected:true,
         enable_audio:true, call_audio_enabled:false, independent_navigation_audio:true, audio_codec:"auto".into(), video_codec:"h264".into(), bmw_capabilities:true,
-        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, cadillac_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
+        microphone_probe:None, keep_alive_stats:false, request_receiver_stats:false, bmw_box_bootstrap:true, skip_bluetooth_handoff:false, request_wireless_handoff:false, cadillac_bluetooth_handoff:false, m2pro_bluetooth_handoff:false, m2pro_can_learn:false,denso_outback_hint:false, head_unit_profile:"bmw_id9".into(),
         mbux_screen_bootstrap:false, id9_screen_bootstrap:true, nbt_audio_first:false, mbux_media_compat:false,
         desktop_receiver:false, width:1920, height:720, touch_display:None, touch_rect:None,
         encoder_size:Arc::new(Mutex::new((1920,720))), touch_size:Arc::new(Mutex::new((1920,720))),

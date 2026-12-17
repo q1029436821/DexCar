@@ -49,6 +49,14 @@ class DexJournalCodecTest {
     }
 
     @Test
+    fun `强制可调整活动开关属于白名单`() {
+        val id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+        val e = DexJournalCodec.parse("v2|$id|global|force_resizable_activities|0|1")!!
+        assertEquals("force_resizable_activities", e.key)
+        assertEquals("1", e.applied)
+    }
+
+    @Test
     fun `v2 空值用 NULL_MARK 往返`() {
         val id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
         val e = DexJournalCodec.parse("v2|$id|system|screen_brightness|\\N|0")!!

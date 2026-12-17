@@ -19,11 +19,32 @@ class MouseHoverSequenceTest {
         assertTrue(r.ok)
         assertTrue(r.hovering)
         assertEquals(listOf("enter", "move"), calls)
-        assertEquals("OK", MouseHoverSequence.reply(r.ok, ""))
+        assertEquals("enter=true,move=true", r.trace)
+        assertEquals("OK", MouseHoverSequence.reply(r, ""))
     }
 
     @Test
-    fun `首次 ENTER 失败时短路不再注入 MOVE 并保持未 hovering`() {
+    fun `未记录 hovering 但系统仍 hovering 时 ENTER 被拒后用 EXIT 复位并重试成功`() {
+        val calls = mutableListOf<String>()
+        var enterAttempts = 0
+        val r = MouseHoverSequence.inject(
+            alreadyHovering = false,
+            sendEnter = {
+                calls += "enter"
+                enterAttempts++
+                enterAttempts > 1
+            },
+            sendMove = { calls += "move"; true },
+            sendExit = { calls += "exit"; true },
+        )
+        assertTrue(r.ok)
+        assertTrue(r.hovering)
+        assertEquals(listOf("enter", "exit", "enter", "move"), calls)
+        assertEquals("enter=false,exit=true,enter=true,move=true", r.trace)
+    }
+
+    @Test
+    fun `未记录 hovering 且 ENTER 始终失败时保持未 hovering`() {
         val calls = mutableListOf<String>()
         val r = MouseHoverSequence.inject(
             alreadyHovering = false,
@@ -33,10 +54,12 @@ class MouseHoverSequenceTest {
         )
         assertFalse(r.ok)
         assertFalse(r.hovering)
-        assertEquals(listOf("enter"), calls)
+        assertEquals(listOf("enter", "exit", "enter"), calls)
+        assertEquals("enter=false,exit=true,enter=false", r.trace)
+        val reply = MouseHoverSequence.reply(r, "inject 返回 false (display=75 action=ACTION_HOVER_ENTER)")
         assertEquals(
-            "ERR inject 返回 false (display=75)",
-            MouseHoverSequence.reply(r.ok, "inject 返回 false (display=75)"),
+            "ERR inject 返回 false (display=75 action=ACTION_HOVER_ENTER) [hover enter=false,exit=true,enter=false]",
+            reply,
         )
     }
 
@@ -52,7 +75,7 @@ class MouseHoverSequenceTest {
         assertFalse(r.ok)
         assertTrue(r.hovering)
         assertEquals(listOf("enter", "move"), calls)
-        assertFalse(MouseHoverSequence.reply(r.ok, "inject 返回 false").startsWith("OK"))
+        assertTrue(MouseHoverSequence.reply(r, "inject 返回 false").startsWith("ERR "))
     }
 
     @Test
@@ -117,7 +140,7 @@ class MouseHoverSequenceTest {
     }
 
     @Test
-    fun `首次 ENTER 注入抛异常按失败处理且不注入 MOVE`() {
+    fun `首次 ENTER 注入抛异常按失败处理并尝试 EXIT 复位`() {
         val calls = mutableListOf<String>()
         val r = MouseHoverSequence.inject(
             alreadyHovering = false,
@@ -127,7 +150,7 @@ class MouseHoverSequenceTest {
         )
         assertFalse(r.ok)
         assertFalse(r.hovering)
-        assertEquals(listOf("enter"), calls)
+        assertEquals(listOf("enter", "exit", "enter"), calls)
     }
 
     @Test

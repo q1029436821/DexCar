@@ -251,6 +251,14 @@ impl State {
 }
 
 impl Observer {
+    /// Queue depth and oldest frame age without consuming/rate-limiting diagnostics.
+    pub fn sample(&self) -> (usize, Option<u64>) {
+        let state = self.0.lock();
+        let now = Instant::now();
+        let oldest = state.queued_at.front().map(|at| now.duration_since(*at).as_millis() as u64);
+        (state.queued_at.len(), oldest)
+    }
+
     /// Called on the independent health tick, including while a frame write is pending.
     pub fn report(&self, connection: Option<u64>) -> Option<Report> {
         let connection_id = connection?;

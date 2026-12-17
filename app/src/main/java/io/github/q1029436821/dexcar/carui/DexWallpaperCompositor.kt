@@ -18,8 +18,11 @@ import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.view.Surface
 import io.github.q1029436821.dexcar.session.DexCarRepo
+import io.github.q1029436821.dexcar.spike.SpikeShell
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -80,6 +83,11 @@ class DexWallpaperCompositor private constructor(
         }
     }
 
+    /** 桌面/应用切换时立即按新的 key 重绘；不能等下一帧 SurfaceTexture 回调，静止画面会一直残留壁纸。 */
+    fun requestRender() {
+        handler.post { render() }
+    }
+
     fun release() {
         val latch = CountDownLatch(1)
         handler.post {
@@ -123,21 +131,30 @@ class DexWallpaperCompositor private constructor(
         val version = IntArray(2)
         if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
         eglDisplay = display
-        val configAttribs = intArrayOf(
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 0,
-            EGL14.EGL_NONE,
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val configCount = IntArray(1)
-        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, configCount, 0) || configCount[0] <= 0) {
-            return false
+        // 必须选 RGBA8888 的窗口配置。alpha=0 会落到 RGB888（24 位）配置，高通
+        // c2.qti.avc.encoder 的输入 Surface 收到这种首帧会直接报 error_neg_-2147483648，
+        // 导致整个 DeX 会话 frames=0。EGL_RECORDABLE_ANDROID 让驱动优先给 RGBA 可编码配置；
+        // 个别设备不认这个属性时退回只要求 alpha=8 的配置。
+        fun chooseConfig(recordable: Boolean): EGLConfig? {
+            val attribs = mutableListOf(
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+            )
+            if (recordable) {
+                attribs += EGL_RECORDABLE_ANDROID
+                attribs += 1
+            }
+            attribs += EGL14.EGL_NONE
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val configCount = IntArray(1)
+            val ok = EGL14.eglChooseConfig(display, attribs.toIntArray(), 0, configs, 0, 1, configCount, 0)
+            return if (ok && configCount[0] > 0) configs[0] else null
         }
-        val config = configs[0] ?: return false
+        val config = chooseConfig(true) ?: chooseConfig(false) ?: return false
         val context = EGL14.eglCreateContext(
             display, config, EGL14.EGL_NO_CONTEXT,
             intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0,
@@ -170,7 +187,10 @@ class DexWallpaperCompositor private constructor(
         st.setDefaultBufferSize(width, height)
         surfaceTexture = st
         inputSurface = Surface(st)
-        st.setOnFrameAvailableListener({ render() }, handler)
+        st.setOnFrameAvailableListener({
+            CarUiCaster.noteContentChanged()
+            render()
+        }, handler)
 
         render()
         DexCarRepo.log("DEX: 壁纸合成已启动 ${width}x$height")
@@ -298,6 +318,7 @@ class DexWallpaperCompositor private constructor(
     }
 
     companion object {
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
         private val QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
         private val UV = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
         private val UV_DEX = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
@@ -361,58 +382,183 @@ void main() {
         fun loadWallpaper(context: Context): Bitmap? {
             val path = CarUiSettings.dexWallpaperPath
             if (path != null) {
-                BitmapFactory.decodeFile(path)?.let { return it }
+                val file = File(path)
+                val exists = file.isFile
+                val bytes = if (exists) file.length() else -1L
+                val result = runCatching { BitmapFactory.decodeFile(path) }
+                val bitmap = result.getOrNull()
+                if (bitmap != null) {
+                    DexCarRepo.log("DEX: 壁纸来源=自定义 path=$path bytes=$bytes size=${bitmap.width}x${bitmap.height}")
+                    return bitmap
+                }
+                val err = result.exceptionOrNull()
+                DexCarRepo.log(
+                    "DEX: 壁纸加载失败[自定义] path=$path exists=$exists bytes=$bytes " +
+                        "error=${err?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "decodeFile=null"}",
+                )
+            } else {
+                DexCarRepo.log("DEX: 壁纸加载[自定义] 未选择")
             }
             return loadSystemWallpaper(context)
         }
 
         /**
          * 三星 DeX 桌面壁纸是独立的 WallpaperManager 类型（dumpsys wallpaper 里 mWhich=0x9，
-         * 文件 /data/system/users/0/wallpaper_desktop；标准 FLAG_SYSTEM=1、FLAG_LOCK=2，
-         * 三星扩展位 8）。优先取 9；取不到再退回普通系统壁纸。
+         * 文件 /data/system/users/0/wallpaper_desktop_orig；标准 FLAG_SYSTEM=1、FLAG_LOCK=2，
+         * 三星扩展位 8）。Android 14+ 普通 App 没有 READ_WALLPAPER_INTERNAL，直接调用
+         * WallpaperManager 会 SecurityException；所以优先通过运行在 shell UID 的 SpikeShell
+         * 代开壁纸文件（com.android.shell 持有 READ_WALLPAPER_INTERNAL），再退回 App 自己的
+         * WallpaperManager 接口，并逐项记录失败原因。
          */
         private const val DEX_WALLPAPER_WHICH = 9
 
         private fun loadSystemWallpaper(context: Context): Bitmap? {
-            val wm = runCatching { WallpaperManager.getInstance(context) }.getOrNull() ?: return null
-            runCatching {
-                wm.getWallpaperFile(DEX_WALLPAPER_WHICH)?.use { pfd ->
-                    BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor)
+            // 1) Shell UID 读取三星 DeX 桌面壁纸（Android 14+ 的可靠路径）。
+            loadViaShell("dex", DEX_WALLPAPER_WHICH)?.let { return it }
+
+            val wmResult = runCatching { WallpaperManager.getInstance(context) }
+            val wm = wmResult.getOrNull()
+            if (wm == null) {
+                val err = wmResult.exceptionOrNull()
+                DexCarRepo.log(
+                    "DEX: 壁纸加载失败[WallpaperManager] " +
+                        "error=${err?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "instance=null"}",
+                )
+            } else {
+                // 2) 旧系统或已授权设备可直接通过 WallpaperManager 读取文件。
+                val fileResult = runCatching { wm.getWallpaperFile(DEX_WALLPAPER_WHICH) }
+                fileResult.exceptionOrNull()?.let {
+                    DexCarRepo.log(
+                        "DEX: 壁纸来源=app-file(which=$DEX_WALLPAPER_WHICH) 异常 " +
+                            "${it.javaClass.simpleName}: ${it.message}",
+                    )
                 }
-            }.getOrNull()?.let { return it }
-            runCatching { wm.getDrawable(DEX_WALLPAPER_WHICH) }.getOrNull()?.let { drawable ->
-                drawableToBitmap(drawable)?.let { return it }
+                if (fileResult.isSuccess) {
+                    decodeWallpaperFile("app-file(which=$DEX_WALLPAPER_WHICH)", fileResult.getOrNull())
+                        ?.let { return it }
+                }
+                // 3) Drawable 接口（DeX 类型 / 普通系统类型）。
+                val dexDrawable = runCatching { wm.getDrawable(DEX_WALLPAPER_WHICH) }
+                dexDrawable.exceptionOrNull()?.let {
+                    DexCarRepo.log(
+                        "DEX: 壁纸来源=app-drawable(which=$DEX_WALLPAPER_WHICH) 异常 " +
+                            "${it.javaClass.simpleName}: ${it.message}",
+                    )
+                }
+                dexDrawable.getOrNull()?.let { drawable ->
+                    drawableToBitmap("app-drawable(which=$DEX_WALLPAPER_WHICH)", drawable)?.let { return it }
+                }
+                val sysDrawable = runCatching { wm.drawable }
+                sysDrawable.exceptionOrNull()?.let {
+                    DexCarRepo.log(
+                        "DEX: 壁纸来源=app-drawable(system) 异常 " +
+                            "${it.javaClass.simpleName}: ${it.message}",
+                    )
+                }
+                sysDrawable.getOrNull()?.let { drawable ->
+                    drawableToBitmap("app-drawable(system)", drawable)?.let { return it }
+                }
+                val peek = runCatching { wm.peekDrawable() }
+                peek.exceptionOrNull()?.let {
+                    DexCarRepo.log(
+                        "DEX: 壁纸来源=app-peekDrawable(system) 异常 " +
+                            "${it.javaClass.simpleName}: ${it.message}",
+                    )
+                }
+                peek.getOrNull()?.let { drawable ->
+                    drawableToBitmap("app-peekDrawable(system)", drawable)?.let { return it }
+                }
             }
-            return runCatching { wm.drawable }.getOrNull()?.let { drawableToBitmap(it) }
+
+            // 4) shell 读取普通系统壁纸文件兜底。
+            loadViaShell("system", WallpaperManager.FLAG_SYSTEM)?.let { return it }
+
+            DexCarRepo.log(
+                "DEX: 壁纸加载失败[全部来源] DeX/系统壁纸均不可读；" +
+                    "请在 DexCar 设置的「DeX 桌面壁纸」里从相册选择壁纸",
+            )
+            return null
         }
 
-        private fun drawableToBitmap(drawable: android.graphics.drawable.Drawable): Bitmap? {
-            if (drawable is BitmapDrawable) return drawable.bitmap
+        private fun loadViaShell(label: String, which: Int): Bitmap? {
+            val pfd = SpikeShell.openWallpaper(which)
+            if (pfd == null) {
+                DexCarRepo.log("DEX: 壁纸来源=shell-file($label,which=$which) 不可用 null")
+                return null
+            }
+            return decodeWallpaperFile("shell-file($label,which=$which)", pfd)
+        }
+
+        private fun decodeWallpaperFile(label: String, pfd: ParcelFileDescriptor?): Bitmap? {
+            if (pfd == null) {
+                DexCarRepo.log("DEX: 壁纸来源=$label 文件为空")
+                return null
+            }
+            return pfd.use { descriptor ->
+                val result = runCatching { BitmapFactory.decodeFileDescriptor(descriptor.fileDescriptor) }
+                val bitmap = result.getOrNull()
+                val err = result.exceptionOrNull()
+                if (bitmap != null) {
+                    DexCarRepo.log("DEX: 壁纸来源=$label size=${bitmap.width}x${bitmap.height}")
+                } else {
+                    DexCarRepo.log(
+                        "DEX: 壁纸来源=$label 解码失败 " +
+                            "error=${err?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "decode=null"}",
+                    )
+                }
+                bitmap
+            }
+        }
+
+        private fun drawableToBitmap(label: String, drawable: android.graphics.drawable.Drawable): Bitmap? {
+            if (drawable is BitmapDrawable) {
+                val bitmap = drawable.bitmap
+                if (bitmap != null) {
+                    DexCarRepo.log("DEX: 壁纸来源=$label size=${bitmap.width}x${bitmap.height}")
+                } else {
+                    DexCarRepo.log("DEX: 壁纸来源=$label BitmapDrawable.bitmap=null")
+                }
+                return bitmap
+            }
             val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: 1920
             val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: 1080
-            return runCatching {
+            val result = runCatching {
                 Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
                     Canvas(bmp).also { canvas ->
                         drawable.setBounds(0, 0, canvas.width, canvas.height)
                         drawable.draw(canvas)
                     }
                 }
-            }.getOrNull()
+            }
+            val bitmap = result.getOrNull()
+            if (bitmap != null) {
+                DexCarRepo.log("DEX: 壁纸来源=$label size=${bitmap.width}x${bitmap.height}")
+            } else {
+                val err = result.exceptionOrNull()
+                DexCarRepo.log(
+                    "DEX: 壁纸来源=$label 转 bitmap 失败 " +
+                        "error=${err?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "null"}",
+                )
+            }
+            return bitmap
         }
 
         /** 用于会话期间检测壁纸变化；自定义壁纸看文件时间，否则看系统/DeX 壁纸 id。 */
         fun wallpaperSignature(context: Context): String {
             val path = CarUiSettings.dexWallpaperPath
             if (path != null) {
-                val file = java.io.File(path)
+                val file = File(path)
                 return "file:${file.lastModified()}:${file.length()}"
             }
-            return runCatching {
-                val wm = WallpaperManager.getInstance(context)
-                val dexId = runCatching { wm.getWallpaperId(DEX_WALLPAPER_WHICH) }.getOrDefault(-1)
-                val sysId = runCatching { wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM) }.getOrDefault(-1)
-                "system:$dexId:$sysId"
-            }.getOrDefault("system:?")
+            val appDexId = runCatching {
+                WallpaperManager.getInstance(context).getWallpaperId(DEX_WALLPAPER_WHICH)
+            }.getOrDefault(-1)
+            val appSysId = runCatching {
+                WallpaperManager.getInstance(context).getWallpaperId(WallpaperManager.FLAG_SYSTEM)
+            }.getOrDefault(-1)
+            val dexId = if (appDexId >= 0) appDexId else SpikeShell.wallpaperId(DEX_WALLPAPER_WHICH)
+            val sysId = if (appSysId >= 0) appSysId else SpikeShell.wallpaperId(WallpaperManager.FLAG_SYSTEM)
+            return "system:$dexId:$sysId"
         }
     }
 }

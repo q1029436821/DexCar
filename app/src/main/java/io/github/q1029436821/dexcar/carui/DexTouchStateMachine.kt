@@ -2,13 +2,27 @@ package io.github.q1029436821.dexcar.carui
 
 import kotlin.math.abs
 
+/** 三星 DeX 任务栏左下角导航键中，需要走显式 Activity 启动的两键（中间键仍用鼠标注入）。 */
+internal enum class DexTaskbarNav { RECENTS, HOME }
+
+/**
+ * 1280x720 与 1920x1080 的 DeX 任务栏左侧三键网格实测一致：
+ * 多任务中心 x≈53、主页 x≈103、返回 x≈153，每格约 50px。
+ * 返回键不在拦截范围内，继续交给鼠标点击注入。
+ */
+internal fun dexTaskbarNavAt(x: Int): DexTaskbarNav? = when (x) {
+    in 0 until 78 -> DexTaskbarNav.RECENTS
+    in 78 until 128 -> DexTaskbarNav.HOME
+    else -> null
+}
+
 /**
  * DeX 投屏的触摸状态机（纯逻辑，不依赖 Android / Shizuku，可直接跑 JVM 单元测试）。
  *
  * 把「这一帧该怎么处理」的判定从 CarUiCaster.CastTouchListener 里抽出来：
  * - 应用区：原生 DOWN / MOVE / UP / CANCEL 原样下发
  * - DeX 桌面：Launcher 只认鼠标，单击 / 双击翻译成鼠标左键，长按翻成右键菜单
- * - 任务栏：只认系统自己的 `input tap`，单击走 shell，不再下发原生 DOWN
+ * - 任务栏：Launcher 同样忽略注入触摸、只认鼠标，单击翻译成鼠标左键，不再下发原生 DOWN
  *
  * 不变量：凡是返回 [Action.Pass] 的原生触摸，系统侧一定有对应的起始 DOWN：
  * - 应用区：DOWN 本身就是 Pass
@@ -60,7 +74,7 @@ internal class DexTouchStateMachine(
         data class SyntheticDown(val x: Int, val y: Int) : Action
         /** 鼠标左键点击；double=true 表示这是双击的第二下。 */
         data class MouseClick(val x: Int, val y: Int, val double: Boolean) : Action
-        /** 任务栏单击，宿主走 shell `input -d <id> tap`。 */
+        /** 任务栏单击，宿主走鼠标左键注入（SpikeShell.mouseClick）。 */
         data class TaskbarTap(val x: Int, val y: Int) : Action
         /** 长按触发：宿主分阶段发 hover / 右键；异步结果必须带上 [gestureId] 回传。 */
         data class LongPress(val gestureId: Long, val x: Int, val y: Int) : Action
@@ -118,7 +132,7 @@ internal class DexTouchStateMachine(
                 pressValid = false
                 downX = e.x
                 downY = e.y
-                // 任务栏单击：手搓触摸三星任务栏不理，改用 shell `input tap`，
+                // 任务栏单击：三星任务栏忽略注入触摸、只认鼠标，宿主改用 SpikeShell.mouseClick，
                 // 因此这次不把原生 DOWN 下发，否则会变成两次点击。
                 taskbarTap = e.pointerCount == 1 && e.inTaskbar
                 // DeX 桌面同样忽略注入触摸，只认鼠标：单击/双击/长按全部走鼠标语义，

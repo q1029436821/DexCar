@@ -9,16 +9,20 @@ internal class ProjectionPowerRecovery {
     private var id = -1
     private var attempts = 0
 
+    private fun needsRestore(state: Int?): Boolean =
+        state == Display.STATE_OFF || state == Display.STATE_DOZE ||
+            state == Display.STATE_DOZE_SUSPEND || state == Display.STATE_ON_SUSPEND
+
     suspend fun restoreIfOff(displayId: Int, screenCycle: Long, state: () -> Int?,
                              current: () -> Boolean, request: (Int) -> String): String? {
-        if (displayId <= 0 || state() != Display.STATE_OFF) return null
+        if (displayId <= 0 || !needsRestore(state())) return null
         if (cycle != screenCycle || id != displayId) {
             cycle = screenCycle
             id = displayId
             attempts = 0
         }
         var result: String? = null
-        while (attempts < 3 && current() && state() == Display.STATE_OFF) {
+        while (attempts < 3 && current() && needsRestore(state())) {
             attempts++
             result = request(displayId)
             // Acknowledgement alone doesn't tell us what the display group actually did.

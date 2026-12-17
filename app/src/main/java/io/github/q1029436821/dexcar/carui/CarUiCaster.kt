@@ -50,6 +50,11 @@ import java.util.concurrent.atomic.AtomicReference
 object CarUiCaster {
 
     private const val TAG = "DexCar-CarUI"
+    private const val IDLE_STREAM_FPS = 10
+    private const val LOW_POWER_STREAM_FPS = 30
+    private const val INTERACTION_HOLD_MS = 1_500L
+    private const val CONTENT_HOLD_MS = 900L
+    private const val FPS_VERIFY_DELAY_MS = 3_000L
     private var width = 1920
     private var height = 720
     @Volatile var plan = io.github.q1029436821.dexcar.settings.VideoEncodingPlan.fit(2560, 744)
@@ -69,6 +74,17 @@ object CarUiCaster {
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var dexWallpaper: DexWallpaperCompositor? = null
     @Volatile private var dexActive = false
+    @Volatile private var lastDexBackAt = 0L
+    @Volatile private var appliedThermalLevel = 0
+    @Volatile private var streamFpsPolicy: AdaptiveRefreshPolicy? = null
+    @Volatile private var fpsDynamicUnsupported = false
+    @Volatile private var fpsIdleDisabled = false
+    @Volatile private var fpsSustainedRebuildReason: String? = null
+    @Volatile private var fpsAppliedLowPower = false
+    @Volatile private var fpsLastTarget = 0
+    @Volatile private var fpsLastVerifyUpdateAt = 0L
+    @Volatile private var fpsLastVerifyTarget = 0
+    @Volatile private var monitorWake: (() -> Unit)? = null
     private var wakeRenewJob: kotlinx.coroutines.Job? = null
     private val wakeLockGuard = Any()
     @Volatile private var appCtx: Context? = null
@@ -96,6 +112,17 @@ object CarUiCaster {
     private data class MapWindow(val output: MapPreview.ProjectionOutput, val screenCycle: Long, val sample: MapLockRecovery.Sample)
     private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
+
+    /** 触摸属于用户主动交互：空闲降帧会话立即临时升帧。 */
+    internal fun noteUserInteraction() {
+        streamFpsPolicy?.noteInput(SystemClock.uptimeMillis())
+        monitorWake?.invoke()
+    }
+
+    /** DeX 虚拟屏帧到达（壁纸合成器 onFrameAvailable）说明画面正在变化。 */
+    internal fun noteContentChanged() {
+        streamFpsPolicy?.noteContentChanged(SystemClock.uptimeMillis())
+    }
 
     suspend fun start(context: Context, attempt: Long = 0, current: () -> Boolean = { true }): String {
         appCtx = context.applicationContext
@@ -180,10 +207,18 @@ object CarUiCaster {
         val registered = runCatching {
             ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         }.onFailure { DexCarRepo.log("CARUI-LIFECYCLE: attempt=$attempt screen receiver unavailable: ${it.message}") }.isSuccess
+        val thermalListener = PowerManager.OnThermalStatusChangedListener {
+            events.trySend("thermal" to SystemClock.elapsedRealtime())
+        }
+        val thermalObserved = runCatching {
+            power?.addThermalStatusListener(app.mainExecutor, thermalListener)
+        }.isSuccess
         var event: Pair<String, Long>? = "monitor_start" to SystemClock.elapsedRealtime()
         var previous = ""
+        var previousThermalStatus = -1
         var pending = false
         var retryAt = 0L
+        var lastScreenOffWakeCycle = -1L
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
         val watchdog = CarUiFrameWatchdog()
@@ -197,6 +232,8 @@ object CarUiCaster {
         fun log(message: String) = DexCarRepo.log(
             "CARUI-LIFECYCLE: attempt=$attempt engine=$engine elapsedMs=${SystemClock.elapsedRealtime()} " +
                 "uptimeMs=${SystemClock.uptimeMillis()} $message")
+        val wakeMonitor: () -> Unit = { events.trySend("interaction" to SystemClock.elapsedRealtime()); Unit }
+        monitorWake = wakeMonitor
         val activitySamples = Channel<ActivitySample>(Channel.CONFLATED)
         val mapWindow = AtomicReference<MapWindow?>()
         val homeWindow = AtomicReference<HomeWindow?>()
@@ -329,6 +366,18 @@ object CarUiCaster {
                     log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
                     previous = state
                 }
+                // 物理电源键熄屏会把 VirtualDisplay 推入 DOZE/DOZE_SUSPEND，合成随后停摆。
+                // 亮度已被 DexScreen 压到 0 时，立刻唤醒系统只会让面板重新进入“黑但 interactive”的保活状态，
+                // 从而避免 watchdog 反复拆建虚拟屏；每个熄屏周期只尝试一次，锁屏状态不抢唤醒。
+                if (event?.first == Intent.ACTION_SCREEN_OFF && running && mainAlive && ShizukuTools.isReady &&
+                    keyguard?.isDeviceLocked != true) {
+                    val cycle = MapController.screenCycle
+                    if (lastScreenOffWakeCycle != cycle) {
+                        lastScreenOffWakeCycle = cycle
+                        val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
+                        log("event=screen_off_wakeup cycle=$cycle exit=${wake?.code} err=${wake?.err?.take(80)}")
+                    }
+                }
                 val activityState = "$lockState $homeState"
                 val map = MapPreview.diagnosticDisplay()
                 val output = MapPreview.currentProjectionOutput()
@@ -362,14 +411,19 @@ object CarUiCaster {
                     previousKeyguard = keyguardShowing
                 }
                 MapController.updateMapPhoneLock(!unlocked, screenCycleChanged)
+                val homeDisplayStateNow = displays?.getDisplay(id)?.state
+                val projectionNeedsPower = keyguardShowing || interactive == false ||
+                    homeDisplayStateNow == Display.STATE_DOZE || homeDisplayStateNow == Display.STATE_DOZE_SUSPEND ||
+                    homeDisplayStateNow == Display.STATE_OFF
                 // Try the actual attached outputs before latching the lock fallback. Never power
                 // a parked display, private Presentation, or a different UserService's display.
-                if ((keyguardShowing || interactive == false) && running && mainAlive && userService != null &&
+                if (projectionNeedsPower && running && mainAlive && userService != null &&
                     displayService === userService && displays != null && recovery == null) {
                     fun stillCurrent() = active() && running && displayId == id && displayService === userService &&
                         MapController.screenCycle == observedCycle && ShizukuTools.isReady &&
                         SpikeShell.userServiceBinder === userService &&
-                        (keyguard?.isKeyguardLocked == true || power?.isInteractive == false)
+                        (keyguard?.isKeyguardLocked == true || power?.isInteractive == false ||
+                            displays?.getDisplay(id)?.state?.let { it != Display.STATE_ON } == true)
                     fun requestPower(target: Int) = SpikeShell.restoreProjectionDisplayPower(userService, target)
                     val homeResult = if (privateHome == null) homePower.restoreIfOff(id, observedCycle,
                         { display?.state }, { privateHome == null && stillCurrent() }, ::requestPower) else null
@@ -468,15 +522,101 @@ object CarUiCaster {
                 }
                 val online = videoOnline(pipeline, now)
                 val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
+                val homeDisplayState = if (id > 0) displays?.getDisplay(id)?.state else null
+                val homeDisplayAwake = homeDisplayState == null || homeDisplayState == Display.STATE_ON
                 val watchFrames = !MapController.switchingVideoSource &&
-                    !(keyguardShowing && (homeCovered || privateHome == null && MapController.mapPausedForLock))
+                    interactive != false && !keyguardShowing && homeDisplayAwake
                 val stalled = watchdog.observe(now, running && recovery == null && online && watchFrames,
                     pipeline.sourceUnits, pipeline.writtenFrames)
                 val retryFrame = !running && online && watchFrames && watchdog.shouldRetry(now)
+                // MediaCodec 的 onError 回调只标记失效；真正的停止/释放/重建由下面的恢复流程完成，
+                // 这样 InputSurface 和虚拟屏绑定也能一起重建，而不是继续等一个永远不会再出帧的编码器。
+                val encoderFatal = if (running && recovery == null) caster?.fatalEncoderError else null
+                val thermalStatus = power?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+                val thermalTuning = StreamThermalPolicy.tuningFor(thermalStatus)
+                if (thermalStatus != previousThermalStatus) {
+                    log("event=thermal status=$thermalStatus profile=${thermalTuning.label} " +
+                        "appliedLevel=$appliedThermalLevel fpsCap=${thermalTuning.fpsCap ?: "none"}")
+                    previousThermalStatus = thermalStatus
+                }
+                val thermalLevelIncreased = thermalTuning.level > appliedThermalLevel
+                val lowPower = dexActive && running && SettingsStore.lowPowerVideo
+                val lowPowerChanged = dexActive && running && lowPower != fpsAppliedLowPower
+                var fpsRelief = false
+                var fpsReliefReason: String? = null
+                if (dexActive && running && id > 0 && recovery == null && !MapController.switchingVideoSource) {
+                    val c = caster
+                    val policy = streamFpsPolicy
+                    if (c != null && policy != null) {
+                        if (thermalLevelIncreased) appliedThermalLevel = thermalTuning.level
+                        if (lowPowerChanged) fpsAppliedLowPower = lowPower
+                        val effectiveThermal = StreamThermalPolicy.tuningFor(appliedThermalLevel)
+                        val activeCap = minOf(plan.fps, effectiveThermal.fpsCap ?: plan.fps,
+                            if (fpsAppliedLowPower) LOW_POWER_STREAM_FPS else plan.fps).coerceIn(1, 120)
+                        val previousCap = policy.maxFps
+                        if (activeCap != previousCap) {
+                            policy.updateMaxFps(SystemClock.uptimeMillis(), activeCap)
+                            log("CARUI-FPS: active_cap=$activeCap previous=$previousCap thermal=$thermalStatus " +
+                                "profile=${effectiveThermal.label} lowPower=${fpsAppliedLowPower} plan=${plan.fps}")
+                            if (thermalLevelIncreased || lowPowerChanged) {
+                                fpsSustainedRebuildReason = if (lowPowerChanged) {
+                                    if (lowPower) "low_power" else "low_power_off"
+                                } else "thermal"
+                            }
+                        }
+                        val nowUptime = SystemClock.uptimeMillis()
+                        val target = if (fpsIdleDisabled || fpsDynamicUnsupported) activeCap else policy.targetFps(nowUptime)
+                        if (target != fpsLastTarget) {
+                            val previousTarget = fpsLastTarget
+                            val ok = if (fpsDynamicUnsupported) false else c.updateFrameRate(target)
+                            fpsLastTarget = target
+                            fpsLastVerifyTarget = target
+                            fpsLastVerifyUpdateAt = if (ok) SystemClock.elapsedRealtime() else 0L
+                            if (!ok) {
+                                fpsDynamicUnsupported = true
+                                if (target < activeCap) fpsIdleDisabled = true
+                                fpsLastTarget = activeCap
+                                log("CARUI-FPS: dynamic update rejected target=$target previous=$previousTarget; " +
+                                    "sustained changes use controlled rebuild")
+                            } else {
+                                if (target == activeCap) fpsSustainedRebuildReason = null
+                                log("CARUI-FPS: target=$target previous=$previousTarget activeCap=$activeCap " +
+                                    "thermal=$thermalStatus lowPower=${fpsAppliedLowPower}")
+                            }
+                        }
+                        if (fpsLastVerifyUpdateAt > 0L &&
+                            SystemClock.elapsedRealtime() - fpsLastVerifyUpdateAt >= FPS_VERIFY_DELAY_MS) {
+                            val actual = c.lastMeasuredOutputFps
+                            val requested = fpsLastVerifyTarget
+                            fpsLastVerifyUpdateAt = 0L
+                            if (actual > 0.0 && requested > 0 && actual > requested * 1.35 + 2.0) {
+                                if (requested < activeCap) {
+                                    fpsIdleDisabled = true
+                                    val reverted = if (!fpsDynamicUnsupported) c.updateFrameRate(activeCap) else false
+                                    if (!reverted) fpsDynamicUnsupported = true
+                                    fpsLastTarget = activeCap
+                                    log("CARUI-FPS: idle dynamic ineffective requested=$requested " +
+                                        "actual=${"%.1f".format(actual)}; keep active_cap=$activeCap reverted=$reverted")
+                                } else if (activeCap < plan.fps || fpsSustainedRebuildReason != null) {
+                                    fpsSustainedRebuildReason = fpsSustainedRebuildReason ?: "thermal"
+                                    log("CARUI-FPS: sustained dynamic ineffective requested=$activeCap " +
+                                        "actual=${"%.1f".format(actual)}; rebuild fallback")
+                                    fpsDynamicUnsupported = true
+                                }
+                            }
+                        }
+                        if (fpsSustainedRebuildReason != null && fpsDynamicUnsupported) {
+                            fpsRelief = true
+                            fpsReliefReason = fpsSustainedRebuildReason
+                        }
+                    }
+                }
                 val deferHomeRepair = privateHomeUnavailable && sourcePage.map && originalService === userService && pending
-                if ((pending || stalled || retryFrame) && recovery == null && mainAlive && now >= retryAt &&
+                if ((pending || stalled || retryFrame || fpsRelief || encoderFatal != null) &&
+                    recovery == null && mainAlive && now >= retryAt &&
                     !MapController.switchingVideoSource && !deferHomeRepair) {
-                    val stalledSource = !pending
+                    val stalledSource = !pending && !fpsRelief
+                    val encoderRecovery = encoderFatal != null && stalledSource
                     frameRecovery = stalledSource
                     recovery = async {
                         var frameRestartStarted = false
@@ -491,20 +631,34 @@ object CarUiCaster {
                                 log("recovery waiting for user service bind=$bind")
                                 return@async if (retryFrame) RecoveryResult.FAILED else RecoveryResult.SKIPPED
                             }
-                            val result = if (stalledSource) {
+                            val result = if (fpsRelief) {
+                                lifecycle.start(ticket, ::active, { stopForRecovery(keepAudio = true) }) {
+                                    if (!running || displayId != id) return@start null
+                                    log("recovery rebuilding source reason=fps_${fpsReliefReason ?: "thermal"} " +
+                                        "status=$thermalStatus profile=${thermalTuning.label} oldDisplayId=$id")
+                                    stopForRecovery(keepAudio = true)
+                                    startLocked(app, ticket, attempt, keepAudio = true, current = ::active)
+                                }
+                            } else if (stalledSource) {
                                 lifecycle.start(ticket, ::active, { stopForRecovery(keepAudio = true) }) {
                                     val latest = DexCarRepo.snapshots.value.pipeline
                                     val checkedAt = SystemClock.elapsedRealtime()
-                                    if (running == retryFrame || displayId != id || !videoOnline(latest, checkedAt) ||
+                                    val fatalNow = if (encoderRecovery) caster?.fatalEncoderError else null
+                                    val fatalStillActive = fatalNow != null && running
+                                    if (running == retryFrame || displayId != id ||
+                                        (!fatalStillActive && !videoOnline(latest, checkedAt)) ||
                                         MapController.switchingVideoSource || MapController.touchPageStamp() != sourcePage ||
                                         latest.generation != pipeline.generation ||
                                         latest.rebuilds != pipeline.rebuilds ||
-                                        latest.sourceUnits != pipeline.sourceUnits) return@start null
+                                        (!fatalStillActive && latest.sourceUnits != pipeline.sourceUnits)) return@start null
                                     if (privateHome != null && !keyguardShowing && !sourcePage.map) {
                                         privateFallbackTicket = ticket
                                     }
                                     frameRestartStarted = true
-                                    log("recovery rebuilding source reason=frame_stall retry=$retryFrame oldDisplayId=$id sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames}")
+                                    val reason = if (fatalStillActive) "encoder_error" else "frame_stall"
+                                    log("recovery rebuilding source reason=$reason retry=$retryFrame oldDisplayId=$id " +
+                                        "sourceUnits=${latest.sourceUnits} writtenFrames=${latest.writtenFrames} " +
+                                        "fatal=${fatalNow ?: "none"}")
                                     stopForRecovery(keepAudio = true)
                                     startLocked(app, ticket, attempt, keepAudio = true, current = ::active)
                                 }
@@ -535,10 +689,64 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            if (monitorWake === wakeMonitor) monitorWake = null
             activityDiagnostics.cancel()
             activitySamples.close()
             recovery?.cancel()
             if (registered) app.unregisterReceiver(receiver)
+            if (thermalObserved) runCatching { power?.removeThermalStatusListener(thermalListener) }
+        }
+    }
+
+    /**
+     * 桌面状态守护：从任务栏点应用、或按返回回到桌面时同步“桌面是否在前”。
+     * 壁纸合成器只有在桌面真正位于最前时才把 DeX 的纯黑背景 key 成透明；
+     * 应用在前台必须是 key=0，否则网易云等黑底播放页会把壁纸透出来。
+     */
+    private suspend fun watchDexDesktop(context: Context, id: Int) {
+        var lastPkg: String? = null
+        var geo: Triple<Int, Int, Int>? = null
+        val fittedAt = HashMap<Int, Long>()
+        var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
+        var nextWallpaperCheck = 0L
+        while (running && displayId == id) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now >= nextWallpaperCheck) {
+                nextWallpaperCheck = now + 1500L
+                val sig = DexWallpaperCompositor.wallpaperSignature(context)
+                if (sig != lastWallpaperSig) {
+                    lastWallpaperSig = sig
+                    val updated = DexWallpaperCompositor.loadWallpaper(context)
+                    if (updated != null) {
+                        dexWallpaper?.setWallpaper(updated)
+                        DexCarRepo.log("DEX: 壁纸已刷新 signature=$sig")
+                    }
+                }
+            }
+            val fastTask = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
+            val pkg = fastTask?.packageName
+                ?: runCatching { DexWindowControl.topTask(id).packageName }.getOrNull()
+            if (pkg != null && pkg != lastPkg) {
+                lastPkg = pkg
+                val desktop = pkg == "com.sec.android.app.launcher"
+                DexDisplayState.setDesktopVisible(desktop)
+                dexWallpaper?.requestRender()
+                DexCarRepo.log(
+                    "DEX: 副屏最上层=$pkg desktop=$desktop fallback=${fastTask == null}",
+                )
+            }
+            if (fastTask != null && pkg != "com.sec.android.app.launcher") {
+                if (geo == null) geo = runCatching { DexWindowControl.geometry(context, id) }.getOrNull()
+                geo?.let { g ->
+                    val nowTs = android.os.SystemClock.uptimeMillis()
+                    val first = fittedAt[fastTask.taskId]
+                    val allowGrow = first == null || nowTs - first < 2_000
+                    if (first == null) fittedAt[fastTask.taskId] = nowTs
+                    runCatching { DexWindowControl.fitTask(fastTask, g.first, g.second, g.third, allowGrow) }
+                        .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
+                }
+            }
+            kotlinx.coroutines.delay(400)
         }
     }
 
@@ -559,18 +767,21 @@ object CarUiCaster {
         // 车机自适应：分辨率优先跟随车机 /info 声明（或上次成功连接的画布），
         // 其次是用户在设置里显式选择的档位；不再按车型写死 720P/60Hz。
         val dexRefresh = SettingsStore.dexRefresh
-        val dexFpsCap = 120
         val declaredMaxFps = SettingsStore.receiverMaxFps
-        val dexFps = (if (dexRefresh >= 120) {
-            declaredMaxFps ?: dexFpsCap
-        } else minOf(dexRefresh, declaredMaxFps ?: dexRefresh)).coerceAtMost(dexFpsCap)
+        val baseDexFps = StreamThermalPolicy.effectiveDexFps(dexRefresh, declaredMaxFps)
+        val thermalStatus = context.getSystemService(PowerManager::class.java)?.currentThermalStatus
+            ?: PowerManager.THERMAL_STATUS_NONE
+        val thermal = StreamThermalPolicy.tuningFor(thermalStatus)
+        val lowPower = dex && SettingsStore.lowPowerVideo
+        val thermalFps = if (dex) thermal.applyFps(baseDexFps) else baseDexFps
+        val dexFps = if (lowPower) minOf(thermalFps, LOW_POWER_STREAM_FPS) else thermalFps
         val refreshHz = if (dex) dexFps else 60
         val requested = if (dex) {
             val w = SettingsStore.videoWidth.coerceIn(1280, 3840)
             val h = SettingsStore.videoHeight.coerceIn(720, 2160)
-            // 逻辑密度按短边 720px=160dpi 等比换算（720p=160、1080p=240、1440p=320），
+            // 逻辑密度按短边 720px=180dpi 等比换算（720p=180、1080p=270、1440p=360），
             // 让虚拟屏始终保持宽屏布局（最短边 ≥600dp），避免应用被识别成手机界面；
-            // 同时统一各小组件的 density 换算，避免字体一大一小。
+            // 同时放大三星 DeX 桌面小组件字体，避免 160dpi 下文字偏小。
             val dpi = DexDisplayDensity.forDisplay(w, h)
             VideoEncodingPlan.fit(w, h, dexFps, maxFps = 120).copy(densityDpi = dpi)
         } else SettingsStore.encodingPlan
@@ -608,7 +819,7 @@ object CarUiCaster {
         var chosenBitrate = 0
         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
-            val encodeBitrate = if (dex) {
+            val baseBitrate = if (dex) {
                 val pixels = candidate.width.toLong() * candidate.height
                 if (pixels <= 1280L * 720L) {
                     if (candidate.fps >= 50) 10_000_000 else 8_000_000
@@ -616,7 +827,14 @@ object CarUiCaster {
                     (pixels * candidate.fps / 10).coerceIn(8_000_000L, 40_000_000L).toInt()
                 }
             } else candidate.bitrate
+            val encodeBitrate = if (dex) {
+                (baseBitrate * thermal.bitrateScale).toLong().coerceAtLeast(2_000_000L).toInt()
+            } else baseBitrate
             chosenBitrate = encodeBitrate
+            if (mode == io.github.q1029436821.dexcar.settings.VideoEncoderMode.SOFTWARE_ONLY) {
+                DexCarRepo.log("CARUI: 硬件编码档已耗尽，启用软件 H.264 兜底 " +
+                    "${candidate.width}x${candidate.height}@${candidate.fps}")
+            }
             val next = SpikeCaster(width = candidate.width, height = candidate.height, fps = candidate.fps,
                 bitrate = encodeBitrate, tag = TAG, preferredCodec = desiredCodec, receiverRateLimited = limited,
                 independentOutput = if (isYadeaSource) ::offerYadeaVideo else null,
@@ -639,7 +857,7 @@ object CarUiCaster {
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
-        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
+        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=${SettingsStore.videoFps} declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} base_dex_fps=$baseDexFps thermal=$thermalStatus profile=${thermal.label} encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
             caster = null
@@ -697,51 +915,9 @@ object CarUiCaster {
             val prepared = DexDisplay.prepare(id)
             DexCarRepo.log("DEX: display=$id ${width}x$height dpi=$DPI refresh=${refreshHz}Hz bitrate=$chosenBitrate prepare=$prepared")
             launch = prepared
-            // 桌面状态守护：从任务栏点应用、或按返回回到桌面时同步“桌面是否在前”。
-            scope.launch {
-                var lastPkg: String? = null
-                var geo: Triple<Int, Int, Int>? = null
-                val fittedAt = HashMap<Int, Long>()
-                var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
-                var nextWallpaperCheck = 0L
-                while (running && displayId == id) {
-                    val now = SystemClock.uptimeMillis()
-                    if (now >= nextWallpaperCheck) {
-                        nextWallpaperCheck = now + 1500L
-                        val sig = DexWallpaperCompositor.wallpaperSignature(context)
-                        if (sig != lastWallpaperSig) {
-                            lastWallpaperSig = sig
-                            val updated = DexWallpaperCompositor.loadWallpaper(context)
-                            if (updated != null) {
-                                dexWallpaper?.setWallpaper(updated)
-                                DexCarRepo.log("DEX: 壁纸已刷新 signature=$sig")
-                            }
-                        }
-                    }
-                    val task = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
-                    if (task != null) {
-                        val pkg = task.packageName
-                        if (pkg != lastPkg) {
-                            lastPkg = pkg
-                            val desktop = pkg == "com.sec.android.app.launcher"
-                            DexDisplayState.setDesktopVisible(desktop)
-                            DexCarRepo.log("DEX: 副屏最上层=$pkg desktop=$desktop")
-                        }
-                        if (pkg != "com.sec.android.app.launcher") {
-                            if (geo == null) geo = runCatching { DexWindowControl.geometry(context, id) }.getOrNull()
-                            geo?.let { g ->
-                                val now = android.os.SystemClock.uptimeMillis()
-                                val first = fittedAt[task.taskId]
-                                val allowGrow = first == null || now - first < 2_000
-                                if (first == null) fittedAt[task.taskId] = now
-                                runCatching { DexWindowControl.fitTask(task, g.first, g.second, g.third, allowGrow) }
-                                    .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
-                            }
-                        }
-                    }
-                    kotlinx.coroutines.delay(400)
-                }
-            }
+            // 桌面状态守护在 running=true 后启动：本类 scope 使用 Dispatchers.IO，
+            // 若在这里先 launch，IO 线程可能在 running 置 true 前就检查到 false 并直接退出，
+            // 导致 desktopVisible 永远停在 prepare() 的 true，所有应用的黑底都被壁纸 key 抠穿。
         } else {
             // Reclaim dead encoder displays without destroying the retained navigation task.
             MapPreview.init(context)
@@ -778,7 +954,25 @@ object CarUiCaster {
         }
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
+        appliedThermalLevel = if (dex) thermal.level else 0
+        val initialActiveFps = plan.fps.coerceIn(1, 120)
+        streamFpsPolicy = if (dex) AdaptiveRefreshPolicy(
+            maxFps = initialActiveFps,
+            idleFps = minOf(IDLE_STREAM_FPS, initialActiveFps),
+            inputHoldMs = INTERACTION_HOLD_MS,
+            contentHoldMs = CONTENT_HOLD_MS,
+        ).also { it.noteContentChanged(SystemClock.uptimeMillis()) } else null
+        fpsDynamicUnsupported = false
+        fpsIdleDisabled = false
+        fpsSustainedRebuildReason = null
+        fpsAppliedLowPower = lowPower
+        fpsLastTarget = initialActiveFps
+        fpsLastVerifyUpdateAt = 0L
+        fpsLastVerifyTarget = 0
         running = true
+        if (dex) scope.launch { watchDexDesktop(context, displayId) }
+        // 新编码器启动后主动要一个 IDR（含 SPS/PPS），恢复/首次建屏都无需等下一个关键帧周期。
+        runCatching { c.requestSyncFrame() }
         if (!keepAudio) CarAudioCapture.start(context, independentAudioSink)
         // 引擎刚起时 nativeSetVideoSize 可能落在 ENGINE 句柄安装之前；延迟补报一次
         scope.launch {
@@ -913,6 +1107,26 @@ object CarUiCaster {
         if (target <= 0) return
         val result = SpikeShell.consoleKey(target, key.keyCode, key.metaState)
         if (result != "OK") DexCarRepo.log("CARUI: console input $key display=$target $result")
+        if (key == CarConsoleKey.BACK && dexActive && target == displayId) {
+            val now = SystemClock.uptimeMillis()
+            val second = DexBackExitPolicy.isSecondPress(lastDexBackAt, now)
+            lastDexBackAt = if (second) 0L else now
+            DexCarRepo.log("DEX: back display=$target result=$result second=$second")
+            if (second) {
+                DexCarRepo.log("DEX: back 双击退出检查 display=$target")
+                scope.launch {
+                    kotlinx.coroutines.delay(DexBackExitPolicy.SETTLE_DELAY_MS)
+                    if (!running || !dexActive || displayId != target) return@launch
+                    val context = appCtx
+                    if (context == null) {
+                        DexCarRepo.log("DEX: back 双击退出跳过：context 为空")
+                        return@launch
+                    }
+                    val closed = DexWindowControl.closeForeground(context, target)
+                    DexCarRepo.log("DEX: back 双击退出结果 $closed")
+                }
+            }
+        }
     }
 
     /**
@@ -980,12 +1194,62 @@ object CarUiCaster {
                 }
             }
 
+            private suspend fun launchTaskbarNav(target: Int, nav: DexTaskbarNav): Boolean {
+                val cmd = when (nav) {
+                    DexTaskbarNav.HOME ->
+                        "am start -a android.intent.action.MAIN -c android.intent.category.SECONDARY_HOME " +
+                            "-n com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher " +
+                            "--display $target"
+                    DexTaskbarNav.RECENTS ->
+                        "am start -n com.sec.android.app.launcher/com.android.quickstep.RecentsActivity " +
+                            "--display $target"
+                }
+                return try {
+                    val r = ShizukuTools.exec(cmd, 6_000)
+                    DexCarRepo.log(
+                        "DEX: taskbar nav=${nav.name.lowercase()} display=$target via=am exit=${r.code} " +
+                            "out=${r.out.take(160)} err=${r.err.take(160)}",
+                    )
+                    r.ok
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    DexCarRepo.log(
+                        "DEX: taskbar nav=${nav.name.lowercase()} display=$target via=am " +
+                            "err=${t.javaClass.simpleName}: ${t.message}",
+                    )
+                    false
+                }
+            }
+
             override fun taskbarTap(target: Int, x: Int, y: Int) {
                 scope.launch {
-                    val r = runCatching {
-                        io.github.q1029436821.dexcar.shizuku.ShizukuTools.exec("input -d $target tap $x $y", 3_000).out
-                    }.getOrNull()
-                    DexCarRepo.log("DEX: taskbar tap display=$target at=$x,$y out=${r?.take(60)}")
+                    // 自建虚拟屏（无 OWN_FOCUS/SHOULD_SHOW_SYSTEM_DECORATIONS）上，系统任务栏的
+                    // Home/Recents 会被三星桌面路由到 display 0（手机主屏），副屏看起来没反应。
+                    // 这两键改为在当前 display 上显式拉起 SecondaryLauncher / RecentsActivity；
+                    // 返回键和任务栏其它区域继续走已验证的鼠标注入。
+                    val nav = dexTaskbarNavAt(x)
+                    if (nav != null) {
+                        if (launchTaskbarNav(target, nav)) {
+                            kotlinx.coroutines.delay(280)
+                            val topAfter = runCatching { DexWindowControl.topPackage(target) }.getOrNull()
+                            DexCarRepo.log(
+                                "DEX: taskbar nav=${nav.name.lowercase()} display=$target at=$x,$y " +
+                                    "topAfter=$topAfter",
+                            )
+                            return@launch
+                        }
+                    }
+                    // 三星 DeX 任务栏忽略注入触摸，只接受注入的鼠标事件：
+                    // 这里必须走 SpikeShell.mouseClick，和桌面左键同一套注入通道。
+                    val topBefore = runCatching { DexWindowControl.topPackage(target) }.getOrNull()
+                    val result = SpikeShell.mouseClick(target, x, y)
+                    kotlinx.coroutines.delay(280)
+                    val topAfter = runCatching { DexWindowControl.topPackage(target) }.getOrNull()
+                    DexCarRepo.log(
+                        "DEX: taskbar tap display=$target at=$x,$y input=mouse result=$result " +
+                            "topBefore=$topBefore topAfter=$topAfter",
+                    )
                 }
             }
 
@@ -1024,6 +1288,7 @@ object CarUiCaster {
             if (retired || engineGeneration != engineToken) return
             val frame = CarTouchFrame.fromNative(action, pointers) ?: return
             if (frame.masked != MotionEvent.ACTION_CANCEL && (canvasWidth != width || canvasHeight != height)) return
+            if (frame.masked != MotionEvent.ACTION_CANCEL) noteUserInteraction()
             val page = MapController.touchPageStamp()
             val grant = CarTouchGesture.Grant(engineGeneration, screenGrant, page)
             fun grantCurrent() = !retired && RustCoreBridge.nativeTouchGrantCurrent(engineGeneration, screenGrant)
@@ -1232,6 +1497,15 @@ object CarUiCaster {
         caster = null
         running = false
         videoEncoding = null
+        appliedThermalLevel = 0
+        streamFpsPolicy = null
+        fpsDynamicUnsupported = false
+        fpsIdleDisabled = false
+        fpsSustainedRebuildReason = null
+        fpsAppliedLowPower = false
+        fpsLastTarget = 0
+        fpsLastVerifyUpdateAt = 0L
+        fpsLastVerifyTarget = 0
 
         // 先等续期协程真正结束，再释放锁：否则它可能刚通过代次检查、在 release 之后又 acquire 回来。
         val job = wakeRenewJob

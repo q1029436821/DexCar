@@ -49,6 +49,15 @@ class SpikeCaster(
     private var inputSurface: Surface? = null
     private var thread: HandlerThread? = null
 
+    /**
+     * 编码器一旦通过 onError 报告错误，异步 Surface 输入链路就无法安全原地恢复。
+     * 记录首个错误并停止继续向 Rust 推帧，由 CarUiCaster 的恢复管理器执行完整重建：
+     * stop() 释放失效的 MediaCodec/InputSurface → startLocked() 新建编码器与虚拟屏 Surface
+     * → 请求新的 IDR。
+     */
+    private val fatalError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    internal val fatalEncoderError: String? get() = fatalError.get()
+
     @Volatile
     private var running = false
 
@@ -79,6 +88,16 @@ class SpikeCaster(
 
     @Volatile var actualCodec: VideoCodec = VideoCodec.H264
         private set
+
+    @Volatile internal var lastMeasuredOutputFps: Double = 0.0
+        private set
+    @Volatile internal var lastFrameRateUpdateMs: Long = 0L
+        private set
+    @Volatile internal var lastFrameRateRequested: Int = fps
+        private set
+    @Volatile internal var encoderHardwareAccelerated: Boolean = false
+        private set
+    @Volatile private var dynamicFps: Int = fps
 
     val isRunning: Boolean get() = running
 
@@ -127,6 +146,7 @@ class SpikeCaster(
 
     /** P2：暂停/恢复编码器（MediaCodec suspend 丢帧，不释放 InputSurface/显示）。 */
     fun setSuspended(suspended: Boolean) {
+        if (fatalError.get() != null) return
         synchronized(lock) {
             runCatching {
                 codec?.setParameters(
@@ -140,12 +160,49 @@ class SpikeCaster(
 
     /** 让编码器立即产出关键帧（切源后解码器需要 IDR + SPS/PPS 重新同步）。 */
     fun requestSyncFrame() {
+        if (fatalError.get() != null) return
         synchronized(lock) {
             runCatching {
                 codec?.setParameters(
                     Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) },
                 )
             }
+        }
+    }
+
+    /**
+     * 运行期调整帧率上限，避免单纯为了 30/60FPS 或空闲降帧就重建整条虚拟屏链路。
+     * Surface 输入模式下 KEY_MAX_FPS_TO_ENCODER 让编码器丢弃超出上限的输入帧；
+     * setFrameRate 给 SurfaceFlinger 同步生产端上限。返回 false 表示 HAL 拒绝，
+     * 调用方对持续性的热/低功耗档位才回退到受控重建。
+     */
+    fun updateFrameRate(targetFps: Int): Boolean {
+        val target = targetFps.coerceIn(1, 120)
+        if (fatalError.get() != null) return false
+        synchronized(lock) {
+            val c = codec ?: return false
+            val previous = dynamicFps
+            if (target == previous) return true
+            val params = Bundle().apply {
+                putInt(MediaFormat.KEY_FRAME_RATE, target)
+                putFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, target.toFloat())
+                putInt(MediaFormat.KEY_OPERATING_RATE, target)
+            }
+            val result = runCatching {
+                c.setParameters(params)
+                inputSurface?.setFrameRate(
+                    target.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            }
+            val ok = result.isSuccess
+            if (ok) dynamicFps = target
+            lastFrameRateRequested = target
+            lastFrameRateUpdateMs = SystemClock.elapsedRealtime()
+            SpikeReport.add(tag, "FPS-DYN: requested=$target previous=$previous result=" +
+                if (ok) "ok" else "unsupported:${result.exceptionOrNull()?.message ?: "error"}")
+            return ok
         }
     }
 
@@ -171,15 +228,26 @@ class SpikeCaster(
     }
 
     private fun encoderStarted(): String =
-        "编码器启动：${width}x${height}@${fps} codec=$actualCodec encoder=${codec?.name} mode=$encoderMode"
+        "编码器启动：${width}x${height}@${fps} codec=$actualCodec encoder=${codec?.name} " +
+            "hardware=$encoderHardwareAccelerated mode=$encoderMode"
 
     private fun startEncoderForCodec(selected: VideoCodec, support: HardwareVideoSupport? = null) {
         actualCodec = selected
+        fun applyLowLatency(format: MediaFormat) {
+            // 低延迟：实时优先级、无 B 帧、0 帧输入缓冲；静止 100ms 补发上一帧。
+            runCatching { format.setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            runCatching { format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                // KEY_LATENCY 是编码器期望帧延迟提示（0=最低），是否生效必须由输出格式核实。
+                runCatching { format.setInteger(MediaFormat.KEY_LATENCY, 0) }
+            }
+        }
         fun surfaceFormat() = MediaFormat.createVideoFormat(selected.mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            if (receiverRateLimited || independentOutput == null) setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
+            // Surface 输入模式限制送入编码器的帧率，超限帧在编码前丢弃。
+            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         val format = surfaceFormat().apply {
@@ -191,17 +259,10 @@ class SpikeCaster(
             // Let MediaCodec choose the level required by the native size and frame rate.
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
             setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
-            // 705：告诉编码器按实际输出帧率实时工作，配合 CBR 稳住 60fps。
+            // 705：告诉编码器按实际输出帧率实时工作，配合 CBR 稳住高帧率。
             runCatching { setInteger(MediaFormat.KEY_OPERATING_RATE, fps) }
-            runCatching { setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat()) }
-            // 低延迟：实时优先级、无 B 帧、0 帧输入缓冲；静止 100ms 补发上一帧，
-            // 避免点击后的尾帧卡在编码器 pipeline 里。
-            runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
-            runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
+            applyLowLatency(this)
             if (independentOutput == null) runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, maxOf(100_000L, (1_000_000L + fps - 1) / fps)) }
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
-            }
         }
         val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence().filter { info ->
             val matchingMode = when (encoderMode) {
@@ -225,7 +286,10 @@ class SpikeCaster(
             val encoder = when {
                 name != null -> MediaCodec.createByCodecName(name)
                 selected == VideoCodec.HEVC -> error("no hardware HEVC Main Surface encoder for ${width}x${height}@$fps")
-                else -> MediaCodec.createEncoderByType(selected.mime)
+                else -> {
+                    SpikeReport.add(tag, "硬件 AVC Surface 编码器不可用，PLATFORM 模式回退系统默认编码器")
+                    MediaCodec.createEncoderByType(selected.mime)
+                }
             }
             startCodec(encoder, selected, format, ::surfaceFormat)
             return
@@ -246,6 +310,10 @@ class SpikeCaster(
                 csdFromFormat.reset()
                 frameAdmission.requireKeyFrame()
             }
+            encoderHardwareAccelerated = runCatching { enc.codecInfo.isHardwareAccelerated }.getOrDefault(false)
+            dynamicFps = fps
+            lastFrameRateRequested = fps
+            lastMeasuredOutputFps = 0.0
             try {
                 enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (t: Exception) {
@@ -351,7 +419,7 @@ class SpikeCaster(
             val mapRun = mapStats?.currentRun
             var firstKey: FirstKeyLog? = null
             try {
-                if (codec !== this@SpikeCaster.codec) return
+                if (codec !== this@SpikeCaster.codec || fatalError.get() != null) return
                 if (info.size > 0) {
                     val buf = codec.getOutputBuffer(index)
                     if (buf != null) {
@@ -418,8 +486,25 @@ class SpikeCaster(
         }
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-            if (codec !== this@SpikeCaster.codec) return
+            if (codec !== this@SpikeCaster.codec || fatalError.get() != null) return
             SpikeReport.add(tag, "outputFormat: $format")
+            fun intOrNull(key: String): Int? = runCatching {
+                if (format.containsKey(key)) format.getInteger(key) else null
+            }.getOrNull()
+            fun floatOrNull(key: String): Float? = runCatching {
+                if (format.containsKey(key)) format.getFloat(key) else null
+            }.getOrNull()
+            val latencyInOutput = runCatching {
+                android.os.Build.VERSION.SDK_INT >= 30 && format.containsKey(MediaFormat.KEY_LATENCY)
+            }.getOrDefault(false)
+            val hardware = runCatching { codec.codecInfo.isHardwareAccelerated }.getOrNull()
+            SpikeReport.add(tag, "encoder_meta hardware=$hardware " +
+                "latency_requested=${android.os.Build.VERSION.SDK_INT >= 30} " +
+                "latency_in_output=$latencyInOutput " +
+                "latency=${if (latencyInOutput) intOrNull(MediaFormat.KEY_LATENCY) ?: "unreported" else "not_echoed"} " +
+                "max_bframes=${intOrNull(MediaFormat.KEY_MAX_B_FRAMES) ?: "not_echoed"} " +
+                "max_fps_to_encoder=${floatOrNull(MediaFormat.KEY_MAX_FPS_TO_ENCODER) ?: "not_echoed"} " +
+                "operating_rate=${intOrNull(MediaFormat.KEY_OPERATING_RATE) ?: "not_echoed"}")
             synchronized(lock) { csdFromFormat.reset(); csdFromConfig.reset() }
             for (name in listOf("csd-0", "csd-1")) {
                 val b = format.getByteBuffer(name) ?: continue
@@ -434,7 +519,14 @@ class SpikeCaster(
 
         override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
             if (codec !== this@SpikeCaster.codec) return
-            SpikeReport.add(tag, "编码器错误: ${e.diagnosticInfo}（recoverable=${e.isRecoverable}）")
+            val detail = "code=${e.errorCode} recoverable=${e.isRecoverable} " +
+                "transient=${e.isTransient} diagnostic=${e.diagnosticInfo}"
+            val first = fatalError.compareAndSet(null, detail)
+            if (first) {
+                SpikeReport.add(tag, "编码器错误: $detail；已标记失效，等待恢复管理器释放并重建编码器与输入 Surface")
+            } else {
+                SpikeReport.add(tag, "编码器错误（重复）: $detail")
+            }
         }
     }
 
@@ -454,8 +546,9 @@ class SpikeCaster(
             lastPtsUs = ptsUs
             val period = outputStatistics.record(System.nanoTime(), size)
             if (period != null) {
+                lastMeasuredOutputFps = period.fps
                 val projection = if (projectionTimestamps) "engine=$videoEngineToken " else ""
-                statsLine = "fps=${"%.1f".format(period.fps)} frames=${outputStatistics.frames} kbps=${period.kbps.toInt()} " +
+                statsLine = "fps=${"%.1f".format(period.fps)} target_fps=$dynamicFps frames=${outputStatistics.frames} kbps=${period.kbps.toInt()} " +
                     "${projection}lat=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
                     "gap=${SpikeReport.stats(ring(gaps, gapIdx))}µs"
             }

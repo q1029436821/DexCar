@@ -53,7 +53,17 @@ internal object DexWindowControl {
     suspend fun topTaskFast(displayId: Int): DeckTask? {
         val out = runCatching { ShizukuTools.exec("am stack list", 4_000).out }.getOrNull()
             ?: return null
+        return parseTopTask(out, displayId)
+    }
+
+    /**
+     * `am stack list` 中同一 displayId 可能出现多个 RootTask：顶部可见任务在前，
+     * 桌面/被覆盖任务在后且 `visible=false`。必须优先返回第一个 visible=true 的任务；
+     * 只取“该 display 的第一行任务”在部分 DeX 布局下会把后台 launcher 当成最上层。
+     */
+    internal fun parseTopTask(out: String, displayId: Int): DeckTask? {
         var currentDisplay = -1
+        var fallback: DeckTask? = null
         for (raw in out.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("RootTask ")) {
@@ -63,15 +73,20 @@ internal object DexWindowControl {
             }
             if (currentDisplay != displayId) continue
             val m = stackTaskPattern.find(line) ?: continue
-            return DeckTask(
+            val task = DeckTask(
                 taskId = m.groupValues[1].toInt(),
                 packageName = m.groupValues[2],
                 right = m.groupValues[5].toInt(),
                 bottom = m.groupValues[6].toInt(),
             )
+            if (line.contains("visible=true")) return task
+            if (fallback == null) fallback = task
         }
-        return null
+        return fallback
     }
+
+    internal fun parseTopPackage(out: String, displayId: Int): String? =
+        parseTopTask(out, displayId)?.packageName
 
     /** 屏幕宽高 + 任务栏高度，进会话时取一次即可（DPI/分辨率固定）。 */
     suspend fun geometry(context: Context, displayId: Int): Triple<Int, Int, Int>? {
@@ -178,20 +193,7 @@ internal object DexWindowControl {
     suspend fun topPackage(displayId: Int): String? {
         val out = runCatching { ShizukuTools.exec("am stack list", 4_000).out }.getOrNull()
             ?: return null
-        var currentDisplay = -1
-        for (raw in out.lineSequence()) {
-            val line = raw.trim()
-            if (line.startsWith("RootTask ")) {
-                currentDisplay = Regex("""displayId=(\d+)""").find(line)
-                    ?.groupValues?.get(1)?.toIntOrNull() ?: -1
-                continue
-            }
-            if (currentDisplay == displayId && line.startsWith("taskId=")) {
-                val pkg = line.substringAfter(": ", "").substringBefore("/").trim()
-                if (pkg.isNotEmpty()) return pkg
-            }
-        }
-        return null
+        return parseTopPackage(out, displayId)
     }
 
     /** 把已有任务拉到前台；失败时返回 false，由调用方退回普通启动。 */

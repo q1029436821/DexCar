@@ -14,10 +14,23 @@ class ProjectionPowerRecoveryTest {
         for (id in listOf(-1, 0)) {
             assertNull(power.restoreIfOff(id, 1, { Display.STATE_OFF }, { true }) { error("invalid target") })
         }
-        for (state in listOf(null, Display.STATE_ON, Display.STATE_DOZE, Display.STATE_UNKNOWN)) {
-            assertNull(power.restoreIfOff(47, 1, { state }, { true }) { error("not OFF") })
+        for (state in listOf(null, Display.STATE_ON, Display.STATE_UNKNOWN)) {
+            assertNull(power.restoreIfOff(47, 1, { state }, { true }) { error("already awake") })
         }
         assertNull(power.restoreIfOff(47, 1, { Display.STATE_OFF }, { false }) { error("retired") })
+    }
+
+    @Test fun restoresDozeAndDozeSuspendVirtualDisplays() = runTest {
+        for (doze in listOf(Display.STATE_DOZE, Display.STATE_DOZE_SUSPEND)) {
+            val power = ProjectionPowerRecovery()
+            var state = doze
+            val result = power.restoreIfOff(47, 1, { state }, { true }) {
+                state = Display.STATE_ON
+                "accepted=true"
+            }
+            assertTrue(result!!.contains("attempts=1"))
+            assertTrue(result.contains("restored=true"))
+        }
     }
 
     @Test fun checksActualPowerBeforeLockFallbackAndStillHonoursKeyguard() = runTest {

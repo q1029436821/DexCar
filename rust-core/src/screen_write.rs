@@ -40,7 +40,11 @@ impl SlowWriteTrace {
             }
         };
         self.observe(connection, guarded_write, |event, elapsed, result| {
-            let sample = pipeline.lock().video_tcp.clone().filter(|s| Some(s.connection_id) == connection);
+            let (sample, queued_frames, oldest_queue_ms) = {
+                let p = pipeline.lock();
+                (p.video_tcp.clone().filter(|s| Some(s.connection_id) == connection),
+                 p.video_queue_frames, p.video_queue_oldest_ms)
+            };
             let outcome = match result {
                 None => "pending".into(),
                 Some(Ok(())) => "complete".into(),
@@ -48,10 +52,11 @@ impl SlowWriteTrace {
             };
             let now = crate::timing::monotonic_nanos() / 1_000_000;
             let connection = connection.map(|id| id.to_string()).unwrap_or_else(|| "unknown".into());
-            let detail = sample.map(|s| format!("ack={:?} outq={:?} retrans={:?} sampleAgeMs={} {} notsent={:?} rttUs={:?}",
+            let queue_age = oldest_queue_ms.map_or_else(|| "na".into(), |v| v.to_string());
+            let detail = sample.map(|s| format!("queuedFrames={queued_frames} oldestQueueMs={queue_age} ack={:?} outq={:?} retrans={:?} sampleAgeMs={} {} notsent={:?} rttUs={:?}",
                 s.acked_bytes, s.outq_bytes, s.total_retrans, now.saturating_sub(s.sampled_ms),
                 s.limits(), s.notsent_bytes, s.rtt_us))
-                .unwrap_or_else(|| "tcp_sample=unavailable".into());
+                .unwrap_or_else(|| format!("queuedFrames={queued_frames} oldestQueueMs={queue_age} tcp_sample=unavailable"));
             crate::emit_media_trace(now, event, &format!("conn={connection} op={operation} elapsedMs={} result={outcome} {detail}", elapsed.as_millis()));
         }).await
     }

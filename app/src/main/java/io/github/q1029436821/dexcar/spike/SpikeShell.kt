@@ -15,6 +15,7 @@ import io.github.q1029436821.dexcar.carui.AmapEntry
 import io.github.q1029436821.dexcar.carui.MapPresentation
 import io.github.q1029436821.dexcar.core.CarWithMapIdentity
 import io.github.q1029436821.dexcar.core.RustCoreBridge
+import io.github.q1029436821.dexcar.session.DexCarRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -506,6 +507,18 @@ object SpikeShell {
     fun mouseClick(displayId: Int, x: Int, y: Int): String = runCatching {
         service?.mouseClick(displayId, x, y) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** 由 shell 进程代读壁纸文件（普通 App 无 READ_WALLPAPER_INTERNAL）。 */
+    fun openWallpaper(which: Int): ParcelFileDescriptor? = runCatching {
+        service?.openWallpaper(which)
+    }.onFailure {
+        DexCarRepo.log("DEX: 壁纸 shell openWallpaper which=$which 异常 ${it.javaClass.simpleName}: ${it.message}")
+    }.getOrNull()
+
+    /** shell 侧壁纸 id，用于检测 DeX 桌面壁纸切换；不可用时返回 -1。 */
+    fun wallpaperId(which: Int): Int = runCatching {
+        service?.wallpaperId(which) ?: -1
+    }.getOrDefault(-1)
 
     fun releaseDisplay(): String = runCatching {
         service?.releaseDisplay() ?: "ERR 未连接"

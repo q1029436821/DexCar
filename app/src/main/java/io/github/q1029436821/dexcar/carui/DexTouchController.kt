@@ -20,7 +20,7 @@ internal interface DexInputExecutor<F> {
     /** DeX 桌面左键点击（异步，不关心结果）。 */
     fun mouseClick(target: Int, x: Int, y: Int, double: Boolean)
 
-    /** 任务栏单击（shell `input tap`，异步）。 */
+    /** 任务栏单击（宿主用鼠标左键注入，异步；DeX 任务栏不认注入触摸）。 */
     fun taskbarTap(target: Int, x: Int, y: Int)
 
     /** 右键阶段一：鼠标 hover 定位，不按键。 */

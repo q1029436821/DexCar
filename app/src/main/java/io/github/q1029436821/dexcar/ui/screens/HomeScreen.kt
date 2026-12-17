@@ -86,8 +86,7 @@ fun HomeScreen(
     val resolution = remember(revision) {
         val w = SettingsStore.videoWidth
         val h = SettingsStore.videoHeight
-        val auto = if (SettingsStore.dexAutoResolution) "自动 · " else ""
-        auto + when {
+        "自动 · " + when {
             w >= 2560 -> "1440P"
             w >= 1920 && h >= 1200 -> "1200P"
             w >= 1920 -> "1080P"
@@ -95,9 +94,7 @@ fun HomeScreen(
             else -> "${w}×${h}"
         }
     }
-    val refresh = remember(revision) {
-        if (SettingsStore.dexRefresh == 120) "自适应" else "${SettingsStore.dexRefresh}Hz"
-    }
+    val refresh = "自适应"
     val startBlockReason = (listOfNotNull(selection.blockReason) + startup.manualIssues).joinToString("；")
 
     val issue = startup.manualIssues.firstOrNull()
@@ -110,8 +107,13 @@ fun HomeScreen(
                 context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
             !startup.locationEnabled ->
                 context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-            startup.source == "dex" && !startup.shizukuReady ->
-                ShizukuTools.openShizukuApp(context)
+            startup.source == "dex" && !startup.shizukuReady -> {
+                when (ShizukuTools.status.value) {
+                    io.github.q1029436821.dexcar.shizuku.ShizukuState.NotGranted ->
+                        ShizukuTools.requestPermissionIfNeeded()
+                    else -> ShizukuTools.openShizukuApp(context)
+                }
+            }
             !startup.overlayAllowed -> AppPermissions.openOverlaySettings(context)
             else -> onRequestPermissions()
         }
@@ -156,6 +158,7 @@ fun HomeScreen(
             startEnabled = startup.manualReady && selection.profile != null,
             startBlockReason = if (issue != null) "" else startBlockReason,
             link = snapshot.link,
+            videoStarted = snapshot.pipeline.active && snapshot.pipeline.writtenFrames > 0,
             connectionAttemptId = snapshot.connectionAttemptId,
             autoConnectEnabled = autoConnect,
             onStartClick = onStart,
@@ -169,18 +172,28 @@ fun HomeScreen(
 
         SectionLabel("当前配置")
 
-        QuickCard(
-            title = "车机档案",
-            value = selection.label,
-            meta = profile?.id?.takeIf { it.isNotBlank() } ?: "未选择匹配档案",
-            onClick = onOpenSettings,
-        )
-        QuickCard(
-            title = "画面输出",
-            value = sourceLabel,
-            meta = "$resolution · $refresh",
-            onClick = onOpenSettings,
-        )
+        if (source == "dex") {
+            // DeX 场景只保留一个当前配置入口，避免把车机档案与画面输出误看成两份配置。
+            QuickCard(
+                title = "当前配置",
+                value = sourceLabel,
+                meta = "$resolution · $refresh · ${selection.label}",
+                onClick = onOpenSettings,
+            )
+        } else {
+            QuickCard(
+                title = "车机档案",
+                value = selection.label,
+                meta = profile?.id?.takeIf { it.isNotBlank() } ?: "未选择匹配档案",
+                onClick = onOpenSettings,
+            )
+            QuickCard(
+                title = "画面输出",
+                value = sourceLabel,
+                meta = "$resolution · $refresh",
+                onClick = onOpenSettings,
+            )
+        }
 
         Spacer(Modifier.height(4.dp))
     }

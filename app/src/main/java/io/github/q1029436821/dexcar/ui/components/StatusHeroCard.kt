@@ -72,6 +72,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun StatusHeroCard(
     link: LinkState,
+    videoStarted: Boolean = true,
     connectionAttemptId: Long = 0L,
     autoConnectEnabled: Boolean = true,
     startEnabled: Boolean = true,
@@ -100,8 +101,9 @@ fun StatusHeroCard(
         }
     }
 
+    val videoPending = link is LinkState.Connected && !videoStarted
     val accent = when (link) {
-        is LinkState.Connected -> MintGreen
+        is LinkState.Connected -> if (videoPending) ElectricCyan else MintGreen
         is LinkState.Failed -> CoralError
         is LinkState.Negotiating -> ElectricCyan
         is LinkState.Stopping -> AmberWarning
@@ -117,21 +119,23 @@ fun StatusHeroCard(
     val stateTag = when (link) {
         is LinkState.Idle -> "STANDBY"
         is LinkState.Negotiating -> "LINKING"
-        is LinkState.Connected -> "ONLINE"
+        is LinkState.Connected -> if (videoPending) "WAITING" else "ONLINE"
         is LinkState.Stopping -> "STOPPING"
         is LinkState.Failed -> "ERROR"
     }
     val headline = when (link) {
         is LinkState.Idle -> "等待启动"
         is LinkState.Negotiating -> "正在连接"
-        is LinkState.Connected -> link.carName.ifBlank { "车机已连接" }
+        is LinkState.Connected -> if (videoPending) "正在建立画面" else link.carName.ifBlank { "车机已连接" }
         is LinkState.Stopping -> "正在断开"
         is LinkState.Failed -> "连接失败"
     }
     val detail = when (link) {
         is LinkState.Idle -> idleHint ?: "点击下方按钮开始投屏"
         is LinkState.Negotiating -> link.step
-        is LinkState.Connected -> {
+        is LinkState.Connected -> if (videoPending) {
+            "控制已连接，等待首帧画面"
+        } else {
             val elapsed = ((nowMillis - link.sinceMillis).coerceAtLeast(0L)) / 1000L
             val mm = elapsed / 60
             val ss = elapsed % 60
@@ -179,8 +183,8 @@ fun StatusHeroCard(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusRing(state = link, accent = accent, icon = when (link) {
-                is LinkState.Connected -> Icons.Rounded.Check
+            StatusRing(state = link, accent = accent, waitingForVideo = videoPending, icon = when (link) {
+                is LinkState.Connected -> if (videoPending) Icons.Rounded.Bluetooth else Icons.Rounded.Check
                 is LinkState.Failed -> Icons.Rounded.Warning
                 is LinkState.Negotiating, is LinkState.Stopping -> Icons.Rounded.Bluetooth
                 is LinkState.Idle -> Icons.Rounded.PowerSettingsNew
@@ -315,6 +319,7 @@ private fun StatusRing(
     state: LinkState,
     accent: Color,
     icon: ImageVector,
+    waitingForVideo: Boolean = false,
 ) {
     val p = LocalAppPalette.current
     val transition = rememberInfiniteTransition(label = "status-ring")
@@ -331,7 +336,7 @@ private fun StatusRing(
         label = "ring-pulse",
     )
     val ringColor = accent
-    val spinning = state is LinkState.Negotiating || state is LinkState.Stopping
+    val spinning = state is LinkState.Negotiating || state is LinkState.Stopping || waitingForVideo
     Box(
         modifier = Modifier.size(88.dp),
         contentAlignment = Alignment.Center,
@@ -359,7 +364,7 @@ private fun StatusRing(
                     size = arcSize,
                     style = Stroke(width = stroke, cap = StrokeCap.Round),
                 )
-            } else if (state is LinkState.Connected) {
+            } else if (state is LinkState.Connected && !waitingForVideo) {
                 drawArc(
                     color = ringColor,
                     startAngle = -90f,

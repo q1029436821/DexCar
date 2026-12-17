@@ -85,6 +85,8 @@ import io.github.q1029436821.dexcar.core.SessionSnapshot
 import io.github.q1029436821.dexcar.perm.AppPermissions
 import io.github.q1029436821.dexcar.session.DexCarRepo
 import io.github.q1029436821.dexcar.session.StartupRequirements
+import io.github.q1029436821.dexcar.shizuku.ShizukuState
+import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 import io.github.q1029436821.dexcar.settings.SettingsRevision
 import io.github.q1029436821.dexcar.settings.SettingsStore
 import io.github.q1029436821.dexcar.settings.ProjectionTarget
@@ -325,6 +327,15 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
         permissionLauncher.launch(all)
     }
 
+    val shizukuStatus by ShizukuTools.status.collectAsStateWithLifecycle()
+    LaunchedEffect(resumedOnce, shizukuStatus) {
+        if (!resumedOnce || shizukuStatus != ShizukuState.NotGranted) return@LaunchedEffect
+        // Shizuku 只会在应用主动 requestPermission 后把应用列入授权列表；
+        // 否则用户在 Shizuku 里根本找不到 DexCar。
+        delay(350)
+        ShizukuTools.requestPermissionIfNeeded()
+    }
+
     UpdateDialogs()
 
     Scaffold(
@@ -346,7 +357,7 @@ private fun MainContent(projectionHomeRequest: Int, onStart: () -> Unit, systemP
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(66.dp),
+                        .height(72.dp),
                 ) {
                     tabs.forEachIndexed { index, tab ->
                         val selected = tabIndex == index

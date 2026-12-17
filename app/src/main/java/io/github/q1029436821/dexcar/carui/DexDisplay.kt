@@ -33,6 +33,7 @@ internal object DexDisplay {
     @Volatile private var appliedKeys: List<String> = emptyList()
     @Volatile private var pendingKeys: Set<String> = emptySet()
     @Volatile private var activeDisplayId: Int = 0
+    @Volatile private var compatPrepared: Boolean = false
 
     suspend fun prepare(displayId: Int): String = withContext(Dispatchers.IO) {
         if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX 副屏"
@@ -72,6 +73,16 @@ internal object DexDisplay {
             }
             sessionEntries = fresh
             appliedKeys = targets
+        }
+
+        // 百度地图等应用在进入竖屏导航页时会以 size compat 居中缩成一条；
+        // ignore-orientation-request 对声明 resizeableActivity=false 的进程无效，
+        // 需要在桌面和目标应用启动前写入 FORCE_RESIZE_APP 覆盖（会重启目标进程）。
+        if (!compatPrepared) {
+            compatPrepared = true
+            val compatOut = runCatching { DexCompat.prepare() }
+                .getOrElse { "DEX-COMPAT: 准备异常 ${it.message}\n" }
+            out.append(compatOut)
         }
 
         // 先压制应用自己的方向请求，否则抖音/地图/银行等会按手机竖屏布局，
@@ -194,6 +205,9 @@ internal object DexDisplay {
 
     suspend fun restore() = withContext(Dispatchers.IO) {
         activeDisplayId = 0
+        compatPrepared = false
+        runCatching { DexCompat.restore() }
+            .onFailure { DexCarRepo.log("DEX: 兼容性覆盖还原异常 ${it.message}") }
         val entries = sessionEntries
         sessionEntries = emptyList()
         appliedKeys = emptyList()

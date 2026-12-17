@@ -109,6 +109,11 @@ pub struct Pipeline {
     pub screen_rebuilds: u64,
     pub timing: crate::timing::TimingDiagnostics,
     pub video_tcp: Option<crate::tcp_diagnostics::TcpSnapshot>,
+    /// Main pump input queue age at the latest health tick; attached to slow TCP write traces.
+    #[serde(skip)]
+    pub(crate) video_queue_frames: usize,
+    #[serde(skip)]
+    pub(crate) video_queue_oldest_ms: Option<u64>,
     #[serde(skip)]
     pub(crate) source_cadence: Option<std::sync::Arc<parking_lot::Mutex<crate::carwith_source::SourceCadence>>>,
     // The sender owns the counter. An outstanding feedback request must not keep it alive.
@@ -221,7 +226,7 @@ impl Pipeline {
             wifi_iap2:"WAIT_SESSION".into(),screen_owned:None,video_stream:"WAIT_SETUP".into(),
             video_source_units:0,video_frames_written:0,main_video_connection:None,main_video_clock:None,main_video_projection_trace:None,audio_ready:false,audio_codec:String::new(),main_audio_stream_type:None,
             main_audio_feedback:None,rejected_audio_recovery:None,pending_aac_replacement:None,audio_kbps:0,audio_packets_written:0,
-            audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,main_video_writes:Default::default(),
+            audio_signal_packets:0,ui_requests:0,screen_rebuilds:0,timing:Default::default(),video_tcp:None,video_queue_frames:0,video_queue_oldest_ms:None,main_video_writes:Default::default(),
             instrument_video:Default::default(),retired_video_tcp:None,source_cadence:None }
     }
     pub fn effective_fps(&self) -> u32 {

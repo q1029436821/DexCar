@@ -61,6 +61,7 @@ import io.github.q1029436821.dexcar.net.CtrlInvitation
 import io.github.q1029436821.dexcar.net.CtrlDiscoveryTrace
 import io.github.q1029436821.dexcar.net.SpecifierPermissions
 import io.github.q1029436821.dexcar.net.WifiJoiner
+import io.github.q1029436821.dexcar.net.WifiLeaseWatchdog
 import io.github.q1029436821.dexcar.net.BluetoothHotspot
 import io.github.q1029436821.dexcar.settings.SettingsStore
 import io.github.q1029436821.dexcar.settings.PhoneMacSource
@@ -80,6 +81,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -171,9 +173,11 @@ object DexCarRepo {
     internal val hasStandbyListener: Boolean get() = iap2?.isRunning == true
 
     @Volatile private var wifiJoiner: WifiJoiner? = null
+    private var wifiLeaseWatchJob: Job? = null
     private val hotspotHandoff = CarHotspotReconnect.Handoff<WifiJoiner, Network>()
     private val wifiRecoveryLease = io.github.q1029436821.dexcar.net.WifiRecoveryLease<WifiJoiner> { request ->
-        if (request.release() == null && wifiJoiner === request) {
+        request.release(keepConnected = false)
+        if (wifiJoiner === request) {
             hotspotHandoff.clear(request)
             wifiJoiner = null
             joinedNetwork = null
@@ -181,10 +185,37 @@ object DexCarRepo {
         }
     }
 
+    private fun stopWifiLeaseWatch() {
+        wifiLeaseWatchJob?.cancel()
+        wifiLeaseWatchJob = null
+    }
+
     private fun releaseRetainedWifi() {
+        stopWifiLeaseWatch()
         val releasedBlockedLease = extraWifiWakeBlockedBy?.second?.let(wifiRecoveryLease::isRetained) == true
         wifiRecoveryLease.close()
         if (releasedBlockedLease) wifiReconnectMonitor?.signals?.signal()
+    }
+
+    /** Backstop for a ROM that drops the bound network without delivering onLost. */
+    private fun watchRetainedWifi(request: WifiJoiner) {
+        stopWifiLeaseWatch()
+        wifiLeaseWatchJob = scope.launch {
+            val watchdog = WifiLeaseWatchdog(requiredStaleProbes = 4)
+            while (isActive) {
+                delay(WIFI_LEASE_WATCH_INTERVAL_MS)
+                if (watchdog.observe(request.retainedNetworkProbe()) != WifiLeaseWatchdog.Decision.RELEASE) continue
+                autoConnectChanges.withLock {
+                    if (!wifiRecoveryLease.isRetained(request)) return@withLock
+                    val handle = request.currentNetwork?.networkHandle ?: -1L
+                    request.release(keepConnected = false)
+                    releaseRetainedWifi()
+                    log("WIFI-LEASE: 保留租约的网络已失效（onLost 未到达），释放旧请求 handle=$handle")
+                    wifiReconnectMonitor?.signals?.signal()
+                }
+                break
+            }
+        }
     }
 
     /** Caller holds autoConnectChanges; adoption never withdraws the physical association. */
@@ -196,6 +227,7 @@ object DexCarRepo {
             }) {
             return false
         }
+        stopWifiLeaseWatch()
         log("WIFI-LEASE: 本轮采用已保留的同车请求，不重新关联热点")
         return true
     }
@@ -5075,6 +5107,7 @@ object DexCarRepo {
         if (request != null && retainNetwork != null) {
             request.unbindProcess()
             wifiRecoveryLease.retain(request, requestReceiver.orEmpty())
+            watchRetainedWifi(request)
             joinedNetwork = retainNetwork
             log("WIFI-LEASE: CarPlay 暂停/结束，保留已连接车机热点；仅解绑进程，不撤销热点请求")
         } else {
@@ -5503,10 +5536,16 @@ object DexCarRepo {
         // WifiInfo SSID, or confuse the receiver's deviceIdentifier with its AP BSSID.
         val owned = networks.filter { network ->
             val caps = cm.getNetworkCapabilities(network)
+            // 某些 One UI 版本在已绑定后将 WifiInfo 的 BSSID/SSID 隐藏或随机化；本轮
+            // 进程已绑定且请求身份（SSID/密码/加密）完全一致时，以本轮自身绑定为准，
+            // 否则 0x5703 先入网、0x4301 到达后再次 joinAndBind 会误判成不同 AP 并拆网重连。
+            val boundSameCredentials = network == boundNetwork && wifiJoiner?.ownsBinding(network) == true &&
+                wifiJoiner?.hotspotIdentity?.matchesRequest(endpoint.ssid, endpoint.passphrase, endpoint.wifiSecurityType) == true
             val ownedRequest = if (lincoln) ownsLincolnHotspotRequest(network, endpoint)
-                else wifiJoiner?.ownsHotspot(network, endpoint.ssid, endpoint.passphrase) == true
+                else wifiJoiner?.ownsHotspot(network, endpoint.ssid, endpoint.passphrase) == true || boundSameCredentials
             val hasAddress = CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(network))
-            ownedRequest && matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, caps?.transportInfo as? android.net.wifi.WifiInfo) &&
+            ownedRequest && (boundSameCredentials ||
+                    matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, caps?.transportInfo as? android.net.wifi.WifiInfo)) &&
                 io.github.q1029436821.dexcar.net.CarWifiPolicy.canReuse(caps, verifiedRequest = true) &&
                 io.github.q1029436821.dexcar.net.CarNetworkReuse.accepts(endpoint.ssid, null, endpoint.fromInvite,
                     io.github.q1029436821.dexcar.net.CarNetworkReuse.Evidence(null, null, hasAddress, false, false, ownedRequest))
@@ -5716,6 +5755,9 @@ object DexCarRepo {
             val info = caps?.transportInfo as? android.net.wifi.WifiInfo
             if (reuseOnly) return matchesManualAp(network, endpoint.bluetoothHotspot ?: return false,
                 info, manualObservation(network, manualStations))
+            if (!lincoln && network == boundNetwork && wifiJoiner?.ownsBinding(network) == true &&
+                wifiJoiner?.hotspotIdentity?.matchesRequest(endpoint.ssid, endpoint.passphrase, endpoint.wifiSecurityType) == true)
+                return true
             if (!matchesAdvertisedAp(network, endpoint.bluetoothHotspot?.bssid, info)) return false
             val visible = CarWifiPolicy.visibleSsid(info?.ssid)
             return !lincoln || endpoint.ssid == null ||
@@ -5968,7 +6010,7 @@ object DexCarRepo {
                 endpoint.canRequestHotspot(requestHotspot()) && !credentialsSuperseded()
         }
         autoConnectChanges.lock()
-        try { ensureCurrent(); wifiJoiner = joiner } finally { autoConnectChanges.unlock() }
+        try { ensureCurrent(); releaseRetainedWifi(); wifiJoiner = joiner } finally { autoConnectChanges.unlock() }
         val ssid = endpoint.ssid
         val psk = endpoint.passphrase
         var recoveredScanPeer: String? = null
@@ -6158,10 +6200,11 @@ object DexCarRepo {
                 try {
                     if (wifiJoiner !== joiner) return@launch
                     if (wifiRecoveryLease.isRetained(joiner)) {
-                        if (joiner.release() == null) {
-                            releaseRetainedWifi()
-                            log("WIFI-LEASE: 待机中的局域网请求已丢失，释放旧租约")
-                        }
+                        val handle = network.networkHandle
+                        joiner.release(keepConnected = false)
+                        releaseRetainedWifi()
+                        log("WIFI-LEASE: 待机中的局域网请求已丢失（onLost 到达），释放旧租约 handle=$handle")
+                        wifiReconnectMonitor?.signals?.signal()
                         return@launch
                     }
                     if (attempt != connectionAttemptId) return@launch
@@ -6426,6 +6469,7 @@ object DexCarRepo {
                                 joinedSsid = credentials.ssid
                                 wifiReceiverMac = receiver
                                 wifiRecoveryLease.retain(joiner, peer, addressDeadline = restoreDeadline)
+                                watchRetainedWifi(joiner)
                                 true
                             }
                         }
@@ -9059,6 +9103,9 @@ object DexCarRepo {
 
     /** 停止时等在途连接协程退出的上限（超过就先拆，连接侧另有 sessionLive 兜底）。 */
     private const val JOIN_TIMEOUT_MILLIS = 5_000L
+
+    /** 保留 Wi-Fi 租约期间检查网络句柄是否仍存在的间隔（连续两次失效才释放）。 */
+    private const val WIFI_LEASE_WATCH_INTERVAL_MS = 2_500L
 
     /** 掉线自动重连：退避序列（ms）与最大连续尝试次数。 */
 

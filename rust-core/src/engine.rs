@@ -129,6 +129,8 @@ pub struct EngineConfig {
     #[serde(default)]
     pub skip_bluetooth_handoff: bool,
     #[serde(default)]
+    pub request_wireless_handoff: bool,
+    #[serde(default)]
     pub cadillac_bluetooth_handoff: bool,
     #[serde(default)]
     pub m2pro_bluetooth_handoff: bool,
@@ -639,6 +641,9 @@ pub async fn run_engine(
                     health.audio_packets_written = packets;
                     health.audio_signal_packets = signal_packets;
                     let report = video_queue_observer.report(health.video_tcp.as_ref().map(|tcp| tcp.connection_id));
+                    let (queued_frames, oldest_queue_ms) = video_queue_observer.sample();
+                    health.video_queue_frames = queued_frames;
+                    health.video_queue_oldest_ms = oldest_queue_ms;
                     (health.snapshot(), report)
                 };
                 { let v=vs.lock(); snapshot.video_source_units=v.source_units; snapshot.video_frames_written=v.frames; }
@@ -699,6 +704,7 @@ pub async fn run_engine(
         request_receiver_stats: cfg.request_receiver_stats,
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
+        request_wireless_handoff: cfg.request_wireless_handoff,
         cadillac_bluetooth_handoff: cfg.cadillac_bluetooth_handoff,
         m2pro_bluetooth_handoff: cfg.m2pro_bluetooth_handoff,
         m2pro_can_learn: cfg.m2pro_can_learn,
@@ -2376,8 +2382,10 @@ mod video_pump_tests {
         assert!(!config.nbt_audio_first);assert!(!config.mbux_media_compat);
         assert!(!config.self_microphone_asr);
         json["screen_resource_lifecycle"]=serde_json::json!(true);
+        json["request_wireless_handoff"]=serde_json::json!(true);
         let config:EngineConfig=serde_json::from_value(json).unwrap();
         assert!(config.screen_resource_lifecycle);assert!(config.enable_audio);
+        assert!(config.request_wireless_handoff);
     }
     use tokio::io::AsyncReadExt;
     async fn read_idr(car: &mut tokio::net::TcpStream, nonce: u64, tag: u8) {

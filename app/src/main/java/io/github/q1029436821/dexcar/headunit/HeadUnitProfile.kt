@@ -566,7 +566,14 @@ object HeadUnitProfiles {
     )
 
 
-    /** mrkoo M11PRO（雷凌加装 9 寸屏）：蓝牙只承载 iAP2，保留 HFP/A2DP 由本机接管拨号。 */
+    /**
+     * mrkoo M11PRO（雷凌加装 9 寸屏）：蓝牙只承载 iAP2，保留 HFP/A2DP 由本机接管拨号。
+     *
+     * 旧版 HyperCar 实车日志里该车机走的是 `screen_resource_lifecycle=true`：
+     * 必须先等主屏资源授权再 SETUP 屏幕流。若走普通直连 SETUP，RTSP 会返回 200、
+     * 手机也能写出首帧，但车机不会切到 CarPlay 画面，约 30 秒后主动关闭事件通道。
+     * 分叉到 DexCar 后新包设置默认 false，新安装会丢掉这条实车验证过的配置。
+     */
     val M11PRO = HeadUnitProfile(
         id = "mrkoo_m11pro",
         label = "M11PRO（雷凌 9 寸）",
@@ -584,6 +591,7 @@ object HeadUnitProfiles {
         allowOutboundIap2 = true,
         abortWhenCarPlayWindowClosed = false,
         preferMdnsAirplay = true,
+        useScreenResourceLifecycle = true,
         fallbackAirplayPorts = listOf(7000),
         pairingHint = "首次要在车机里把本机选成 CarPlay 手机",
     )

@@ -19,6 +19,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /** Local-only Wi-Fi request owned by DexCar. Never save/connect a system-wide internet network.
@@ -34,6 +35,7 @@ class WifiJoiner(
     private val onRequestLost: (Long, Network, unbind: () -> Unit) -> Unit,
 ) {
     private class CredentialsSuperseded : kotlinx.coroutines.CancellationException()
+    private class RequestLostDuringJoin : kotlinx.coroutines.CancellationException()
     private fun diagnose(message: String) {
         Log.i(TAG, message)
         diagnostic("WIFI-JOIN: $message")
@@ -359,7 +361,8 @@ class WifiJoiner(
         val result = AtomicReference<Network?>(null)
         val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
         // 立刻 onUnavailable 与「等到超时」是完全不同的病因，必须分开记
-        val unavailable = java.util.concurrent.atomic.AtomicBoolean(false)
+        val unavailable = AtomicBoolean(false)
+        val lostDuringJoin = AtomicBoolean(false)
         val started = SystemClock.elapsedRealtime()
         val trace = WifiJoinDiagnostics(context, ssid) { diagnose("initial_attempt=$initialAttempt $it") }
         val retryDecision = if (scopedHint) fallbackDecision else fullScanFailure
@@ -374,6 +377,7 @@ class WifiJoiner(
                 synchronized(bindLock) {
                     if (!association.available(this, network)) return
                     delivered.set(true)
+                    lostDuringJoin.set(false)
                     result.set(network)
                     trace.available(network, specifierMatched = true)
                     latch.countDown()
@@ -397,6 +401,10 @@ class WifiJoiner(
                     return
                 }
                 result.compareAndSet(network, null)
+                // Wake the pending join immediately, but only abort if no network was ever
+                // delivered. A delivered association must keep the 0.3.0.7 handoff path intact.
+                if (!delivered.get()) lostDuringJoin.set(true)
+                latch.countDown()
                 runCatching { onLossObserved(attempt, network, atUptime) }
                 trace.lost(connectivityManager, network, bound, "specifier", at)
                 onRequestLost(attempt, network) {
@@ -470,6 +478,7 @@ class WifiJoiner(
             return null
         }
         fun checkCredentials(): Boolean {
+            if (lostDuringJoin.get()) throw RequestLostDuringJoin()
             if (!credentialsCurrent()) throw CredentialsSuperseded()
             return association.owner() === cb
         }
@@ -539,6 +548,7 @@ class WifiJoiner(
                     true
                 },
             )
+            if (lostDuringJoin.get()) throw RequestLostDuringJoin()
             if (!credentialsCurrent()) throw CredentialsSuperseded()
             hintSuperseded = callback == VerifiedWifiWait.CallbackWait.SUPERSEDED
             hintExpired = callback == VerifiedWifiWait.CallbackWait.HINT_EXPIRED
@@ -590,6 +600,15 @@ class WifiJoiner(
                 hintSuperseded = !hintCurrent()
             }
             checkCredentials()
+        } catch (_: RequestLostDuringJoin) {
+            synchronized(bindLock) {
+                if (association.owner() === cb) release(keepConnected = false)
+            }
+            trace.log("join_aborted request_lost=true")
+            lastRequestWaitStage = "request_lost"
+            lastFailureReason = "Wi-Fi 请求在网络就绪前丢失，等待重新建立链路"
+            diagnose("join_aborted request_lost=true")
+            return null
         } catch (_: CredentialsSuperseded) {
             synchronized(bindLock) {
                 // onAvailable may race the pending request's security update. A delivered
@@ -705,6 +724,22 @@ class WifiJoiner(
         requestIdentity?.requiresCredentialUpdate(ssid, passphrase, securityType, associated = currentNetwork != null) == true
 
     fun isReady(network: Network): Boolean = ready(network)
+
+    /** Probe for a retained lease when onLost may never arrive on some ROMs. */
+    internal fun retainedNetworkProbe(): WifiLeaseWatchdog.Probe {
+        val network = currentNetwork ?: return WifiLeaseWatchdog.Probe.GONE
+        return try {
+            val caps = connectivityManager.getNetworkCapabilities(network)
+                ?: return WifiLeaseWatchdog.Probe.GONE
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return WifiLeaseWatchdog.Probe.GONE
+            val link = connectivityManager.getLinkProperties(network)
+                ?: return WifiLeaseWatchdog.Probe.UNKNOWN
+            if (CarWifiPolicy.hasUsableAddress(link)) WifiLeaseWatchdog.Probe.ALIVE
+            else WifiLeaseWatchdog.Probe.GONE
+        } catch (_: RuntimeException) {
+            WifiLeaseWatchdog.Probe.UNKNOWN
+        }
+    }
 
     private fun cancelPendingRegistration(owner: SpecifierCallback? = association.owner()): Boolean {
         val detached = owner?.let(association::cancelPending) ?: return false

@@ -53,7 +53,7 @@ import io.github.q1029436821.dexcar.ui.theme.TextPrimary
 import io.github.q1029436821.dexcar.ui.theme.TextSecondary
 
 /**
- * 设置页只保留日常会用到的四组：车机、画面、应用、外观。
+ * 设置页只保留日常会用到的三组：车机、画面、外观。
  * 权限、Shizuku、诊断、配对重置等系统级功能不再暴露在常规界面。
  */
 @Composable
@@ -65,7 +65,6 @@ fun SettingsScreen(
     linkConnected: Boolean = false,
 ) {
     var showPicker by rememberSaveable { mutableStateOf(false) }
-    var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     var showLogs by rememberSaveable { mutableStateOf(false) }
 
     if (showLogs) {
@@ -123,9 +122,6 @@ fun SettingsScreen(
         ) {
             CarSection(startup, linkConnected) { showPicker = true }
             DisplaySection(linkConnected)
-            if (SettingsStore.carSource != "dex") {
-                AppSection { showProjectionApps = true }
-            }
             AppearanceSection()
             LogSection { showLogs = true }
             Text(
@@ -138,9 +134,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showProjectionApps) {
-        ProjectionAppsDialog { showProjectionApps = false }
-    }
 }
 
 @Composable
@@ -188,14 +181,8 @@ private fun CarSection(startup: StartupReadiness, connected: Boolean, onOpenPick
 private fun DisplaySection(connected: Boolean) {
     val revision = SettingsRevision.value
     var source by remember(revision) { mutableStateOf(SettingsStore.carSource) }
-    var autoResolution by remember(revision) { mutableStateOf(SettingsStore.dexAutoResolution) }
-    val resolution = if (autoResolution) "auto"
-        else when {
-            SettingsStore.videoWidth >= 2560 -> "1440P"
-            SettingsStore.videoWidth >= 1920 -> "1080P"
-            else -> "720P"
-        }
-    var refresh by remember(revision) { mutableStateOf(SettingsStore.dexRefresh) }
+    val autoHint = SettingsStore.lastReceiverViewport?.let { "${it.first}×${it.second}" }
+        ?: "${SettingsStore.videoWidth}×${SettingsStore.videoHeight}"
 
     SectionLabel("画面")
     GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
@@ -221,63 +208,37 @@ private fun DisplaySection(connected: Boolean) {
 
         SectionDivider()
         Text("分辨率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(8.dp))
-        AdaptiveChoiceGroup(
-            options = listOf("auto" to "自动", "720P" to "720P", "1080P" to "1080P", "1440P" to "1440P"),
-            selected = resolution,
-            onSelect = { picked ->
-                when (picked) {
-                    "auto" -> {
-                        autoResolution = true
-                        SettingsStore.dexAutoResolution = true
-                    }
-                    "720P" -> { autoResolution = false; SettingsStore.dexAutoResolution = false; SettingsStore.videoWidth = 1280; SettingsStore.videoHeight = 720 }
-                    "1080P" -> { autoResolution = false; SettingsStore.dexAutoResolution = false; SettingsStore.videoWidth = 1920; SettingsStore.videoHeight = 1080 }
-                    "1440P" -> { autoResolution = false; SettingsStore.dexAutoResolution = false; SettingsStore.videoWidth = 2560; SettingsStore.videoHeight = 1440 }
-                }
-                SettingsRevision.bump()
-            },
-        )
-        val autoHint = SettingsStore.lastReceiverViewport?.let { "${it.first}×${it.second}" }
+        Spacer(Modifier.height(6.dp))
         Text(
-            if (autoResolution) "自动：优先跟随车机声明的画布" + (autoHint?.let { "（上次 $it）" } ?: "") else "当前固定 ${SettingsStore.videoWidth}×${SettingsStore.videoHeight}",
+            "自动：跟随车机声明的画布与 DPI（当前 $autoHint）",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
-            modifier = Modifier.padding(top = 6.dp),
         )
 
         SectionDivider()
         Text("DeX 刷新率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.height(8.dp))
-        AdaptiveChoiceGroup(
-            options = listOf(120 to "自适应", 60 to "60Hz", 30 to "30Hz"),
-            selected = refresh,
-            onSelect = {
-                refresh = it
-                SettingsStore.dexRefresh = it
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "1–120Hz 自适应：上限跟随车机，操控或画面变化时提高，静止时降低",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
+        SectionDivider()
+        var lowPower by remember(revision) { mutableStateOf(SettingsStore.lowPowerVideo) }
+        SwitchLine(
+            title = "低功耗 30FPS",
+            checked = lowPower,
+            onCheckedChange = {
+                lowPower = it
+                SettingsStore.lowPowerVideo = it
                 SettingsRevision.bump()
             },
         )
-
-    }
-}
-
-@Composable
-private fun AppSection(onOpenApps: () -> Unit) {
-    SectionLabel("应用")
-    GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenApps)
-                .padding(vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("自定义投屏应用", color = TextPrimary,
-                style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            Text("${CarUiSettings.projectionPackages.size} 个", color = TextSecondary,
-                style = MaterialTheme.typography.bodySmall)
-            Text("›", color = ElectricCyan, style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(start = 8.dp))
-        }
+        Text(
+            "正常温度下限制为 30FPS；长时间静止自动降帧，触摸或画面变化时临时升帧",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
     }
 }
 

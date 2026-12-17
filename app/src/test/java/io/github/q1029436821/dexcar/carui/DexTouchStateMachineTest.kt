@@ -10,6 +10,7 @@ import io.github.q1029436821.dexcar.carui.DexTouchStateMachine.Companion.ACTION_
 import io.github.q1029436821.dexcar.carui.DexTouchStateMachine.Companion.ACTION_UP
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -451,5 +452,20 @@ class DexTouchStateMachineTest {
         // 结果回报后请求已结束，重复回报无效
         assertFalse(m.isLongPressCurrent(lp.gestureId))
         assertFalse(m.onSecondaryResult(lp.gestureId, true))
+    }
+
+    @Test
+    fun `任务栏左下角多任务和主页区域按实测坐标识别`() {
+        // 用户日志中的实际点击坐标
+        assertEquals(DexTaskbarNav.RECENTS, dexTaskbarNavAt(30))
+        assertEquals(DexTaskbarNav.RECENTS, dexTaskbarNavAt(38))
+        assertEquals(DexTaskbarNav.RECENTS, dexTaskbarNavAt(53))
+        assertEquals(DexTaskbarNav.HOME, dexTaskbarNavAt(79))
+        assertEquals(DexTaskbarNav.HOME, dexTaskbarNavAt(103))
+        assertEquals(DexTaskbarNav.HOME, dexTaskbarNavAt(127))
+        // 返回键与任务栏其余区域不拦截
+        assertNull(dexTaskbarNavAt(128))
+        assertNull(dexTaskbarNavAt(153))
+        assertNull(dexTaskbarNavAt(985))
     }
 }

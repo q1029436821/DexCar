@@ -197,6 +197,10 @@ internal object DexSettingsJournal {
     /** 写一条记录，返回唯一 ID；失败返回 null，调用方必须放弃修改对应的系统设置。 */
     @Synchronized
     fun record(ns: String, key: String, original: String?, applied: String?): String? {
+        if (!isKnown(ns, key)) {
+            DexCarRepo.log("$TAG: 拒绝记录未登记的键 $ns/$key")
+            return null
+        }
         val f = file() ?: return null
         val id = UUID.randomUUID().toString()
         val line = serialize(Entry(id, ns, key, original, applied)) + "\n"

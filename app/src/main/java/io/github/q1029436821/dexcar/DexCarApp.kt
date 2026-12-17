@@ -28,6 +28,7 @@ class DexCarApp : Application() {
         // 兼容已安装的临时排查版：恢复被禁用的组件，将旧停用状态迁移至自动连接开关。
         SettingsStore.migrateLegacyListeningMode(this)
         io.github.q1029436821.dexcar.carui.DexSettingsJournal.init(this)
+        io.github.q1029436821.dexcar.carui.DexCompat.init(this)
         SettingsStore.dexNativeResolutionMigrated = true
         refreshNotificationChannels()
         // 会话总管：注入 ACL 唤醒 handler + Rust 回调监听（秒连链路的第一环）

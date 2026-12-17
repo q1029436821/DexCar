@@ -266,7 +266,7 @@ private fun WallpaperPicker() {
     Spacer(Modifier.height(4.dp))
     Text(
         if (dexWallpaperPath != null) "已从相册选择，连接车机后铺在 DeX 桌面后面（应用窗口不受影响）"
-        else "不选时自动读取系统壁纸（在 DeX 桌面长按设置的壁纸也能显示）；也可以在这里选一张图",
+        else "不选时尝试通过 Shizuku 读取 DeX/系统壁纸；读取失败时请在这里从相册选择一张图",
         color = CarMuted, fontSize = 12.sp,
     )
     Spacer(Modifier.height(8.dp))

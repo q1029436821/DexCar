@@ -16,6 +16,8 @@ internal object DexJournalCodec {
             "force_desktop_mode_on_external_displays",
             "enable_freeform_support",
             "enable_non_resizable_multi_window",
+            // 0.3.0.10 曾写入但已证实对竖屏 size-compat 无效；保留白名单仅用于兼容旧日志还原。
+            "force_resizable_activities",
             "policy_control",
         ),
     )

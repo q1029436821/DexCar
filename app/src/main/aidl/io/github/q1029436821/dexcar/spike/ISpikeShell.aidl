@@ -76,6 +76,12 @@ interface ISpikeShell {
     /** 鼠标左键单击（DeX 桌面/任务栏只接受鼠标事件，注入触摸会被 Launcher 忽略）。 */
     String mouseClick(int displayId, int x, int y);
 
+    /** Shell UID 持有 READ_WALLPAPER_INTERNAL：返回壁纸文件 fd（9=DeX 桌面，1=系统），不可读时 null。 */
+    ParcelFileDescriptor openWallpaper(int which);
+
+    /** Shell 侧读取壁纸 id，用于会话期间检测 DeX/系统壁纸变化；失败返回 -1。 */
+    int wallpaperId(int which);
+
     /** [0]=MEDIA excluding navigation UID, [1]=navigation UID only; one policy, two PCM sinks. */
     ParcelFileDescriptor[] startSplitAudioCapture(IBinder owner, int navigationUid);
 

@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.spike
 
 import android.annotation.SuppressLint
+import android.app.WallpaperManager
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -568,7 +569,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             val target = vd.display
             if (!target.isValid || target.displayId != displayId || vd.surface?.isValid != true ||
                 (target.name != "dexcar-d1" && !target.name.startsWith("dexcar-map-"))) return@synchronized "inactive"
-            if (target.state != Display.STATE_OFF) return@synchronized "already_changed"
+            if (target.state == Display.STATE_ON) return@synchronized "already_changed"
+            val previousState = target.state
             // This is deliberately display-scoped. Never use a device wake or a global power fallback.
             val api = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val instance = api.getMethod("getInstance").invoke(null)
@@ -579,7 +581,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             } finally {
                 android.os.Binder.restoreCallingIdentity(identity)
             }
-            "accepted=$result"
+            "accepted=$result previousState=$previousState"
         }.getOrElse { "failed=${(it.cause ?: it).javaClass.simpleName}" }
     }
 
@@ -901,6 +903,30 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         mouseGesture(displayId, x, y, MotionEvent.BUTTON_PRIMARY, holdMs = 120)
 
     /**
+     * 普通 App 进程在 Android 14+ 调 WallpaperManager.getWallpaperFile 会直接
+     * SecurityException（没有 READ_WALLPAPER_INTERNAL）。本服务运行在 shell UID，
+     * com.android.shell 自带 READ_WALLPAPER_INTERNAL，所以由这里打开壁纸文件并把
+     * ParcelFileDescriptor 传回 App；调用方负责 decode 和关闭。
+     */
+    override fun openWallpaper(which: Int): ParcelFileDescriptor? {
+        val context = appContext ?: return null
+        return runCatching {
+            WallpaperManager.getInstance(context).getWallpaperFile(which)
+        }.onFailure {
+            Log.w(TAG, "openWallpaper which=$which 失败: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrNull()
+    }
+
+    override fun wallpaperId(which: Int): Int {
+        val context = appContext ?: return -1
+        return runCatching {
+            WallpaperManager.getInstance(context).getWallpaperId(which)
+        }.onFailure {
+            Log.w(TAG, "wallpaperId which=$which 失败: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(-1)
+    }
+
+    /**
      * 右键分阶段第一步：只做 hover 定位。
      * 原来的 secondaryClick() 把 hover 和 250ms 等待、按键打包在一次不可中断的调用里，
      * 手势在等待期间失效也停不下来。拆开之后等待由调用方（可取消的协程）掌握。
@@ -909,7 +935,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         if (displayId <= 0 || !displays.containsKey(displayId)) return@synchronized "ERR display missing"
         if (!ensureInput()) return@synchronized "ERR $inputError"
         // hover 定位失败必须回非 "OK"：控制器会放弃右键，不再把失败当成功继续按键。
-        MouseHoverSequence.reply(injectMouseHover(displayId, x, y), inputError)
+        val outcome = injectMouseHover(displayId, x, y)
+        MouseHoverSequence.reply(outcome, inputError)
     }
 
     /** 右键分阶段第二步：在已 hover 位置立即按下/抬起右键。 */
@@ -927,7 +954,8 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private fun mouseGesture(displayId: Int, x: Int, y: Int, button: Int, holdMs: Long): String = synchronized(lock) {
         if (displayId <= 0 || !displays.containsKey(displayId)) return@synchronized "ERR display missing"
         if (!ensureInput()) return@synchronized "ERR $inputError"
-        if (!injectMouseHover(displayId, x, y)) return@synchronized MouseHoverSequence.reply(false, inputError)
+        val hover = injectMouseHover(displayId, x, y)
+        if (!hover.ok) return@synchronized MouseHoverSequence.reply(hover, inputError)
         SystemClock.sleep(holdMs)
         injectMouseButton(displayId, x, y, button)
     }
@@ -961,7 +989,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
      * 状态不一致时由 MouseHoverSequence 用 EXIT 复位后重试一轮。
      * 任一必需帧失败（或抛异常）返回 false。调用方持 lock。
      */
-    private fun injectMouseHover(displayId: Int, x: Int, y: Int): Boolean {
+    private fun injectMouseHover(displayId: Int, x: Int, y: Int): MouseHoverSequence.Outcome {
         val downTime = SystemClock.uptimeMillis()
         fun send(action: Int): Boolean = runCatching {
             sendAsync(displayId, mouseEvent(x, y, downTime, action, 0))
@@ -973,7 +1001,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             sendExit = { send(MotionEvent.ACTION_HOVER_EXIT) },
         )
         if (outcome.hovering) mouseHoveringDisplays.add(displayId) else mouseHoveringDisplays.remove(displayId)
-        return outcome.ok
+        return outcome
     }
 
     private fun injectMouseButton(displayId: Int, x: Int, y: Int, button: Int): String {
@@ -1083,7 +1111,13 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             setDisplayIdMethod!!.invoke(event, displayId)
             // 0 = INJECT_INPUT_EVENT_MODE_ASYNC：立即返回，不阻塞触摸线程
             val ok = injectMethod!!.invoke(inputManager, event, 0) != false
-            if (!ok) inputError = "inject 返回 false (display=$displayId)"
+            if (!ok) {
+                // 0 = ASYNC 模式下原生返回 false 只有两类原因：事件校验失败，或 InputVerifier
+                // 判定注入流不一致（例如重复 HOVER_ENTER、DOWN/UP 不成对）。把动作类型带回来，
+                // 下一轮日志才能直接看出是哪一帧被拒，而不是只看到 “inject 返回 false”。
+                val action = MotionEvent.actionToString(event.actionMasked)
+                inputError = "inject 返回 false (display=$displayId action=$action)"
+            }
             ok
         } catch (t: Throwable) {
             inputError = "${t.javaClass.simpleName}: ${t.message}"
