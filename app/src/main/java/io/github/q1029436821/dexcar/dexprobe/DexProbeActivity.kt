@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.dexprobe
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
@@ -30,9 +31,15 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
     private var wallpaperPath: String? = null
     private var testRightClick = false
     private var compositor: DexWallpaperCompositor? = null
+    private var probeWidth = 1920
+    private var probeHeight = 1080
+    private var probeDpi = 280
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        probeWidth = intent.getIntExtra("w", 1920).takeIf { it > 0 } ?: 1920
+        probeHeight = intent.getIntExtra("h", 1080).takeIf { it > 0 } ?: 1080
+        probeDpi = intent.getIntExtra("dpi", 280).takeIf { it > 0 } ?: 280
         val root = FrameLayout(this)
         surfaceView = SurfaceView(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
@@ -71,11 +78,11 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                 setStatus("Shizuku 连接失败: $bind")
                 return@launch
             }
-            setStatus("Shizuku 已连接，创建 1920×1080 VirtualDisplay…\n$bind")
+            setStatus("Shizuku 已连接，创建 ${probeWidth}×${probeHeight} @${probeDpi}dpi VirtualDisplay…\n$bind")
             var displaySurface = holder.surface
             if (intent.getBooleanExtra("comp", false)) {
                 val bitmap = wallpaperPath?.let { android.graphics.BitmapFactory.decodeFile(it) }
-                val comp = DexWallpaperCompositor.create(holder.surface, 1920, 1080)
+                val comp = DexWallpaperCompositor.create(holder.surface, probeWidth, probeHeight)
                 if (comp != null && bitmap != null) {
                     comp.setWallpaper(bitmap)
                     compositor = comp
@@ -85,12 +92,18 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                     Log.i("DexProbe", "compositor unavailable comp=${comp != null} bitmap=${bitmap != null}")
                 }
             }
-            val created = SpikeShell.createDisplay(
-                displaySurface,
-                1920, 1080, 280,
-                SpikeShell.DEX_PUBLIC_FLAG,
-                "dexcar-dex-probe",
-            )
+            val created = if (intent.getBooleanExtra("overlay", false)) {
+                SpikeShell.createOverlayMirrorDisplay(
+                    displaySurface, probeWidth, probeHeight, probeDpi, "dexcar-dex-probe-overlay",
+                )
+            } else {
+                SpikeShell.createDisplay(
+                    displaySurface,
+                    probeWidth, probeHeight, probeDpi,
+                    SpikeShell.DEX_PUBLIC_FLAG,
+                    "dexcar-dex-probe",
+                )
+            }
             val id = Regex("id=(\\d+)").find(created)?.groupValues?.get(1)?.toIntOrNull() ?: -1
             if (id <= 0) {
                 setStatus("建屏失败:\n$created")
@@ -134,16 +147,46 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
     override fun surfaceDestroyed(holder: SurfaceHolder) {}
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val id = displayId
+        if (id > 0) handleControlIntent(id, intent)
+    }
+
+    /** 诊断用：已有副屏上按 Intent extra 执行鼠标点击 / 按键注入。 */
+    private fun handleControlIntent(id: Int, cmd: Intent) {
+        val mcx = cmd.getIntExtra("mcx", -1)
+        val mcy = cmd.getIntExtra("mcy", -1)
+        if (mcx >= 0 && mcy >= 0) {
+            scope.launch(Dispatchers.IO) {
+                val result = runCatching { SpikeShell.mouseClick(id, mcx, mcy) }
+                    .getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+                Log.i("DexProbe", "onNewIntent mouseClick display=$id at=$mcx,$mcy result=$result")
+            }
+        }
+        val key = cmd.getIntExtra("key", -1)
+        if (key >= 0) {
+            scope.launch(Dispatchers.IO) {
+                val result = runCatching { SpikeShell.consoleKey(id, key, 0) }
+                    .getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+                Log.i("DexProbe", "onNewIntent consoleKey display=$id key=$key result=$result")
+            }
+        }
+    }
+
     override fun onDestroy() {
         scope.cancel()
-        if (displayId > 0) {
-            runCatching { SpikeShell.releaseDisplay(displayId) }
-            displayId = -1
-        }
-        compositor?.release()
+        val id = displayId
+        displayId = -1
+        val comp = compositor
         compositor = null
-        // restore 是 suspend；页面销毁后单独收尾，避免阻塞主线程。
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { DexDisplay.restore() }
+        // 释放显示是 binder + 系统窗口服务调用，可能阻塞数秒；放到 IO 并统一收尾，
+        // 避免诊断页退出时在主线程触发 ANR。
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            if (id > 0) runCatching { SpikeShell.releaseDisplay(id) }
+            runCatching { comp?.release() }
+            runCatching { DexDisplay.restore() }
+        }
         super.onDestroy()
     }
 }

@@ -76,6 +76,13 @@ object CarUiCaster {
     private var cpuLock: PowerManager.WakeLock? = null
     @Volatile private var dexWallpaper: DexWallpaperCompositor? = null
     @Volatile private var dexActive = false
+    /** 当前 DeX 会话是否运行在系统 OVERLAY 显示 + 镜像方案上（原生任务栏/多任务/通知栏可直通鼠标注入）。 */
+    @Volatile private var dexOverlayNative = false
+    /**
+     * OVERLAY 原生模式下打开多任务中心前的前台应用组件（pkg/activity）。
+     * 全屏 Task Switcher 内容区不响应注入输入、任务栏 Recents 再点只会重新顶开，
+     * 宿主关闭多任务时用它把原应用 reorder-to-front 拉回，等效原生"再点一次回到应用"。
+     */
     @Volatile private var lastDexBackAt = 0L
     @Volatile private var lastDexTouchAt = 0L
     /** 本会话实测的三星 DeX 任务栏高度（px），供底部任务栏触摸区判定。 */
@@ -742,6 +749,11 @@ object CarUiCaster {
         // mBounds；若任务拒绝 resize，边界永远不变，没有护栏会每 350ms 重复执行 am task resize。
         val fitAttempts = HashMap<Int, Triple<String, Long, Int>>()
         var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
+        // 从手机主屏迁到副屏的旧任务会保留 600dpi 布局（微信只剩标题栏+底栏），
+        // 检测到密度失配后冷启动重建；按包记录次数与时间，避免反复重启。
+        val staleDensityAttempts = HashMap<String, Int>()
+        val staleDensityFixedAt = HashMap<String, Long>()
+        var displayDpi: Int? = null
         var nextWallpaperCheck = 0L
         var nextOverlayCheck = 0L
         var nextTaskCheck = 0L
@@ -810,6 +822,13 @@ object CarUiCaster {
                 taskSwitcher
             val notificationShade = !taskSwitcher && overlay.notificationShade
             DexDisplayState.setOverlays(notificationShade, taskSwitcher)
+            // 多任务中心的开关状态自己也要记账：dump 偶发滞后时不能把“刚打开”判成“没打开”。
+            // 只有顶层确定已经不是多任务中心（应用或桌面在前）且已过去 1.2s 才确认收起。
+            if (recents) {
+                DexDisplayState.markRecentsOpen()
+            } else if (DexDisplayState.recentsOpenedForMs > 1_200L) {
+                DexDisplayState.markRecentsClosed()
+            }
             val stateKey = "$pkg|${activity.orEmpty()}|shade=$notificationShade|switcher=$taskSwitcher"
             if (!pkg.isNullOrEmpty() && stateKey != lastStateKey) {
                 lastStateKey = stateKey
@@ -828,22 +847,45 @@ object CarUiCaster {
                 if (geo == null) geo = runCatching { DexWindowControl.geometry(context, id) }.getOrNull()
                 geo?.let { g ->
                     val nowTs = android.os.SystemClock.uptimeMillis()
-                    val first = fittedAt[currentTask.taskId]
-                    val allowGrow = first == null || nowTs - first < 2_000
-                    if (first == null) fittedAt[currentTask.taskId] = nowTs
-                    val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
-                    val previous = fitAttempts[currentTask.taskId]
-                    val sameBounds = previous != null && previous.first == signature
-                    val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
-                    val exhausted = sameBounds && previous!!.third >= 3
-                    if (!coolingDown && !exhausted) {
-                        val tries = if (sameBounds) previous!!.third + 1 else 1
-                        fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
-                        runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third, allowGrow) }
-                            .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
+                    if (displayDpi == null) {
+                        displayDpi = runCatching {
+                            DexWindowControl.displayDensity(id, g.first, g.second)
+                        }.getOrNull()
                     }
-                    if (fitAttempts.size > 16) {
-                        fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                    val staleDensity = DexWindowControl.isStaleTaskDensity(currentTask.densityDpi, displayDpi ?: 0)
+                    val staleTries = staleDensityAttempts[pkg] ?: 0
+                    val staleLast = staleDensityFixedAt[pkg] ?: 0L
+                    if (staleDensity && staleTries < 3 && nowTs - staleLast > 20_000L) {
+                        // 跨显示迁移的旧任务不重建布局：冷启动重建一个按副屏密度渲染的新任务。
+                        staleDensityAttempts[pkg] = staleTries + 1
+                        staleDensityFixedAt[pkg] = nowTs
+                        DexCarRepo.log(
+                            "DEX: 任务密度失配 pkg=$pkg task=${currentTask.taskId} " +
+                                "taskDpi=${currentTask.densityDpi} displayDpi=$displayDpi → 冷启动重建 " +
+                                "attempt=${staleTries + 1}",
+                        )
+                        val result = runCatching { DexWindowControl.relaunchFreshOnDisplay(id, pkg) }.getOrNull()
+                        DexCarRepo.log("DEX: ${result ?: "relaunch failed pkg=$pkg"}")
+                        fittedAt.remove(currentTask.taskId)
+                        fitAttempts.remove(currentTask.taskId)
+                    } else {
+                        val first = fittedAt[currentTask.taskId]
+                        val allowGrow = first == null || nowTs - first < 2_000
+                        if (first == null) fittedAt[currentTask.taskId] = nowTs
+                        val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
+                        val previous = fitAttempts[currentTask.taskId]
+                        val sameBounds = previous != null && previous.first == signature
+                        val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
+                        val exhausted = sameBounds && previous!!.third >= 3
+                        if (!coolingDown && !exhausted) {
+                            val tries = if (sameBounds) previous!!.third + 1 else 1
+                            fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
+                            runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third, allowGrow) }
+                                .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
+                        }
+                        if (fitAttempts.size > 16) {
+                            fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                        }
                     }
                 }
             }
@@ -979,34 +1021,46 @@ object CarUiCaster {
         var created: String
         val launch: String?
         if (dex) {
-            // DeX 模式不需要自绘首页：直接创建 public 虚拟屏并交给系统 DeX。
-            val wallpaper = DexWallpaperCompositor.loadWallpaper(context)
-            DexCarRepo.log(
-                "DEX: 壁纸加载 path=${CarUiSettings.dexWallpaperPath} ok=${wallpaper != null} " +
-                    "signature=${DexWallpaperCompositor.wallpaperSignature(context)}",
-            )
-            var displaySurface = surface
-            // 始终接入合成层：即使连接时还没有壁纸，会话期间在 DeX 桌面长按设置的壁纸
-            // 也能通过轮询刷新透出来（没有壁纸时 key=0，等价于直通 DeX 画面）。
-            val compositor = DexWallpaperCompositor.create(surface, width, height)
-            if (compositor != null) {
-                wallpaper?.let { compositor.setWallpaper(it) }
-                dexWallpaper = compositor
-                displaySurface = compositor.surface
-                DexCarRepo.log(
-                    "DEX: 壁纸合成已接入 ${width}x$height path=${CarUiSettings.dexWallpaperPath} " +
-                        "wallpaper=${wallpaper != null}",
-                )
-            } else {
-                DexCarRepo.log("DEX: 壁纸合成不可用，回退直连编码器")
+            // One UI 8 上系统 OVERLAY 显示会由 ShellDesktopMode 自动建桌，但系统会同时
+            // 在手机主屏弹出可拖动的“叠加视图 #1”预览窗，连接后手机画面被遮挡。
+            // 实测 scrcpy --new-display 同款 VirtualDisplay flags（OWN_CONTENT_ONLY +
+            // SHOULD_SHOW_SYSTEM_DECORATIONS + TRUSTED + OWN_DISPLAY_GROUP + OWN_FOCUS 等）
+            // 只要在建屏前已写入 force_desktop_mode_on_external_displays=1，同样会直接拉起
+            // 原生 DeX 桌面（任务栏/壁纸/多任务完整），且完全不会在手机上弹预览窗。
+            // 因此默认优先自建 VirtualDisplay，只有它失败时才回退旧的 overlay 镜像路径。
+            val clearOverlay = runCatching {
+                ShizukuTools.exec("settings put global overlay_display_devices null", 3_000)
+            }.getOrNull()
+            DexCarRepo.log("DEX: 清理旧 overlay 设置 exit=${clearOverlay?.code}")
+            val globalPrep = runCatching { DexDisplay.prepareGlobalSettings() }
+                .onFailure { DexCarRepo.log("DEX: Global 预准备异常 ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrNull().orEmpty()
+            if (globalPrep.isNotBlank()) {
+                DexCarRepo.log("DEX: Global 预准备 ${globalPrep.replace('\n', ' ').take(240)}")
             }
             created = SpikeShell.createDisplay(
-                displaySurface, width, height, DPI,
+                surface, width, height, DPI,
                 SpikeShell.DEX_PUBLIC_FLAG, "dexcar-dex", refreshHz = refreshHz,
             )
+            val virtualOk = created.startsWith("OK id=")
+            dexOverlayNative = false
+            DexCarRepo.log("DEX: virtual display result=$created")
+            if (!virtualOk) {
+                // 兼容旧 ROM / 自建虚拟屏仍被系统拒绝时的回退路径（会使用系统 OVERLAY 显示）。
+                created = SpikeShell.createOverlayMirrorDisplay(
+                    surface, width, height, DPI, "dexcar-dex", refreshHz,
+                )
+                dexOverlayNative = created.startsWith("OK id=")
+                DexCarRepo.log("DEX: overlay mirror fallback result=$created")
+            }
             val id = homeId(created)
             if (id <= 0) {
                 release("dex wallpaper") { dexWallpaper?.release(); dexWallpaper = null }
+                // 建屏失败时 dexActive 仍为 false，stopLocked 不会还原 Global 开关；
+                // 必须在这里立即还原 prepareGlobalSettings 写入的开关，否则手机会一直
+                // 停留在“外接屏强制桌面模式”，直到下一次成功连接的 restoreStale 才兜底。
+                runCatching { DexDisplay.restore() }
+                    .onFailure { DexCarRepo.log("DEX: 建屏失败后恢复系统设置失败 ${it.message}") }
                 c.stop()
                 caster = null
                 return "shell 建屏失败: $created（bind=$bind）"
@@ -1015,8 +1069,8 @@ object CarUiCaster {
             shellHomeDisplayId = id
             displayService = boundService
             dexActive = true
-            runCatching { DexSettingsJournal.restoreStale() }
-                .onSuccess { r -> DexCarRepo.log("DEX: 旧记录处理结果=$r") }
+            // 旧记录已由建屏前的 DexDisplay.prepareGlobalSettings() 内部 restoreStale 处理；
+            // 这里绝不能再次 restoreStale，否则会把刚记录/写入的本次会话 Global 开关当成残留立刻还原。
             DexScreen.enter()
             val prepared = DexDisplay.prepare(id)
             dexTaskbarHeight = runCatching { DexWindowControl.taskbarHeight(context, id) }.getOrDefault(0)
@@ -1259,6 +1313,8 @@ object CarUiCaster {
         private val height: Int,
     ) : RustCoreBridge.TouchListener {
         @Volatile private var retired = false
+        /** 任务栏点击后的状态校准任务：只保留最新一次。 */
+        @Volatile private var reconcileJob: kotlinx.coroutines.Job? = null
         private val gesture = CarTouchGesture()
         @Volatile private var dexDisplay = 0
         private fun taskbarPx(): Int {
@@ -1344,16 +1400,126 @@ object CarUiCaster {
                 return DexWindowControl.isRecentsTask(top) || overlayState(target).taskSwitcher
             }
 
-            /** 按返回键关闭多任务中心；优先 display 级 BACK 键，失败再用 input/拉起桌面兜底。 */
+            /**
+             * 三星 DeX 的 Task Switcher（RecentsActivity）是独立 task，任务栏 Recents 按钮
+             * 再点、display 级 BACK/HOME、拉起 SecondaryLauncher 在 One UI 8 上都不会收起它。
+             * 实测直接 `am stack remove <taskId>` 移除这个 recents 任务可以立即收起面板：
+             * 从桌面打开就回到桌面，从应用里打开就原样露回下面的应用，且下次能正常重新打开。
+             */
+            /** 在轻量任务 dump 里查找指定副屏的 recents 任务（type=recents 或 RecentsActivity）。 */
+            private suspend fun findRecentsTaskId(target: Int): Int {
+                val out = runCatching { ShizukuTools.exec(DexWindowControl.TASK_DUMP_COMMAND, 4_000) }.getOrNull()?.out.orEmpty()
+                var display = -1
+                var currentId = -1
+                var currentIsRecents = false
+                var found = -1
+                fun flush() {
+                    if (display == target && currentIsRecents && currentId > 0) found = currentId
+                }
+                for (line in out.lineSequence()) {
+                    val dh = Regex("""^\s*Display #(\d+)""").find(line)
+                    if (dh != null) {
+                        flush()
+                        display = dh.groupValues[1].toIntOrNull() ?: -1
+                        currentId = -1
+                        currentIsRecents = false
+                        continue
+                    }
+                    val tm = Regex("""^\s*\*\s*Task\{[^}]*#(\d+)""").find(line)
+                    if (tm != null) {
+                        flush()
+                        currentId = tm.groupValues[1].toIntOrNull() ?: -1
+                        currentIsRecents = line.contains("type=recents") || line.contains("RecentsActivity", true)
+                        continue
+                    }
+                    if (display == target && line.contains("RecentsActivity", ignoreCase = true)) {
+                        currentIsRecents = true
+                    }
+                }
+                flush()
+                return found
+            }
+
+            private suspend fun removeRecentsTask(target: Int): Boolean {
+                val top = currentTop(target)
+                val recentsId = findRecentsTaskId(target).takeIf { it > 0 }
+                    ?: top?.takeIf { DexWindowControl.isRecentsTask(it) }?.taskId?.takeIf { it > 0 }
+                    ?: return false
+                val r = runCatching { ShizukuTools.exec("am stack remove $recentsId", 5_000) }.getOrNull()
+                // 移除后 recents 任务消失和覆盖窗口消失不是同一帧：实测任务先没、窗口再淡出。
+                // 以前固定等 380ms 再要求“任务没了 + 窗口也没了”，经常把已经成功的一次判成失败，
+                // 于是上层继续兜底、日志里全是 closed=false。这里改成轮询任务是否消失。
+                var remaining = -1
+                var after: DexWindowControl.DeckTask? = null
+                var closed = false
+                for (attempt in 0 until 5) {
+                    kotlinx.coroutines.delay(180)
+                    remaining = findRecentsTaskId(target)
+                    after = currentTop(target)
+                    val topRecents = after?.let { DexWindowControl.isRecentsTask(it) } ?: false
+                    if (remaining <= 0 && !topRecents) {
+                        closed = true
+                        break
+                    }
+                }
+                val state = if (closed) overlayState(target) else null
+                DexCarRepo.log(
+                    "DEX: recents stack-remove display=$target task=$recentsId " +
+                        "exit=${r?.code} out=${r?.out?.take(80)} closed=$closed remaining=$remaining " +
+                        "topAfter=${topLabel(after)}",
+                )
+                if (closed) {
+                    DexDisplayState.setOverlays(state?.notificationShade ?: false, false)
+                    DexDisplayState.markRecentsClosed()
+                    DexDisplayState.setDesktopVisible(
+                        after?.let { DexWindowControl.isLauncherHome(it) } ?: false,
+                    )
+                }
+                return closed
+            }
+
+            /**
+             * 关闭多任务中心（Task Switcher）。
+             *
+             * 自建虚拟屏上它是 launcher 的 Pot 覆盖窗口（不产生 recents task），所以“移除 recents
+             * 任务”这条路在真机上经常找不到任务、直接放弃 —— 用户看到的就是“打开了收不回去”。
+             * 因此改成一组有序兜底，每步都回读校验，任何一步成功就结束：
+             *  1) 再发一次 display 级 APP_SWITCH：launcher 的 Task Switcher 是开关语义，
+             *     打开它的那个键同样能关掉它（实测最快，约 260ms）；
+             *  2) 若有 recents task 就直接 am stack remove 移除；
+             *  3) display 级 BACK / input BACK；
+             *  4) 拉起副屏 SecondaryLauncher 让桌面重新接管；
+             *  5) 再点一次任务栏 Recents 按钮。
+             * 调用方只在“认为多任务中心已打开”时才调用本方法，避免 APP_SWITCH 反而把它打开。
+             */
             private suspend fun dismissRecents(target: Int): Boolean {
-                if (!recentsVisible(target)) return true
+                // 第一优先用实测唯一可靠的路径：直接移除 recents 任务（真机上移除后立即回桌面/回原应用）。
+                if (removeRecentsTask(target)) return true
+                val switchKey = runCatching {
+                    SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_APP_SWITCH, 0)
+                }.getOrDefault("ERR")
+                kotlinx.coroutines.delay(260)
+                if (!recentsVisible(target)) {
+                    markRecentsClosed(target)
+                    DexCarRepo.log("DEX: recents dismiss display=$target via=app_switch result=$switchKey")
+                    return true
+                }
+                // APP_SWITCH 是开关语义：如果它反而把多任务中心打开了，就立刻把新出现的 recents 任务移除。
+                if (removeRecentsTask(target)) {
+                    DexCarRepo.log(
+                        "DEX: recents dismiss display=$target via=app_switch+remove result=$switchKey",
+                    )
+                    return true
+                }
                 val viaKey = runCatching {
                     SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_BACK, 0)
                 }.getOrDefault("ERR")
                 kotlinx.coroutines.delay(260)
                 if (!recentsVisible(target)) {
-                    DexDisplayState.setDesktopVisible(DexWindowControl.isLauncherHome(currentTop(target)))
-                    DexCarRepo.log("DEX: recents dismiss display=$target via=consoleKey result=$viaKey")
+                    markRecentsClosed(target)
+                    DexCarRepo.log(
+                        "DEX: recents dismiss display=$target via=consoleKey result=$viaKey appSwitch=$switchKey",
+                    )
                     return true
                 }
                 val fallback = runCatching {
@@ -1361,14 +1527,14 @@ object CarUiCaster {
                 }.getOrNull()
                 kotlinx.coroutines.delay(260)
                 if (!recentsVisible(target)) {
-                    DexDisplayState.setDesktopVisible(DexWindowControl.isLauncherHome(currentTop(target)))
+                    markRecentsClosed(target)
                     DexCarRepo.log(
-                        "DEX: recents dismiss display=$target via=consoleKey result=$viaKey " +
+                        "DEX: recents dismiss display=$target via=inputBack result=$viaKey " +
                             "fallbackExit=${fallback?.code} closed=true",
                     )
                     return true
                 }
-                // 最后兜底：直接在副屏拉起 SecondaryLauncher，让桌面重新接管焦点/隐藏面板。
+                // 兜底：直接在副屏拉起 SecondaryLauncher，让桌面重新接管焦点/隐藏面板。
                 val home = runCatching {
                     ShizukuTools.exec(
                         "am start -a android.intent.action.MAIN -c android.intent.category.SECONDARY_HOME " +
@@ -1387,22 +1553,46 @@ object CarUiCaster {
                     kotlinx.coroutines.delay(360)
                     closed = !recentsVisible(target)
                 }
-                if (closed) DexDisplayState.setDesktopVisible(DexWindowControl.isLauncherHome(currentTop(target)))
+                if (closed) markRecentsClosed(target)
                 DexCarRepo.log(
-                    "DEX: recents dismiss display=$target via=consoleKey result=$viaKey " +
-                        "fallbackExit=${fallback?.code} homeExit=${home?.code} toggleClick=$toggleClick closed=$closed",
+                    "DEX: recents dismiss display=$target via=fallbacks appSwitch=$switchKey " +
+                        "consoleKey=$viaKey backExit=${fallback?.code} homeExit=${home?.code} " +
+                        "toggleClick=$toggleClick closed=$closed",
                 )
-                if (closed) DexDisplayState.setOverlays(notificationShade = false, taskSwitcher = false)
                 return closed
             }
 
-            /** 关闭通知/快捷设置/媒体面板：优先 display 级 BACK，失败再用 input 兜底。 */
+            /** 收起成功后同步本地状态，避免下一次点击又按“已打开”去收一次。 */
+            private suspend fun markRecentsClosed(target: Int) {
+                DexDisplayState.setOverlays(notificationShade = false, taskSwitcher = false)
+                DexDisplayState.markRecentsClosed()
+                DexDisplayState.setDesktopVisible(
+                    DexWindowControl.isLauncherHome(currentTop(target)),
+                )
+            }
+
+            /**
+             * 关闭通知/快捷设置/媒体面板（launcher 的 Pot 覆盖窗口）。
+             *
+             * 真机实测：通知面板（m5.O 这类混淆类名的 KEYGUARD_DIALOG）能被 display 级 BACK 关掉；
+             * 但任务栏时钟弹出的日历/电池小弹层（同类 Pot 窗口）完全不吃 BACK——显示级 BACK 和
+             * input BACK 都无效，只有系统广播 CLOSE_SYSTEM_DIALOGS 能把它收起（实测立即消失）。
+             * 所以顺序是：display 级 BACK → CLOSE_SYSTEM_DIALOGS 广播 → input BACK 兜底。
+             */
             private suspend fun dismissShade(target: Int): Boolean {
                 val viaKey = runCatching {
                     SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_BACK, 0)
                 }.getOrDefault("ERR")
                 kotlinx.coroutines.delay(240)
                 var state = overlayState(target)
+                var broadcastExit: Int? = null
+                if (state.notificationShade) {
+                    broadcastExit = runCatching {
+                        ShizukuTools.exec("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS", 4_000).code
+                    }.getOrNull()
+                    kotlinx.coroutines.delay(240)
+                    state = overlayState(target)
+                }
                 var fallbackExit: Int? = null
                 if (state.notificationShade) {
                     fallbackExit = runCatching {
@@ -1420,8 +1610,8 @@ object CarUiCaster {
                 }
                 DexCarRepo.log(
                     "DEX: shade dismiss display=$target via=consoleKey result=$viaKey " +
-                        "fallbackExit=$fallbackExit closed=${!state.notificationShade} " +
-                        "switcher=${state.taskSwitcher}",
+                        "broadcastExit=$broadcastExit fallbackExit=$fallbackExit " +
+                        "closed=${!state.notificationShade} switcher=${state.taskSwitcher}",
                 )
                 return !state.notificationShade
             }
@@ -1463,6 +1653,7 @@ object CarUiCaster {
                 val topAfterKey = currentTop(target)
                 val stateAfterKey = overlayState(target)
                 if (stateAfterKey.taskSwitcher || DexWindowControl.isRecentsTask(topAfterKey)) {
+                    DexDisplayState.markRecentsOpen()
                     DexDisplayState.setDesktopVisible(false)
                     DexDisplayState.setOverlays(stateAfterKey.notificationShade, stateAfterKey.taskSwitcher)
                     DexCarRepo.log(
@@ -1480,6 +1671,7 @@ object CarUiCaster {
                 val stateAfterClick = overlayState(target)
                 val ok = stateAfterClick.taskSwitcher || DexWindowControl.isRecentsTask(topAfterClick)
                 if (ok) {
+                    DexDisplayState.markRecentsOpen()
                     DexDisplayState.setDesktopVisible(false)
                     DexDisplayState.setOverlays(stateAfterClick.notificationShade, stateAfterClick.taskSwitcher)
                 }
@@ -1491,30 +1683,60 @@ object CarUiCaster {
                 return ok
             }
 
+            /**
+             * 任务栏点击：必须“零等待”响应。
+             *
+             * 旧实现每次点击前先跑两次 dumpsys（currentTop + overlayState），实测要 0.5~1.2s，
+             * 车机上就是明显的“点了没反应”。现在改为：
+             * 1) 用最近一次轮询得到的覆盖状态（DexDisplayState）做判定，不再阻塞查询；
+             * 2) 立刻注入点击 / 立刻执行宿主导航；
+             * 3) 点击完成后在后台协程里回读一次真实状态并校准（reconcileTaskbar）。
+             */
             override fun taskbarTap(target: Int, x: Int, y: Int) {
+                if (retired) return
                 scope.launch {
-                    // 自建虚拟屏（无 OWN_FOCUS/SHOULD_SHOW_SYSTEM_DECORATIONS）上，系统任务栏的
-                    // Home/Recents 键会把按键事件路由到 display 0（手机主屏），副屏看起来没反应；
-                    // 而直接启动手机 RecentsActivity 会打开竖屏半透明面板并卡住任务栏。
-                    // 这里三键统一由宿主处理：Home 显式拉起 SecondaryLauncher，Recents 走
-                    // APP_SWITCH / 原生 Task Switcher 覆盖窗口，Back 只发单次 display 级 BACK。
                     val nav = dexTaskbarNavAt(x)
-                    var topBefore = currentTop(target)
-                    // 任何任务栏点击前都先确认多任务中心/通知面板是否覆盖在任务栏上：
-                    // 覆盖层打开时直接点图标会被覆盖层拦截，需要先关闭再点击。
-                    val overlayBefore = overlayState(target)
-                    DexDisplayState.setOverlays(overlayBefore.notificationShade, overlayBefore.taskSwitcher)
-                    val recentsBefore = DexWindowControl.isRecentsTask(topBefore) || overlayBefore.taskSwitcher
-                    val shadeBefore = overlayBefore.notificationShade
-                    if (nav == DexTaskbarNav.BACK) {
-                        if (recentsBefore) {
+                    val switcherBefore = DexDisplayState.taskSwitcherVisible ||
+                        DexDisplayState.recentsLikelyOpen
+                    val shadeBefore = DexDisplayState.notificationShadeVisible
+                    if (dexOverlayNative) {
+                        // 原生任务栏：点击直通，不再做任何前置命令。
+                        val result = runCatching { SpikeShell.mouseClick(target, x, y) }.getOrDefault("ERR")
+                        if (switcherBefore && nav != null) {
+                            // 多任务中心开着时点三键：原生只会把覆盖层重新顶开（关不掉），
+                            // 注入后立刻走完整的收起流程（APP_SWITCH 开关 → 移除 recents task → 兜底）。
                             val closed = dismissRecents(target)
-                            val topAfter = currentTop(target)
                             DexCarRepo.log(
-                                "DEX: taskbar nav=back display=$target at=$x,$y recents=true " +
-                                    "switcher=${overlayBefore.taskSwitcher} closed=$closed topAfter=${topLabel(topAfter)}",
+                                "DEX: taskbar native recents-close display=$target nav=$nav closed=$closed",
                             )
-                        } else {
+                        }
+                        scope.launch { reconcileTaskbar(target, "native nav=$nav result=$result") }
+                        return@launch
+                    }
+                    // 自建虚拟屏：三键由宿主处理（系统按键会被路由到手机主屏）。
+                    when (nav) {
+                        DexTaskbarNav.BACK -> {
+                            if (switcherBefore) {
+                                val closed = dismissRecents(target)
+                                DexCarRepo.log(
+                                    "DEX: taskbar nav=back display=$target at=$x,$y action=dismiss " +
+                                        "closed=$closed",
+                                )
+                                scope.launch { reconcileTaskbar(target, "back-dismiss") }
+                                return@launch
+                            }
+                            if (shadeBefore) {
+                                val shadeClosed = dismissShade(target)
+                                DexCarRepo.log(
+                                    "DEX: taskbar nav=back display=$target shadeBefore=true shadeClosed=$shadeClosed",
+                                )
+                                if (shadeClosed) {
+                                    // 这一次 BACK 已经用来收起面板，不能往下面的应用再发一次返回，
+                                    // 否则“关通知面板”会顺带把前台应用退回上一页。
+                                    scope.launch { reconcileTaskbar(target, "back-shade") }
+                                    return@launch
+                                }
+                            }
                             // 任务栏返回只发单次 display 级 BACK；不复用中控键的 900ms 双击退出，
                             // 避免用户连续返回两级页面时把前台应用直接 force-stop。
                             val back = try {
@@ -1524,148 +1746,131 @@ object CarUiCaster {
                             } catch (t: Throwable) {
                                 "ERR ${t.javaClass.simpleName}: ${t.message}"
                             }
-                            var fallbackExit: Int? = null
                             if (back != "OK") {
-                                fallbackExit = try {
-                                    ShizukuTools.exec(
-                                        "input -d $target keyevent KEYCODE_BACK",
-                                        4_000,
-                                    ).code
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Throwable) {
-                                    -1
+                                runCatching {
+                                    ShizukuTools.exec("input -d $target keyevent KEYCODE_BACK", 4_000)
                                 }
                             }
-                            kotlinx.coroutines.delay(260)
-                            val topAfter = currentTop(target)
-                            val overlayAfterBack = overlayState(target)
-                            DexDisplayState.setOverlays(
-                                overlayAfterBack.notificationShade, overlayAfterBack.taskSwitcher,
-                            )
-                            if (!overlayAfterBack.notificationShade && !overlayAfterBack.taskSwitcher) {
-                                DexDisplayState.setDesktopVisible(DexWindowControl.isLauncherHome(topAfter))
-                            }
-                            DexCarRepo.log(
-                                "DEX: taskbar nav=back display=$target at=$x,$y input=console " +
-                                    "result=$back fallbackExit=$fallbackExit shade=${overlayBefore.notificationShade} " +
-                                    "shadeAfter=${overlayAfterBack.notificationShade} " +
-                                    "topBefore=${topLabel(topBefore)} topAfter=${topLabel(topAfter)}",
-                            )
-                        }
-                        return@launch
-                    }
-                    if (nav == DexTaskbarNav.RECENTS) {
-                        if (recentsBefore) {
-                            val closed = dismissRecents(target)
-                            val topAfter = currentTop(target)
-                            DexCarRepo.log(
-                                "DEX: taskbar nav=recents display=$target at=$x,$y action=dismiss " +
-                                    "closed=$closed topAfter=${topLabel(topAfter)}",
-                            )
-                        } else {
-                            if (shadeBefore) {
-                                val shadeClosed = dismissShade(target)
-                                DexCarRepo.log("DEX: taskbar nav=recents display=$target shadeBefore=true shadeClosed=$shadeClosed")
-                                kotlinx.coroutines.delay(120)
-                            }
-                            openRecents(target, x, y)
-                        }
-                        return@launch
-                    }
-                    if (nav == DexTaskbarNav.HOME) {
-                        if (recentsBefore) {
-                            val closed = dismissRecents(target)
-                            DexCarRepo.log("DEX: taskbar nav=home display=$target recentsDismissed=$closed")
-                            kotlinx.coroutines.delay(120)
-                            topBefore = currentTop(target)
-                        }
-                        if (shadeBefore) {
-                            val shadeClosed = dismissShade(target)
-                            DexCarRepo.log("DEX: taskbar nav=home display=$target shadeBefore=true shadeClosed=$shadeClosed")
-                            kotlinx.coroutines.delay(120)
-                            topBefore = currentTop(target)
-                        }
-                        if (launchTaskbarHome(target)) {
-                            kotlinx.coroutines.delay(300)
-                            var topAfter = currentTop(target)
-                            var extra = ""
-                            if (!DexWindowControl.isLauncherHome(topAfter)) {
-                                // am start 偶发被顶层任务延迟/拦截时，再补一次 display 级 HOME 键。
-                                val key = runCatching {
-                                    SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_HOME, 0)
-                                }.getOrDefault("ERR")
-                                kotlinx.coroutines.delay(260)
-                                topAfter = currentTop(target)
-                                extra = " homeKey=$key"
-                            }
-                            var overlayAfterHome = overlayState(target)
-                            if (overlayAfterHome.taskSwitcher) {
-                                // Task Switcher 是 launcher 覆盖窗口，am start 拉起桌面不保证收起它；
-                                // 用鼠标点击任务栏 Home 键（三星桌面原生收起多任务中心并回桌面）。
-                                val homeY = (height - taskbarPx() / 2).coerceIn(0, (height - 1).coerceAtLeast(0))
-                                val click = runCatching { SpikeShell.mouseClick(target, 103, homeY) }.getOrDefault("ERR")
-                                kotlinx.coroutines.delay(360)
-                                overlayAfterHome = overlayState(target)
-                                extra += " homeClick=$click"
-                            }
-                            DexDisplayState.setOverlays(
-                                overlayAfterHome.notificationShade, overlayAfterHome.taskSwitcher,
-                            )
-                            if (DexWindowControl.isLauncherHome(topAfter) &&
-                                !overlayAfterHome.taskSwitcher && !overlayAfterHome.notificationShade) {
-                                DexDisplayState.setDesktopVisible(true)
-                            }
-                            DexCarRepo.log(
-                                "DEX: taskbar nav=home display=$target at=$x,$y " +
-                                    "via=am topBefore=${topLabel(topBefore)} topAfter=${topLabel(topAfter)} " +
-                                    "switcherAfter=${overlayAfterHome.taskSwitcher}$extra",
-                            )
+                            DexCarRepo.log("DEX: taskbar nav=back display=$target at=$x,$y input=console result=$back")
+                            scope.launch { reconcileTaskbar(target, "back") }
                             return@launch
                         }
-                    }
-                    if (recentsBefore) {
-                        // 遗留的 RecentsActivity / Task Switcher 覆盖层会拦住任务栏图标点击：
-                        // 先按返回关闭再点图标。
-                        val closed = dismissRecents(target)
-                        DexCarRepo.log("DEX: taskbar dismiss recents before tap display=$target closed=$closed")
-                        kotlinx.coroutines.delay(160)
-                        topBefore = currentTop(target)
-                    }
-                    if (shadeBefore) {
-                        val shadeClosed = dismissShade(target)
-                        DexCarRepo.log("DEX: taskbar dismiss shade before tap display=$target closed=$shadeClosed")
-                        kotlinx.coroutines.delay(160)
-                        topBefore = currentTop(target)
-                    }
-                    // 三星 DeX 任务栏忽略注入触摸，只接受注入的鼠标事件：
-                    // 这里必须走 SpikeShell.mouseClick，和桌面左键同一套注入通道。
-                    val result = SpikeShell.mouseClick(target, x, y)
-                    kotlinx.coroutines.delay(280)
-                    val topAfter = currentTop(target)
-                    var overlayAfter = ProjectedActivityDiagnostics.OverlayState()
-                    if (topAfter != null && topAfter.packageName.isNotEmpty()) {
-                        if (DexWindowControl.isLauncherHome(topAfter)) {
-                            // 点击任务栏通知区/面板图标后立刻回读覆盖窗口，避免面板打开后仍按桌面鼠标模式注入触摸。
-                            overlayAfter = overlayState(target)
-                            DexDisplayState.setDesktopVisible(
-                                !overlayAfter.taskSwitcher && !overlayAfter.notificationShade,
-                            )
-                        } else {
-                            DexDisplayState.setDesktopVisible(false)
+                        DexTaskbarNav.HOME -> {
+                            // 关键：底部导航栏（状态栏）必须点下去就有反应。
+                            // launcher 自己的 HOME 按钮就在这块副屏上，鼠标点击是即时生效的；
+                            // 旧实现直接走 am start（每次都要 Shizuku 起一个 shell 进程，200~400ms），
+                            // 用户感觉就是“点了半天没动”。现在先点原生按钮，后台校验没回桌面再兜底。
+                            val tapAt = android.os.SystemClock.uptimeMillis()
+                            val click = runCatching { SpikeShell.mouseClick(target, x, y) }.getOrDefault("ERR")
+                            val costMs = android.os.SystemClock.uptimeMillis() - tapAt
+                            scope.launch {
+                                if (switcherBefore || shadeBefore) {
+                                    kotlinx.coroutines.delay(240)
+                                    if (recentsVisible(target)) {
+                                        val closed = dismissRecents(target)
+                                        DexCarRepo.log(
+                                            "DEX: taskbar nav=home display=$target recentsDismissed=$closed",
+                                        )
+                                    }
+                                    if (DexDisplayState.notificationShadeVisible) dismissShade(target)
+                                }
+                                kotlinx.coroutines.delay(260)
+                                val top = currentTop(target)
+                                val home = DexWindowControl.isLauncherHome(top)
+                                if (home) DexDisplayState.markRecentsClosed()
+                                if (!home) {
+                                    val launched = launchTaskbarHome(target)
+                                    DexCarRepo.log(
+                                        "DEX: taskbar nav=home display=$target at=$x,$y click=$click " +
+                                            "fallbackAm=$launched costMs=$costMs",
+                                    )
+                                }
+                                reconcileTaskbar(target, "home click=$click costMs=$costMs")
+                            }
+                            return@launch
                         }
+                        DexTaskbarNav.RECENTS -> {
+                            if (switcherBefore) {
+                                // 收起：先点原生 Recents 按钮（三星桌面是开关语义，即时生效），
+                                // 300ms 后回读仍未收起，再走 APP_SWITCH / 移除 recents task 兜底链。
+                                val clicked = runCatching { SpikeShell.mouseClick(target, x, y) }
+                                    .getOrDefault("ERR")
+                                scope.launch {
+                                    kotlinx.coroutines.delay(300)
+                                    var closed = !recentsVisible(target)
+                                    if (!closed) closed = dismissRecents(target)
+                                    if (closed) markRecentsClosed(target)
+                                    DexCarRepo.log(
+                                        "DEX: taskbar nav=recents display=$target at=$x,$y " +
+                                            "action=dismiss click=$clicked closed=$closed",
+                                    )
+                                    reconcileTaskbar(target, "recents-dismiss click=$clicked")
+                                }
+                                return@launch
+                            }
+                            var shadeStillOpen = shadeBefore
+                            if (shadeBefore) {
+                                val shadeClosed = dismissShade(target)
+                                shadeStillOpen = !shadeClosed
+                                DexCarRepo.log(
+                                    "DEX: taskbar nav=recents display=$target shadeBefore=true shadeClosed=$shadeClosed",
+                                )
+                                kotlinx.coroutines.delay(120)
+                            }
+                            // 乐观标记：多任务中心一开就立刻记为可见，这样用户紧接着再点一次
+                            // Recents/Home/Back 都能直接走“收起多任务”分支，不再等 dumpsys 回读。
+                            DexDisplayState.setOverlays(shadeStillOpen, true)
+                            val tapAt = android.os.SystemClock.uptimeMillis()
+                            val click = runCatching { SpikeShell.mouseClick(target, x, y) }.getOrDefault("ERR")
+                            val costMs = android.os.SystemClock.uptimeMillis() - tapAt
+                            scope.launch {
+                                kotlinx.coroutines.delay(280)
+                                if (!recentsVisible(target) && !openRecents(target, x, y)) {
+                                    // 没开起来就把乐观标记撤回，避免下一次点击误判成“要收起”。
+                                    DexDisplayState.setOverlays(shadeStillOpen, false)
+                                }
+                                reconcileTaskbar(target, "recents-open click=$click costMs=$costMs")
+                            }
+                            return@launch
+                        }
+                        null -> Unit
                     }
-                    if (DexWindowControl.isLauncherHome(topAfter)) {
-                        DexDisplayState.setOverlays(overlayAfter.notificationShade, overlayAfter.taskSwitcher)
-                    } else if (topAfter != null && topAfter.packageName.isNotEmpty()) {
-                        DexDisplayState.setOverlays(false, false)
+                    // 图标 / 通知区 / 快捷面板：直接注入鼠标点击，注入后再后台校准状态。
+                    val iconAt = android.os.SystemClock.uptimeMillis()
+                    val result = runCatching { SpikeShell.mouseClick(target, x, y) }.getOrDefault("ERR")
+                    val iconCost = android.os.SystemClock.uptimeMillis() - iconAt
+                    if (iconCost > 80L) {
+                        // 仅在注入本身超过 80ms 时留痕，方便继续排查底部状态栏“点了没反应”。
+                        DexCarRepo.log("DEX: taskbar slow display=$target at=$x,$y costMs=$iconCost result=$result")
                     }
-                    DexCarRepo.log(
-                        "DEX: taskbar tap display=$target at=$x,$y input=mouse result=$result " +
-                            "topBefore=${topLabel(topBefore)} topAfter=${topLabel(topAfter)} " +
-                            "shade=${overlayAfter.notificationShade} switcher=${overlayAfter.taskSwitcher}",
-                    )
+                    scope.launch { reconcileTaskbar(target, "icon result=$result costMs=$iconCost") }
                 }
+            }
+
+            /**
+             * 点击后的后台校准：回读一次真实顶层任务与覆盖窗口，更新桌面/多任务/通知面板状态。
+             * 只在协程里跑，不影响点击响应速度；多任务已收起时清掉回退记录。
+             */
+            private suspend fun reconcileTaskbar(target: Int, reason: String) {
+                // 连续点图标时只保留最新一次校准，避免多次 dumpsys 排队把后续点击拖慢。
+                reconcileJob?.cancel()
+                val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                reconcileJob = job
+                kotlinx.coroutines.delay(200)
+                val top = currentTop(target)
+                val overlay = overlayState(target)
+                DexDisplayState.setOverlays(overlay.notificationShade, overlay.taskSwitcher)
+                val home = DexWindowControl.isLauncherHome(top)
+                DexDisplayState.setDesktopVisible(
+                    home && !overlay.taskSwitcher && !overlay.notificationShade,
+                )
+                // 桌面确实在前且多任务中心不可见：把“刚打开过多任务”的开关记账一并清掉，
+                // 否则用户下一次点 Recents 会被误判成“要收起”，反而再打开一次。
+                if (home && !overlay.taskSwitcher) DexDisplayState.markRecentsClosed()
+                    DexCarRepo.log(
+                    "DEX: taskbar state display=$target $reason topAfter=${topLabel(top)} " +
+                        "shade=${overlay.notificationShade} switcher=${overlay.taskSwitcher}",
+                )
             }
 
             override fun mouseHover(target: Int, x: Int, y: Int): Boolean {
@@ -1732,11 +1937,16 @@ object CarUiCaster {
                 x = frame.x,
                 y = frame.y,
                 time = SystemClock.uptimeMillis(),
-                desktopVisible = DexDisplayState.desktopVisible,
+                // OVERLAY 原生 DeX 上，通知面板（Pot）与 Task Switcher 都是 launcher 的系统窗口，
+                // 与桌面一样只可靠响应鼠标：单击翻译成 mouseClick（坐标与桌面完全一致），
+                // 拖动仍由状态机在超过阈值后补发原生 DOWN 继续走触摸。
+                desktopVisible = DexDisplayState.desktopVisible ||
+                    (dexOverlayNative && (DexDisplayState.taskSwitcherVisible ||
+                        DexDisplayState.notificationShadeVisible)),
                 // 通知/媒体面板打开时，底部非导航区域属于面板内容（媒体控件等），必须走原生触摸；
                 // 左下角 BACK/HOME/RECENTS 三键仍由宿主接管，保证面板打开时也能返回/回桌面/切多任务。
-                inTaskbar = inTaskbar(frame.y) &&
-                    (!DexDisplayState.notificationShadeVisible || dexTaskbarNavAt(frame.x) != null),
+                inTaskbar = inTaskbar(frame.y) && (dexOverlayNative ||
+                    !DexDisplayState.notificationShadeVisible || dexTaskbarNavAt(frame.x) != null),
                 overlayContains = false,
             )
             dexTouch.onFrame(target, event, frame)
@@ -1893,6 +2103,7 @@ object CarUiCaster {
                 .onFailure { DexCarRepo.log("DEX: 恢复系统设置失败 ${it.message}") }
             dexActive = false
         }
+        dexOverlayNative = false
         // Await surface detachment before destroying encoders; keep the map/navigation alive.
         release("map") { MapController.stop() }
         if (touchListener != null) release("touch") {
@@ -1915,6 +2126,10 @@ object CarUiCaster {
         displayId = -1
         dexTaskbarHeight = 0
         DexDisplayState.setOverlays(notificationShade = false, taskSwitcher = false)
+        // 会话结束必须清掉“多任务中心已打开”的 60s 记账并复位桌面状态：
+        // 否则停会话时多任务中心还开着，下一会话第一次点 Recents 会被误判成“收起”。
+        DexDisplayState.markRecentsClosed()
+        DexDisplayState.setDesktopVisible(true)
         displayService = null
         release("encoder") { caster?.stop() }
         caster = null

@@ -181,16 +181,18 @@ class DexCaptureProbeActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(ticker)
         scope.cancel()
-        if (displayId > 0) {
-            runCatching { SpikeShell.releaseDisplay(displayId) }
-            displayId = -1
-        }
+        val id = displayId
+        displayId = -1
         runCatching { reader?.close() }
         reader = null
         captureThread?.quitSafely()
         captureThread = null
         saveExecutor.shutdown()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { DexDisplay.restore() }
+        // 同 DexProbeActivity：binder 释放在 IO 线程做，避免退出时主线程 ANR。
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            if (id > 0) runCatching { SpikeShell.releaseDisplay(id) }
+            runCatching { DexDisplay.restore() }
+        }
         super.onDestroy()
     }
 

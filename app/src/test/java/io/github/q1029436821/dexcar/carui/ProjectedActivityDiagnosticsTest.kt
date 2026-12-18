@@ -180,4 +180,92 @@ class ProjectedActivityDiagnosticsTest {
         assertFalse(state.taskSwitcher)
         assertTrue(state.notificationShade)
     }
+
+    @Test fun detectsObfuscatedLauncherPotWindowsAsNotificationShade() {
+        // 真机（One UI 8 / Android 16）过滤后的窗口列表原文：通知面板是 launcher 的 m5.O，
+        // 任务栏时钟弹出的日历小弹层是 V4.c —— 类名被 R8 混淆且随进程变化，ty 都是 KEYGUARD_DIALOG。
+        val windows = """
+              Window #1 Window{1c775a9 u0 DexTaskbarWindow}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142}
+                mOwnerUid=10142 showForAllUsers=true package=com.sec.android.app.launcher appop=NONE
+                mAttrs={(0,0)(fillx56) gr=BOTTOM CENTER sim={adjust=resize} ty=NAVIGATION_BAR_PANEL fmt=TRANSLUCENT
+                isVisible=true
+              Window #2 Window{6d360ec u0 NavigationBar77}:
+                mDisplayId=77 mSession=Session{6c337c2 22712:u0a10043}
+                mOwnerUid=1000 package=com.android.systemui appop=NONE
+                mAttrs={(0,0)(fillxfill) ty=NAVIGATION_BAR}
+                isVisible=true
+              Window #3 Window{c2d8517 u0 m5.O}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142} mClient=android.os.BinderProxy@3384596
+                mOwnerUid=10142 showForAllUsers=true package=com.sec.android.app.launcher appop=NONE
+                mAttrs={(16,12)(wrapxwrap) gr=BOTTOM RIGHT CENTER sim={adjust=resize} ty=KEYGUARD_DIALOG fmt=TRANSLUCENT
+                mViewVisibility=0x0 mHaveFrame=true mObscured=false
+                isVisible=true
+              Window #4 Window{1c19f4d u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142}
+                mOwnerUid=10142 showForAllUsers=true package=com.sec.android.app.launcher appop=NONE
+                mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+                isVisible=true
+              Window #5 Window{74e6a33 u0 V4.c}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142}
+                mOwnerUid=10142 package=com.sec.android.app.launcher
+                mAttrs={(16,12)(wrapxwrap) gr=BOTTOM RIGHT CENTER ty=KEYGUARD_DIALOG fmt=TRANSLUCENT
+                isVisible=true
+        """.trimIndent()
+        val state = ProjectedActivityDiagnostics.overlayState(windows, 77)
+        assertTrue(state.notificationShade)
+        assertFalse(state.taskSwitcher)
+        assertTrue(ProjectedActivityDiagnostics.hasVisibleNotificationShade(windows, 77))
+        // 其它副屏/手机主屏不受影响。
+        assertFalse(ProjectedActivityDiagnostics.hasVisibleNotificationShade(windows, 0))
+        // 只剩任务栏 + 系统导航条 + 桌面（Pot 收起）时不是任何覆盖面板。
+        val desktopOnly = """
+              Window #1 Window{1c775a9 u0 DexTaskbarWindow}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142}
+                mOwnerUid=10142 showForAllUsers=true package=com.sec.android.app.launcher appop=NONE
+                mAttrs={(0,0)(fillx56) gr=BOTTOM CENTER sim={adjust=resize} ty=NAVIGATION_BAR_PANEL fmt=TRANSLUCENT
+                isVisible=true
+              Window #2 Window{6d360ec u0 NavigationBar77}:
+                mDisplayId=77 mSession=Session{6c337c2 22712:u0a10043}
+                mOwnerUid=1000 package=com.android.systemui appop=NONE
+                mAttrs={(0,0)(fillxfill) ty=NAVIGATION_BAR}
+                isVisible=true
+              Window #4 Window{1c19f4d u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}:
+                mDisplayId=77 mSession=Session{155783a 4394:u0a10142}
+                mOwnerUid=10142 showForAllUsers=true package=com.sec.android.app.launcher appop=NONE
+                mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+                isVisible=true
+        """.trimIndent()
+        val clean = ProjectedActivityDiagnostics.overlayState(desktopOnly, 77)
+        assertFalse(clean.taskSwitcher)
+        assertFalse(clean.notificationShade)
+    }
+
+    @Test fun ignoresLauncherKeyguardDialogWithComponentTitle() {
+        // 防御：launcher 自己的组件名窗口（带斜杠的完整组件名）不是 Pot 面板，不能被误判成通知面板。
+        val windows = """
+            Window #0 Window{aaa u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}:
+              mDisplayId=77
+              mOwnerUid=10142 package=com.sec.android.app.launcher
+              mAttrs={(0,0)(fillxfill) ty=KEYGUARD_DIALOG}
+              isVisible=true
+        """.trimIndent()
+        val state = ProjectedActivityDiagnostics.overlayState(windows, 77)
+        assertFalse(state.notificationShade)
+        assertFalse(state.taskSwitcher)
+    }
+
+    @Test fun systemUiKeyguardDialogIsNotMistakenForDexPanel() {
+        // 手机锁屏/系统级 Keyguard 对话框是 systemui 的窗口，不算 DeX 通知面板。
+        val windows = """
+            Window #0 Window{bee u0 Bouncer}:
+              mDisplayId=77
+              mOwnerUid=1000 package=com.android.systemui
+              mAttrs={(0,0)(fillx0) ty=KEYGUARD_DIALOG}
+              isVisible=true
+        """.trimIndent()
+        val state = ProjectedActivityDiagnostics.overlayState(windows, 77)
+        assertFalse(state.notificationShade)
+        assertFalse(state.taskSwitcher)
+    }
 }

@@ -105,6 +105,7 @@
         <package android:name="cn.kuwo.player" />
         <package android:name="com.spotify.music" />
         <package android:name="com.apple.android.music" />
+        <package android:name="com.google.android.apps.youtube.music" />
         <package android:name="cmccwm.mobilemusic" />
         <package android:name="com.huawei.music" />
         <package android:name="com.ss.android.ugc.aweme" />
@@ -148,6 +149,7 @@
         <activity
             android:name=".dexprobe.DexProbeActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="landscape"
             android:theme="@style/Theme.DexCar" />
         <activity

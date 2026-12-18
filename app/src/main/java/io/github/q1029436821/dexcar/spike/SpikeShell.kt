@@ -489,6 +489,17 @@ object SpikeShell {
         service?.createDisplay(displayOwner, surface, width, height, dpi, flags, name, refreshHz) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
+    fun createOverlayMirrorDisplay(
+        surface: Surface,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        name: String = "dexcar-dex-overlay",
+        refreshHz: Int = 60,
+    ): String = runCatching {
+        service?.createOverlayMirrorDisplay(displayOwner, surface, width, height, dpi, name, refreshHz) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
     fun secondaryClick(displayId: Int, x: Int, y: Int): String = runCatching {
         service?.secondaryClick(displayId, x, y) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }

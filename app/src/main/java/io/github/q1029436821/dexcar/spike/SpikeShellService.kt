@@ -14,6 +14,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserHandle
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.InputDevice
@@ -22,6 +23,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import io.github.q1029436821.dexcar.BuildConfig
 import io.github.q1029436821.dexcar.carui.AmapEntry
+import io.github.q1029436821.dexcar.carui.DexWindowControl
 import io.github.q1029436821.dexcar.carui.MapPresentation
 import io.github.q1029436821.dexcar.carui.amapStartArguments
 import java.lang.reflect.Method
@@ -402,6 +404,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     }
 
     init {
+        staticAppContext = appContext
         Log.i(TAG, "service init context=${appContext != null}")
         idleExecutor.scheduleWithFixedDelay({
             runCatching { retireIfIdle() }.onFailure { Log.w(TAG, "USER-SERVICE: idle check failed", it) }
@@ -479,14 +482,47 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             // 不要 OWN_FOCUS / OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED：三星把这类副屏当成
             // 普通虚拟屏，DeX 的 SecondaryLauncher 反而不会接管。
             val ownContentOnly = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            // Android 16（One UI 8）桌面模式资格判定（WindowManagerService.isEligibleForDesktopMode）：
+            //   isSystemDecorationsSupported()
+            //   && isWindowingModeSupported(5)
+            //   && allowContentModeSwitch()
+            // allowContentModeSwitch() 要求 DisplayInfo 带 FLAG_OWN_DISPLAY_GROUP(32768)
+            // 且 **不带** FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS(64)、TRUSTED、非 PRIVATE；
+            // 之后 WMS 会在 onDisplayInfoChangeApplied 中自动把 shouldShowSystemDecors 打开。
+            // 错误地直接请求 1<<9(SHOW_SYSTEM_DECORATIONS) 反而会让 allowContentModeSwitch=false，
+            // 导致三星 ShellDesktopMode 认为 "desktop not supported"，任务 deskId 全为 -1，
+            // 任务栏/多任务列表被过滤成空。这里改为 OWN_DISPLAY_GROUP(1<<11)+TRUSTED。
             val candidates = if (dexPublic) {
+                // scrcpy --new-display 在 One UI 8 上实测可让系统把虚拟屏当成 DeX 外接显示器：
+                // 除 TRUSTED/OWN_DISPLAY_GROUP/OWN_FOCUS/ALWAYS_UNLOCKED 外，还必须同时带
+                // OWN_CONTENT_ONLY + SHOULD_SHOW_SYSTEM_DECORATIONS + ROTATES_WITH_CONTENT +
+                // DESTROY_CONTENT_ON_REMOVAL + SUPPORTS_TOUCH + TOUCH_FEEDBACK_DISABLED。
+                // 再配合建屏前写入 force_desktop_mode_on_external_displays=1，无需
+                // overlay_display_devices（不会再在手机屏幕上弹出“叠加视图”预览窗）。
+                val rotatesWithContent = 1 shl 7
+                val destroyContentOnRemoval = 1 shl 8
+                val showSystemDecorations = 1 shl 9
+                val alwaysUnlockedFlag = 1 shl 12
+                val touchFeedbackDisabled = 1 shl 13
+                val dexBase = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                val scrcpyLike = dexBase or touch or rotatesWithContent or destroyContentOnRemoval or
+                    showSystemDecorations or trusted or ownGroup or alwaysUnlockedFlag or
+                    touchFeedbackDisabled or ownFocus
                 intArrayOf(
-                    base or ownContentOnly or touch or trusted,
-                    base or ownContentOnly or touch,
-                    base or ownContentOnly or trusted,
-                    base or ownContentOnly,
-                    // 最后退回普通 public 屏，至少能拿到 displayId 做诊断。
+                    scrcpyLike,
+                    scrcpyLike and ownFocus.inv(),
+                    scrcpyLike and touchFeedbackDisabled.inv(),
+                    scrcpyLike and alwaysUnlockedFlag.inv(),
+                    scrcpyLike and ownFocus.inv() and touchFeedbackDisabled.inv() and alwaysUnlockedFlag.inv(),
+                    base or touch or trusted or ownGroup,
+                    base or trusted or ownGroup,
+                    base or ownContentOnly or touch or trusted or ownGroup,
+                    base or ownContentOnly or trusted or ownGroup,
+                    base or touch or trusted or ownGroup or ownContentOnly,
                     base or touch or trusted,
+                    base or ownContentOnly or touch or trusted,
                     base or touch,
                     base,
                 )
@@ -552,6 +588,122 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
     }
 
+    override fun createOverlayMirrorDisplay(
+        owner: IBinder,
+        surface: Surface?,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        name: String,
+        refreshHz: Int,
+    ): String {
+        val ctx = appContext ?: return "ERR 没有 Context"
+        if (surface == null || !surface.isValid) return "ERR surface 无效"
+        synchronized(lock) {
+            if (!displayLease.bind(owner) { callback ->
+                    val death = IBinder.DeathRecipient { callback() }
+                    runCatching {
+                        owner.linkToDeath(death, 0)
+                        val unlink: () -> Unit = { runCatching { owner.unlinkToDeath(death, 0) } }
+                        unlink
+                    }.getOrNull()
+                }) return "ERR display owner disconnected"
+
+            fun overlayDisplays(dm: DisplayManager): List<Display> = dm.displays.filter { d ->
+                val uniqueId = runCatching {
+                    d.javaClass.getMethod("getUniqueId").invoke(d) as? String
+                }.getOrNull()
+                uniqueId?.startsWith("overlay:") == true
+            }
+
+            val dm = runCatching {
+                val ctor = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
+                ctor.isAccessible = true
+                ctor.newInstance(PackageOverrideContext(ctx, "com.android.shell")) as DisplayManager
+            }.getOrElse {
+                Log.w(TAG, "overlay: construct DisplayManager failed: $it")
+                ctx.getSystemService(DisplayManager::class.java)
+            } ?: return "ERR DisplayManager 不可用"
+
+            val setting = "${width}x${height}/${dpi}"
+            // 上一次会话异常退出时，旧 overlay 屏上可能还留着从手机主屏迁来、沿用手机密度的任务；
+            // 移除旧 overlay 屏会让系统把它们搬回手机主屏并保持损坏布局（微信只剩标题栏/放大画面）。
+            // 因此清掉旧 setting 之前先把这类任务 force-stop，让手机侧下次冷启动恢复。
+            runCatching {
+                val stale = overlayDisplays(dm)
+                if (stale.isNotEmpty()) {
+                    val dpiById = HashMap<Int, Int>(stale.size)
+                    for (d in stale) {
+                        val metrics = DisplayMetrics()
+                        runCatching { d.getRealMetrics(metrics); dpiById[d.displayId] = metrics.densityDpi }
+                    }
+                    if (dpiById.isNotEmpty()) cleanupStaleOverlayTasksLocked(dpiById)
+                }
+            }.onFailure { Log.w(TAG, "overlay: cleanup stale tasks failed: $it") }
+            // Remove any stale overlay (from a previous session or dev options) first, so we
+            // always mirror the display we just created.
+            val cleared = writeOverlaySetting(ctx, null)
+            if (cleared.startsWith("ERR")) Log.w(TAG, "overlay: clear old setting failed: $cleared")
+            var waited = 0
+            while (overlayDisplays(dm).isNotEmpty() && waited < 2500) {
+                SystemClock.sleep(100)
+                waited += 100
+            }
+            val oldIds = overlayDisplays(dm).map { it.displayId }
+
+            val written = writeOverlaySetting(ctx, setting)
+            if (written.startsWith("ERR")) {
+                Log.w(TAG, "overlay: put setting failed: $written")
+                return "ERR 写 overlay_display_devices 失败: $written"
+            }
+            val before = oldIds.toSet()
+            var overlay: Display? = null
+            waited = 0
+            while (waited < 5000) {
+                overlay = overlayDisplays(dm).firstOrNull { it.displayId !in before }
+                if (overlay != null) break
+                SystemClock.sleep(100)
+                waited += 100
+            }
+            val target = overlay ?: run {
+                writeOverlaySetting(ctx, null)
+                return "ERR overlay display 未出现（setting=$setting）"
+            }
+            val overlayId = target.displayId
+            val mirror = try {
+                // Same call scrcpy uses: static hidden @SystemApi DisplayManager.createVirtualDisplay(
+                // name, width, height, displayIdToMirror, surface). It builds an AUTO_MIRROR
+                // virtual display whose frames come from displayIdToMirror and land in surface.
+                val method = DisplayManager::class.java.getMethod(
+                    "createVirtualDisplay",
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Surface::class.java,
+                )
+                method.invoke(null, name, width, height, overlayId, surface) as? VirtualDisplay
+            } catch (t: Throwable) {
+                Log.w(TAG, "overlay: create mirror failed", t)
+                writeOverlaySetting(ctx, null)
+                return "ERR mirror 创建失败: ${(t.cause ?: t).javaClass.simpleName}: ${(t.cause ?: t).message}"
+            } ?: run {
+                writeOverlaySetting(ctx, null)
+                return "ERR mirror 返回 null"
+            }
+            displays[overlayId] = mirror
+            overlayMirrors[overlayId] = mirror
+            displaySizes[overlayId] = Triple(width, height, dpi)
+            displayCreationFlags[overlayId] = SpikeShell.DEX_PUBLIC_FLAG
+            val msg = "OK id=$overlayId flags=0x${SpikeShell.DEX_PUBLIC_FLAG.toString(16)} package=com.android.shell " +
+                "overlay=$setting mirrorDisplay=${runCatching { mirror.display.displayId }.getOrDefault(-1)} " +
+                "name=${runCatching { target.name }.getOrDefault("?")}"
+            Log.i(TAG, "createOverlayMirrorDisplay $msg")
+            SpikeReport.add("SHELL", "createOverlayMirrorDisplay $msg")
+            return msg
+        }
+    }
+
     override fun releaseDisplay(): String = synchronized(lock) {
         val had = displays.size
         releaseDisplaysLocked()
@@ -611,6 +763,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return@synchronized "ERR display=$displayId release=${e.javaClass.simpleName}"
         }
         displays.remove(displayId)
+        if (overlayMirrors.remove(displayId) != null && overlayMirrors.isEmpty()) {
+            clearOverlayDisplaySetting()
+        }
         displaySizes.remove(displayId)
         displayCreationFlags.remove(displayId)
         mapTouches.remove(displayId)
@@ -900,7 +1055,9 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         mouseGesture(displayId, x, y, MotionEvent.BUTTON_SECONDARY, holdMs = 250)
 
     override fun mouseClick(displayId: Int, x: Int, y: Int): String =
-        mouseGesture(displayId, x, y, MotionEvent.BUTTON_PRIMARY, holdMs = 120)
+        // 任务栏/桌面点击的合手时间不需要 120ms：40ms 已足够让 Launcher 识别为单击，
+        // 更短意味着车机上点任务栏几乎立即响应（每次点击晚 120ms 是用户能明显感知的延迟）。
+        mouseGesture(displayId, x, y, MotionEvent.BUTTON_PRIMARY, holdMs = 40)
 
     /**
      * 普通 App 进程在 Android 14+ 调 WallpaperManager.getWallpaperFile 会直接
@@ -951,13 +1108,22 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
      * 但对注入的鼠标事件是接受的：左键单击能点开图标/任务栏按钮，右键能弹桌面菜单。
      * 所以车机上的点击在桌面区/任务栏区统一翻译成鼠标点击。
      */
-    private fun mouseGesture(displayId: Int, x: Int, y: Int, button: Int, holdMs: Long): String = synchronized(lock) {
-        if (displayId <= 0 || !displays.containsKey(displayId)) return@synchronized "ERR display missing"
-        if (!ensureInput()) return@synchronized "ERR $inputError"
-        val hover = injectMouseHover(displayId, x, y)
-        if (!hover.ok) return@synchronized MouseHoverSequence.reply(hover, inputError)
-        SystemClock.sleep(holdMs)
-        injectMouseButton(displayId, x, y, button)
+    private fun mouseGesture(displayId: Int, x: Int, y: Int, button: Int, holdMs: Long): String {
+        // 关键：按住时长这段时间绝不能占着全局 input 锁。旧实现 synchronized 里 sleep(120)，
+        // 期间所有触摸注入（injectTouchEvent 也走同一把锁）都要排队，表现为整个桌面触摸发粘。
+        // 现在 hover 与 button 各用一次短锁，等待放在两段之间。
+        val hover = synchronized(lock) {
+            if (displayId <= 0 || !displays.containsKey(displayId)) return "ERR display missing"
+            if (!ensureInput()) return "ERR $inputError"
+            injectMouseHover(displayId, x, y)
+        }
+        if (!hover.ok) return MouseHoverSequence.reply(hover, inputError)
+        if (holdMs > 0) SystemClock.sleep(holdMs)
+        return synchronized(lock) {
+            if (displayId <= 0 || !displays.containsKey(displayId)) return@synchronized "ERR display missing"
+            if (!ensureInput()) return@synchronized "ERR $inputError"
+            injectMouseButton(displayId, x, y, button)
+        }
     }
 
     private fun mouseEvent(
@@ -1335,12 +1501,15 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
 
     private companion object {
         private const val TAG = "DexCar-SpikeShell"
+        @Volatile private var staticAppContext: Context? = null
         private const val IDLE_TIMEOUT_MS = 3 * 60_000L
         /** DeX 虚拟屏的合成刷新率默认值（实际由调用方传 refreshHz 对齐编码器）。 */
         private const val DEX_REFRESH_RATE_HZ = 60f
         private val lock = Any()
         private var display: VirtualDisplay? = null
         private val displays = LinkedHashMap<Int, VirtualDisplay>()
+        /** overlay displayId -> its mirror VirtualDisplay (value also lives in [displays] under overlayId). */
+        private val overlayMirrors = LinkedHashMap<Int, VirtualDisplay>()
         private val displaySizes = LinkedHashMap<Int, Triple<Int, Int, Int>>()
         private val displayCreationFlags = LinkedHashMap<Int, Int>()
         private val mapTouches = mutableMapOf<Int, ShellMapTouchState<IBinder>>()
@@ -1352,13 +1521,92 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             Log.i(TAG, "display owner retired released=$count")
         }
         private fun releaseDisplaysLocked() {
+            val hadOverlay = overlayMirrors.isNotEmpty()
             displays.values.forEach { runCatching { it.release() } }
             displays.clear()
+            if (hadOverlay) {
+                // 先清掉仍停在 overlay 屏、却沿用手机主屏密度的旧任务：直接移除 overlay 屏时系统会把它们
+                // 搬回手机主屏且不重建布局（微信表现为只剩标题栏/横屏放大画面）。
+                runCatching { cleanupStaleOverlayTasksLocked() }
+                    .onFailure { Log.w(TAG, "cleanupStaleOverlayTasks failed: $it") }
+            }
+            overlayMirrors.clear()
+            if (hadOverlay) clearOverlayDisplaySetting()
             displaySizes.clear()
             displayCreationFlags.clear()
             mapTouches.clear()
             mouseHoveringDisplays.clear()
             display = null
+        }
+
+        /**
+         * 会话结束/启动清理 overlay 屏前，force-stop 仍停留在 overlay 屏、但当前配置密度与
+         * overlay 屏明显不符（沿用手机主屏 600dpi）的应用任务。这类任务随 overlay 移除被系统
+         * 搬回手机主屏时不会重建布局，手机侧会显示异常（微信只剩标题栏/底栏或横屏放大）。
+         */
+        private fun cleanupStaleOverlayTasksLocked(
+            overlayDpiMap: Map<Int, Int> = overlayMirrors.keys.associateWith { displaySizes[it]?.third ?: 0 },
+        ) {
+            if (overlayDpiMap.isEmpty()) return
+            val dump = runCatching {
+                val process = Runtime.getRuntime().exec(
+                    arrayOf(
+                        "sh", "-c",
+                        "timeout 2 dumpsys activity activities 2>/dev/null | " +
+                            "grep -E '^Display #|\\* Task\\{|^ *CurrentConfiguration=\\{'",
+                    ),
+                )
+                val text = process.inputStream.bufferedReader().use { it.readText() }
+                process.waitFor(4, TimeUnit.SECONDS)
+                text
+            }.getOrNull().orEmpty()
+            if (dump.isBlank()) return
+            val selfPkg = staticAppContext?.packageName
+            val targets = DexWindowControl.staleOverlayTaskPackages(
+                dump,
+                overlayDpiMap,
+                excludePackages = setOfNotNull(selfPkg),
+            )
+            if (targets.isEmpty()) return
+            Log.i(TAG, "cleanupStaleOverlayTasks force-stop=$targets")
+            SpikeReport.add("SHELL", "cleanupStaleOverlayTasks force-stop=$targets")
+            for (pkg in targets) {
+                runCatching {
+                    Runtime.getRuntime().exec(arrayOf("am", "force-stop", pkg)).waitFor(3, TimeUnit.SECONDS)
+                }.onFailure { Log.w(TAG, "force-stop $pkg failed: $it") }
+            }
+        }
+
+        private const val OVERLAY_SETTING_KEY = "overlay_display_devices"
+
+        private fun writeOverlaySetting(ctx: Context, value: String?): String {
+            // SettingsProvider checks the attribution package against calling UID (shell=2000),
+            // so the app context (io.github...) is rejected. Use com.android.shell's context
+            // first, then fall back to the settings CLI in the same shell process.
+            val shellCtx = runCatching { ctx.createPackageContext("com.android.shell", 0) }.getOrNull()
+            if (shellCtx != null) {
+                runCatching {
+                    android.provider.Settings.Global.putString(shellCtx.contentResolver, OVERLAY_SETTING_KEY, value)
+                    return "resolver"
+                }.onFailure { Log.w(TAG, "overlay setting via shell context failed: $it") }
+            }
+            return runCatching {
+                val cmd = if (value == null) {
+                    arrayOf("settings", "delete", "global", OVERLAY_SETTING_KEY)
+                } else {
+                    arrayOf("settings", "put", "global", OVERLAY_SETTING_KEY, value)
+                }
+                val process = Runtime.getRuntime().exec(cmd)
+                val done = process.waitFor(3, TimeUnit.SECONDS)
+                if (!done) { process.destroy(); "ERR settings timeout" }
+                else if (process.exitValue() == 0) "exec" else "ERR settings exit=${process.exitValue()}"
+            }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+        }
+
+        private fun clearOverlayDisplaySetting() {
+            val ctx = staticAppContext ?: return
+            val r = writeOverlaySetting(ctx, null)
+            if (r.startsWith("ERR")) Log.w(TAG, "clear overlay setting failed: $r")
         }
 
         /** SurfaceControl 显示电源模式：OFF=硬件断电，NORMAL=正常点亮。 */

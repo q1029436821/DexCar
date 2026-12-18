@@ -239,6 +239,32 @@ class DexWindowControlParseTest {
     }
 
     @Test
+    fun `overlay Desk container with multiple visible freeform tasks picks top child`() {
+        val dump = """
+            Display #9 (activities from top to bottom):
+              * Task{a59321c #7775 name=Desk type=undefined U=0 visible=true visibleRequested=true mode=freeform translucent=true sz=2}
+                mCreatedByOrganizer=true
+                * Task{2918327 #7778 type=standard A=10386:com.ss.android.ugc.aweme U=0 rootTaskId=7775 visible=true visibleRequested=true mode=freeform translucent=false sz=1}
+                  mBounds=Rect(0, 0 - 1280, 664)
+                  topResumedActivity=ActivityRecord{55801921 u0 com.ss.android.ugc.aweme/.splash.SplashActivity t7778}
+                * Task{e580c28 #7777 type=standard A=10340:com.tencent.mm U=0 rootTaskId=7775 visible=true visibleRequested=true mode=freeform translucent=false sz=1}
+                  mBounds=Rect(29, 29 - 1165, 635)
+                  topResumedActivity=ActivityRecord{241870908 u0 com.tencent.mm/.ui.LauncherUI t7777}
+              * Task{3cb10b6 #7773 type=home U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}
+                * Task{170fff2 #7774 type=home I=com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher U=0 rootTaskId=7773 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}
+                  mBounds=Rect(0, 0 - 1280, 720)
+                  topResumedActivity=ActivityRecord{83329166 u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher t7774}
+        """.trimIndent()
+        val task = DexWindowControl.parseTopTaskFromActivities(dump, 9)
+        assertEquals(7778, task?.taskId)
+        assertEquals("com.ss.android.ugc.aweme", task?.packageName)
+        assertEquals("freeform", task?.mode)
+        assertEquals(1280, task?.right)
+        assertEquals(664, task?.bottom)
+        assertFalse(DexWindowControl.isLauncherHome(task))
+    }
+
+    @Test
     fun `package token does not match longer package prefix`() {
         val line = "* Task{abc #9 type=standard A=10340:com.ss.android.ugc.aweme.lite U=0 visible=true mode=freeform}"
         assertFalse(DexWindowControl.containsPackageToken(line, "com.ss.android.ugc.aweme"))
@@ -246,5 +272,34 @@ class DexWindowControlParseTest {
         val exact = "topResumedActivity=ActivityRecord{1 u0 com.tencent.mm/.ui.LauncherUI t7707}"
         assertTrue(DexWindowControl.containsPackageToken(exact, "com.tencent.mm"))
         assertFalse(DexWindowControl.containsPackageToken(exact, "com.tencent"))
+    }
+    @Test
+    fun `visible launcher before visible app still resolves foreground app`() {
+        val dump = """
+            Display #121 (activities from top to bottom):
+              * Task{a1 #10 type=home I=com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher U=0 visible=true mode=fullscreen}
+                mBounds=Rect(0, 0 - 1280, 720)
+                topResumedActivity=ActivityRecord{1 u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher t10}
+              * Task{b2 #11 type=standard A=10001:com.netease.cloudmusic U=0 visible=true mode=freeform}
+                mBounds=Rect(29, 29 - 1165, 635)
+                topResumedActivity=ActivityRecord{2 u0 com.netease.cloudmusic/.activity.MainActivity t11}
+        """.trimIndent()
+        val task = DexWindowControl.parseTopTaskFromActivities(dump, 121)
+        assertEquals("com.netease.cloudmusic", task?.packageName)
+        assertEquals(11, task?.taskId)
+    }
+
+    @Test
+    fun `visible recents overlay outranks visible app behind it`() {
+        val dump = """
+            Display #121 (activities from top to bottom):
+              * Task{c3 #20 type=home A=100:com.sec.android.app.launcher U=0 visible=true mode=fullscreen}
+                topResumedActivity=ActivityRecord{3 u0 com.sec.android.app.launcher/com.android.launcher3.RecentsActivity t20}
+              * Task{b2 #11 type=standard A=10001:com.netease.cloudmusic U=0 visible=true mode=freeform}
+                topResumedActivity=ActivityRecord{2 u0 com.netease.cloudmusic/.activity.MainActivity t11}
+        """.trimIndent()
+        val task = DexWindowControl.parseTopTaskFromActivities(dump, 121)
+        assertEquals(20, task?.taskId)
+        assertTrue(DexWindowControl.isRecentsTask(task))
     }
 }

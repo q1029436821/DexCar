@@ -53,7 +53,7 @@ class DexWallpaperCompositor private constructor(
     private var wallpaperProgram = 0
     private var dexTexture = 0
     private var wallpaperTexture = 0
-    private var wallpaperReady = false
+    @Volatile private var wallpaperReady = false
 
     private var surfaceTexture: SurfaceTexture? = null
     private var inputSurface: Surface? = null
@@ -74,10 +74,17 @@ class DexWallpaperCompositor private constructor(
     fun setWallpaper(bitmap: Bitmap?) {
         if (bitmap == null) {
             wallpaperReady = false
+            // 静止画面不会再来帧回调，必须主动重绘一次才能立刻撤掉旧壁纸。
+            handler.post { render() }
             return
         }
         val prepared = centerCrop(bitmap, width, height)
         handler.post {
+            // release() 之后 GL 上下文已销毁：跳过上传并回收位图，避免无上下文 GL 调用。
+            if (eglSurface == null) {
+                if (!prepared.isRecycled) prepared.recycle()
+                return@post
+            }
             uploadWallpaper(prepared)
             render()
         }

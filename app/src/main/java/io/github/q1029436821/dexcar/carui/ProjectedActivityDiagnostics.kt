@@ -52,13 +52,20 @@ internal object ProjectedActivityDiagnostics {
                     label.contains("Recents", ignoreCase = true)))
 
         /**
-         * DeX 通知/快捷设置/媒体面板：HoneySpace 的 Pot 覆盖窗口（owner 为 launcher，
-         * LayoutParams type=STATUS_BAR_PANEL，标题为 Pot 类名如 NotificationPanelPot）。
+         * DeX 通知/快捷设置/媒体面板：HoneySpace 的 Pot 覆盖窗口。
+         *
+         * 真机实测（One UI 8 / Android 16）：通知面板是 owner=launcher、ty=KEYGUARD_DIALOG 的
+         * 普通窗口，且被 R8 混淆成 m5.O / V4.c 这类短类名——类名随进程变化，不能靠标题匹配；
+         * 任务栏时钟弹出的日历/电池小弹层也是同一类窗口（帧位置不同，同样是混淆类名）。
+         * 部分版本/机型上是 ty=STATUS_BAR_PANEL、标题 NotificationPanelPot 等。
          * 任务栏本身是 NAVIGATION_BAR_PANEL，桌面 Activity 是 BASE_APPLICATION，不会命中。
+         * launcher 自己的 KEYGUARD_DIALOG 若不是组件名就是 Pot 面板，因此按 owner+type 兜底识别；
+         * 标题为组件名的窗口（如 launcher 的 Activity 窗口）仍排除在外。
          */
         val isDexPanel: Boolean
             get() = !isTaskSwitcher &&
                 (launcherOwned && (type == "STATUS_BAR_PANEL" ||
+                    (type == "KEYGUARD_DIALOG" && !component.matches(title)) ||
                     title.contains("PanelPot", ignoreCase = true) ||
                     title.contains("dexpanel", ignoreCase = true) ||
                     title.contains("dexpane", ignoreCase = true))) ||

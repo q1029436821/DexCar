@@ -17,6 +17,13 @@ interface ISpikeShell {
     /** 返回 "OK id=<n> flags=0x<hex>" 或 "ERR ..."。 */
     String createDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, int flags, String name, int refreshHz);
 
+    /**
+     * Create a system OVERLAY display (desktop-eligible on One UI 8) and mirror its frames into
+     * the given encoder surface via shell's static DisplayManager mirror API (same as scrcpy).
+     * Returns "OK id=<overlayDisplayId> flags=0x...".
+     */
+    String createOverlayMirrorDisplay(IBinder owner, in Surface surface, int width, int height, int dpi, String name, int refreshHz);
+
     String releaseDisplay();
 
     /** P2：只释放指定 display（D1 首页与 D2 地图同时存在时用）。 */

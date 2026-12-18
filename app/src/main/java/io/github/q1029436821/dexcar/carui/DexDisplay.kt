@@ -22,7 +22,6 @@ internal object DexDisplay {
     // 所以现在不再写 policy_control，只负责把旧版本残留的那条删掉。
     private const val LEGACY_POLICY_MARK = "immersive.full=apps"
 
-
     private val GLOBAL_KEYS = listOf(
         "force_desktop_mode_on_external_displays",
         "enable_freeform_support",
@@ -34,48 +33,100 @@ internal object DexDisplay {
     /** 本次会话实际修改过的 Global 键。 */
     @Volatile private var appliedKeys: List<String> = emptyList()
     @Volatile private var pendingKeys: Set<String> = emptySet()
+    @Volatile private var journalUsable: Boolean = true
     @Volatile private var activeDisplayId: Int = 0
     @Volatile private var compatPrepared: Boolean = false
+    /** 是否已在建屏前写入桌面模式 Global 开关。 */
+    @Volatile private var globalSettingsPrepared: Boolean = false
+
+    /**
+     * 在建屏前先写入 DeX 桌面模式 Global 开关。
+     * One UI 8 只有在 VirtualDisplay 创建时 force_desktop_mode_on_external_displays 已为 1，
+     * 才会把该虚拟屏当作外接显示器并自动拉起 DeX 桌面；若建屏后再写，屏幕不会进入桌面模式。
+     * 仍走 DexSettingsJournal 记录原值，会话结束由 restore() 还原。
+     */
+    suspend fun prepareGlobalSettings(): String = withContext(Dispatchers.IO) {
+        if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX Global 开关"
+        val out = StringBuilder()
+        journalUsable = true
+        pendingKeys = emptySet()
+        if (sessionEntries.isEmpty()) {
+            // 0) 旧记录处理结果：有未解决记录的键一律不碰，否则新记录会把“已改过的值”当原值。
+            // 有些入口（如诊断页）不会像正式会话那样先调用 restoreStale，这里补一次，
+            // 避免旧记录永久挡住后续会话的系统设置准备。
+            runCatching { DexSettingsJournal.restoreStale() }
+                .onFailure { DexCarRepo.log("DEX: 旧恢复记录预清理异常 ${it.message}") }
+            val pending = DexSettingsJournal.unresolvedKeys()
+            if (pending == null) {
+                journalUsable = false
+                pendingKeys = emptySet()
+                DexCarRepo.log("DEX: 恢复日志读取失败，本次不修改 Global 开关，继续启动 DeX 桌面")
+            } else {
+                pendingKeys = pending
+                val blocked = GLOBAL_KEYS.filter { "global|$it" in pending }
+                val targets = GLOBAL_KEYS.filterNot { it in blocked }
+                if (blocked.isNotEmpty()) {
+                    DexCarRepo.log("DEX: 这些开关还有未解决恢复记录，本次不改：$blocked")
+                }
+                if (targets.isEmpty()) {
+                    // 设置开关只是提高兼容性的增强项，不能让一条历史残留把整个 DeX 桌面
+                    // 卡在准备阶段（此前这里提前 return，导致副屏已创建却没有桌面）。
+                    DexCarRepo.log("DEX: Global 开关都有未解决恢复记录，跳过写入并继续启动 DeX 桌面")
+                } else {
+                    // 1) 原值全部读到；2) 全部写进恢复日志；3) 两步都成功才允许改系统设置。
+                    val originals = HashMap<String, String?>()
+                    var failure: String? = null
+                    for (key in targets) {
+                        when (val r = DexSettingsJournal.read("global", key)) {
+                            is DexSettingsJournal.ReadResult.Ok -> originals[key] = r.value
+                            is DexSettingsJournal.ReadResult.Fail -> {
+                                failure = "读取 $key 失败（${r.reason}）"
+                                break
+                            }
+                        }
+                    }
+                    if (failure == null) {
+                        val fresh = mutableListOf<DexJournalCodec.Entry>()
+                        for (key in targets) {
+                            val id = DexSettingsJournal.record("global", key, originals[key], "1")
+                            if (id == null) {
+                                // 预写失败：把刚写的几条按 ID 撤掉，本次一条设置都不改。
+                                DexSettingsJournal.completeIds(fresh.map { it.id })
+                                failure = "DeX 恢复日志写入失败"
+                                break
+                            }
+                            fresh += DexJournalCodec.Entry(id, "global", key, originals[key], "1")
+                        }
+                        if (failure == null) {
+                            sessionEntries = fresh
+                            appliedKeys = targets
+                        }
+                    }
+                    if (failure != null) {
+                        DexCarRepo.log("DEX: $failure，跳过 Global 写入并继续启动 DeX 桌面")
+                    }
+                }
+            }
+        }
+        for (key in appliedKeys) {
+            out.append(run("settings put global $key 1"))
+        }
+        globalSettingsPrepared = true
+        val check = runCatching {
+            ShizukuTools.exec("settings get global force_desktop_mode_on_external_displays", 3_000)
+        }.getOrNull()
+        DexCarRepo.log(
+            "DEX: 预写 Global 开关 keys=$appliedKeys force=${check?.out?.trim()} " +
+                "out=${out.toString().replace('\n', ' ').take(320)}",
+        )
+        out.toString()
+    }
 
     suspend fun prepare(displayId: Int): String = withContext(Dispatchers.IO) {
         if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX 副屏"
         activeDisplayId = displayId
         val out = StringBuilder()
-        if (sessionEntries.isEmpty()) {
-            // 0) 旧记录处理结果：有未解决记录的键一律不碰，否则新记录会把“已改过的值”当原值。
-            val pending = DexSettingsJournal.unresolvedKeys()
-                ?: return@withContext "恢复日志读取失败，未修改系统设置"
-            pendingKeys = pending
-            val blocked = GLOBAL_KEYS.filter { "global|$it" in pending }
-            val targets = GLOBAL_KEYS.filterNot { it in blocked }
-            if (blocked.isNotEmpty()) {
-                DexCarRepo.log("DEX: 这些开关还有未解决恢复记录，本次不改：$blocked")
-            }
-            if (targets.isEmpty()) return@withContext "Global 开关都有未解决恢复记录，本次不修改"
-
-            // 1) 原值全部读到；2) 全部写进恢复日志；3) 两步都成功才允许改系统设置。
-            val originals = HashMap<String, String?>()
-            for (key in targets) {
-                when (val r = DexSettingsJournal.read("global", key)) {
-                    is DexSettingsJournal.ReadResult.Ok -> originals[key] = r.value
-                    is DexSettingsJournal.ReadResult.Fail ->
-                        return@withContext "读取 $key 失败（${r.reason}），未修改系统设置"
-                }
-            }
-            val fresh = mutableListOf<DexJournalCodec.Entry>()
-            for (key in targets) {
-                val id = DexSettingsJournal.record("global", key, originals[key], "1")
-                if (id == null) {
-                    // 预写失败：把刚写的几条按 ID 撤掉，本次一条设置都不改。
-                    DexSettingsJournal.completeIds(fresh.map { it.id })
-                    DexCarRepo.log("DEX: 恢复日志写入失败，放弃修改系统设置")
-                    return@withContext "DeX 恢复日志写入失败，未修改系统设置"
-                }
-                fresh += DexJournalCodec.Entry(id, "global", key, originals[key], "1")
-            }
-            sessionEntries = fresh
-            appliedKeys = targets
-        }
+        if (!globalSettingsPrepared) out.append(prepareGlobalSettings())
 
         // 百度地图等应用在进入竖屏导航页时会以 size compat 居中缩成一条；
         // ignore-orientation-request 对声明 resizeableActivity=false 的进程无效，
@@ -115,7 +166,9 @@ internal object DexDisplay {
         // 任务栏常驻：不再用 immersive 覆盖系统 bar，让应用按 DexTaskbarWindow 提供的
         // inset 自己让出底部高度（全屏应用也不会被挡住）。只摘掉旧版本写进去的那一项，
         // 不整键删除——policy_control 里可能还有用户自己的其它策略。
-        if ("global|policy_control" in pendingKeys) {
+        if (!journalUsable) {
+            DexCarRepo.log("DEX: 恢复日志不可用，跳过 policy_control 清理")
+        } else if ("global|policy_control" in pendingKeys) {
             // 上次清理没恢复干净时，再建一条同键记录会把“已经被改过的值”当原值。
             DexCarRepo.log("DEX: policy_control 存在未解决记录，跳过旧策略清理")
         } else when (val policyRead = DexSettingsJournal.read("global", "policy_control")) {
@@ -218,6 +271,9 @@ internal object DexDisplay {
     suspend fun restore() = withContext(NonCancellable + Dispatchers.IO) {
         activeDisplayId = 0
         compatPrepared = false
+        globalSettingsPrepared = false
+        journalUsable = true
+        pendingKeys = emptySet()
         try {
             DexCompat.restore()
         } catch (e: CancellationException) {

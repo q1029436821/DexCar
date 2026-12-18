@@ -18,7 +18,7 @@ internal object DexWindowControl {
      * Task 头、顶层 Activity 与 taskBounds 行（输出仅几 KB），兼作轻量轮询。
      */
     internal const val TASK_DUMP_COMMAND =
-        "timeout 2 dumpsys activity activities | grep -E '^Display #|\\* Task\\{|topResumedActivity=|mResumedActivity:|^ *mBounds=Rect|taskBounds=Rect|^ActivityTaskSupervisor state:'"
+        "timeout 2 dumpsys activity activities | grep -E '^Display #|\\* Task\\{|topResumedActivity=|mResumedActivity:|^ *mBounds=Rect|taskBounds=Rect|^ *CurrentConfiguration=\\{|^ActivityTaskSupervisor state:'"
 
     internal const val WINDOW_LIST_COMMAND =
         "timeout 2 dumpsys window windows | grep -E 'Window #|mDisplayId=|isVisible=|mOwnerUid=|ty='"
@@ -78,6 +78,8 @@ internal object DexWindowControl {
         val activity: String? = null,
         /** 任务窗口模式（fullscreen / freeform / multi-window）；fullscreen 由系统任务栏 inset 处理，不能 task resize。 */
         val mode: String? = null,
+        /** 任务内 Activity 当前生效的配置密度（dpi），来自 dumpsys 的 CurrentConfiguration。 */
+        val densityDpi: Int? = null,
     )
 
     private val stackTaskPattern = Regex(
@@ -122,6 +124,9 @@ internal object DexWindowControl {
     private val dumpTaskMBounds = Regex(
         """^\s*mBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)""",
     )
+    private val dumpTaskDensity = Regex(
+        """CurrentConfiguration=\{.*?(\d+)dpi\b""",
+    )
 
     /**
      * 解析 `dumpsys activity activities`（经 [TASK_DUMP_COMMAND] 过滤后的精简输出）。
@@ -139,20 +144,36 @@ internal object DexWindowControl {
             var right: Int = 0
             var bottom: Int = 0
             var hasMBounds: Boolean = false
-            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode)
+            var densityDpi: Int? = null
+            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi)
         }
 
         var display = -1
         var current: Builder? = null
-        var visibleResult: DeckTask? = null
+        var visibleRecents: DeckTask? = null
+        var visibleApp: DeckTask? = null
+        var visibleLauncher: DeckTask? = null
         var fallback: DeckTask? = null
         fun flush() {
             val b = current ?: return
             current = null
             if (b.packageName.isEmpty()) return
             val task = b.build()
-            if (b.visible && visibleResult == null) visibleResult = task
             if (fallback == null) fallback = task
+            if (!b.visible) return
+            // 部分布局（旧虚拟屏/多窗口）会把 launcher Home 任务排在可见应用任务前面，
+            // 只取“第一个 visible”会把前台音乐/视频误判成桌面：导致触摸走桌面鼠标模式、
+            // 通知栏媒体键被当成鼠标点击（暂停变切歌）、fitTask/关闭前台全部失效。
+            // 优先级：可见 Recents（覆盖层）> 可见普通应用 > 可见 launcher Home。
+            if (task.packageName == LAUNCHER_PACKAGE) {
+                if (isRecentsTask(task)) {
+                    if (visibleRecents == null) visibleRecents = task
+                } else if (visibleLauncher == null) {
+                    visibleLauncher = task
+                }
+            } else if (visibleApp == null) {
+                visibleApp = task
+            }
         }
         for (raw in out.lineSequence()) {
             if (raw.trim() == "ActivityTaskSupervisor state:") break
@@ -177,6 +198,9 @@ internal object DexWindowControl {
                 continue
             }
             val builder = current ?: continue
+            if (builder.densityDpi == null) {
+                dumpTaskDensity.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { builder.densityDpi = it }
+            }
             dumpResumedActivity.find(raw)?.let { match ->
                 builder.packageName = match.groupValues[1]
                 builder.activity = match.groupValues[2]
@@ -198,7 +222,7 @@ internal object DexWindowControl {
             }
         }
         flush()
-        return visibleResult ?: fallback
+        return visibleRecents ?: visibleApp ?: visibleLauncher ?: fallback
     }
 
     /** 用过滤后的 `dumpsys activity activities` 轻量读取副屏最上层任务，含 taskId 和真实 bounds。 */
@@ -242,6 +266,111 @@ internal object DexWindowControl {
     internal fun parseTopPackage(out: String, displayId: Int): String? =
         parseTopTask(out, displayId)?.packageName
 
+    /** 副屏当前生效的密度（dpi）：优先 `wm density -d`，异常值回退到按分辨率推算的设计密度。 */
+    suspend fun displayDensity(displayId: Int, screenW: Int, screenH: Int): Int {
+        val out = runCatching { ShizukuTools.exec("wm density -d $displayId", 4_000).out }.getOrDefault("")
+        val reported = Regex("""Override density:\s*(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""Physical density:\s*(\d+)""").find(out)?.groupValues?.get(1)?.toIntOrNull()
+        val expected = DexDisplayDensity.forDisplay(screenW, screenH)
+        return reported?.takeIf { it in (expected * 0.6f).toInt()..(expected * 1.5f).toInt() } ?: expected
+    }
+
+    /**
+     * 任务密度是否与副屏明显失配（纯逻辑，可 JVM 单测）。
+     * 应用任务从手机主屏（600dpi）被系统迁到车机副屏（170dpi）时，部分应用（微信等）
+     * 不重建 Activity，沿用旧密度布局，表现为字体/控件被放大、聊天列表看不到。
+     */
+    internal fun isStaleTaskDensity(taskDpi: Int?, displayDpi: Int): Boolean {
+        if (taskDpi == null || taskDpi <= 0 || displayDpi <= 0) return false
+        val diff = kotlin.math.abs(taskDpi - displayDpi)
+        return diff > displayDpi * 0.35
+    }
+
+    private val staleDisplayPattern = Regex("""^Display #(\d+)""")
+    private val staleTaskPattern = Regex("""^\s*\*\s*Task\{""")
+    private val staleAppPkgPattern = Regex("""\* Task\{[^}]*\bA=\d+:([A-Za-z0-9_.]+)""")
+    private val staleIntentPkgPattern = Regex("""\* Task\{[^}]*\bI=([A-Za-z0-9_.]+)/""")
+    private val staleDensityPattern = Regex("""CurrentConfiguration=\{.*?(\d+)dpi\b""")
+
+    /**
+     * 从过滤后的 `dumpsys activity activities` 中找出仍停留在 overlay 屏、但当前配置密度与
+     * 该 overlay 屏明显不符（沿用手机主屏 600dpi 等）的应用包。这类任务在 overlay 屏移除时
+     * 会被系统搬回手机主屏且不重建布局（微信只剩标题栏/底栏或横屏放大）。
+     * 排除桌面 launcher、自身与系统 UI；overlayDpiById 为 overlay displayId -> dpi。
+     */
+    internal fun staleOverlayTaskPackages(
+        dump: String,
+        overlayDpiById: Map<Int, Int>,
+        excludePackages: Set<String> = emptySet(),
+    ): Set<String> {
+        if (overlayDpiById.isEmpty() || dump.isBlank()) return emptySet()
+        var display = -1
+        var currentPkg: String? = null
+        var currentDensity: Int? = null
+        val targets = LinkedHashSet<String>()
+        fun flush() {
+            val pkg = currentPkg
+            val dpi = currentDensity
+            val overlayDpi = overlayDpiById[display] ?: 0
+            if (!pkg.isNullOrBlank() && dpi != null && overlayDpi > 0 &&
+                isStaleTaskDensity(dpi, overlayDpi) &&
+                pkg != LAUNCHER_PACKAGE && pkg !in excludePackages &&
+                pkg != "android" && !pkg.startsWith("com.android.systemui")
+            ) {
+                targets += pkg
+            }
+            currentPkg = null
+            currentDensity = null
+        }
+        for (line in dump.lineSequence()) {
+            val header = staleDisplayPattern.find(line)
+            if (header != null) {
+                flush()
+                display = header.groupValues[1].toIntOrNull() ?: -1
+                continue
+            }
+            if (staleTaskPattern.find(line) != null) {
+                flush()
+                if (display in overlayDpiById) {
+                    currentPkg = staleAppPkgPattern.find(line)?.groupValues?.get(1)
+                        ?: staleIntentPkgPattern.find(line)?.groupValues?.get(1)
+                }
+                continue
+            }
+            if (display !in overlayDpiById || currentPkg == null || currentDensity != null) continue
+            staleDensityPattern.find(line)?.groupValues?.get(1)?.toIntOrNull()?.let { currentDensity = it }
+        }
+        flush()
+        return targets
+    }
+
+    /**
+     * 在指定副屏上“全新”启动该包：先 force-stop 清掉从其它显示迁来的旧任务（会保留旧密度
+     * 配置），再在目标副屏冷启动，让它按副屏密度重新建立窗口布局与渲染。
+     */
+    suspend fun relaunchFreshOnDisplay(displayId: Int, packageName: String): String {
+        if (packageName.isBlank() || packageName == LAUNCHER_PACKAGE) return "skip $packageName"
+        runCatching { ShizukuTools.exec("am force-stop $packageName", 6_000) }
+        kotlinx.coroutines.delay(300)
+        val resolve = runCatching {
+            ShizukuTools.exec(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $packageName",
+                4_000,
+            ).out
+        }.getOrDefault("")
+        val comp = resolve.lineSequence().map { it.trim() }
+            .lastOrNull { it.contains('/') && !it.contains(' ') && it.startsWith(packageName) }
+        val cmd = if (comp != null) {
+            "am start --display $displayId --user 0 -n $comp"
+        } else {
+            "am start --display $displayId --user 0 -a android.intent.action.MAIN " +
+                "-c android.intent.category.LAUNCHER -p $packageName"
+        }
+        val result = runCatching { ShizukuTools.exec(cmd, 8_000) }.getOrNull()
+        return "relaunch pkg=$packageName display=$displayId comp=${comp ?: "?"} exit=${result?.code} " +
+            "out=${result?.out?.trim()?.take(80)}"
+    }
+
     /** 屏幕宽高 + 任务栏高度，进会话时取一次即可（DPI/分辨率固定）。 */
     suspend fun geometry(context: Context, displayId: Int): Triple<Int, Int, Int>? {
         val (w, h) = displaySize(displayId) ?: return null
@@ -266,13 +395,33 @@ internal object DexWindowControl {
         if (task.mode != "freeform" && task.mode != "multi-window") return null
         val targetH = (h - bar).coerceAtLeast(h / 2)
         if (task.right >= w - 8 && kotlin.math.abs(task.bottom - targetH) <= 8) return null
+        if (!shouldGrowTask(task.right, task.bottom, h, allowGrow, DexCompat.hasOrientationOverride(task.packageName))) return null
         val maximized = task.bottom >= h - 6
-        if (!maximized && !allowGrow) return null
         val out = runCatching {
             ShizukuTools.exec("am task resize ${task.taskId} 0 0 $w $targetH", 4_000).out
         }.getOrNull()
         val tag = if (maximized) "最大化收敛" else "铺满调整"
         return "$tag task=${task.taskId} from=[${task.right}x${task.bottom}] target=[${w}x$targetH] bar=$bar out=${out?.take(30)}"
+    }
+
+    /**
+     * 是否允许把任务自动拉成满屏宽（纯逻辑，可 JVM 单测）。
+     * - 已被用户最大化（bottom 接近整屏高）：始终收敛到任务栏之上；
+     * - 新开窗（allowGrow）且横屏自然边界（宽>=高）：铺满；
+     * - 竖屏自然边界的应用：仅当会话已为它启用横屏方向覆盖（orientationOverride，见 DexCompat
+     *   的 OVERRIDE_ANY_ORIENTATION 组合）才铺满——此时全宽后应用会按横屏平板布局重排，
+     *   微信/抖音均为完整横屏界面；没有方向覆盖的竖屏应用保持系统默认竖窗，避免中央竖条黑边。
+     */
+    internal fun shouldGrowTask(
+        right: Int,
+        bottom: Int,
+        screenH: Int,
+        allowGrow: Boolean,
+        orientationOverride: Boolean = false,
+    ): Boolean {
+        val maximized = bottom >= screenH - 6
+        val portraitNatural = bottom > right
+        return maximized || (allowGrow && (!portraitNatural || orientationOverride))
     }
 
     /**
