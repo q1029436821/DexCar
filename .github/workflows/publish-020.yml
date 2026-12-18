@@ -1,4 +1,5 @@
 name: Publish DexCar 0.3.0.20
+# one-time publish trigger
 
 on:
   push:
