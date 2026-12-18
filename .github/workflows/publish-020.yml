@@ -1,5 +1,5 @@
 name: Publish DexCar 0.3.0.20
-# one-time publish trigger
+# one-time publish trigger (rev2: do not touch workflow files in the bot commit)
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
           unzip -q /tmp/dexcar-src.zip -d /tmp/dexcar-src
           rsync -a --delete \
             --exclude '.git/' \
-            --exclude '.github/workflows/publish-020.yml' \
+            --exclude '.github/workflows/' \
             --exclude '.github/release-notes-020.md' \
             /tmp/dexcar-src/ ./
 
