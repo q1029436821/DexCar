@@ -46,8 +46,9 @@ internal object DexScreen {
         }
 
         val originals = HashMap<String, String>()
+        val read = DexSettingsJournal.readAll("system", KEYS)
         for (key in KEYS) {
-            when (val r = DexSettingsJournal.read("system", key)) {
+            when (val r = read[key] ?: DexSettingsJournal.ReadResult.Fail("缺少输出")) {
                 is DexSettingsJournal.ReadResult.Ok -> {
                     val v = r.value
                     if (v == null) {
@@ -77,9 +78,10 @@ internal object DexScreen {
         sessionEntries = fresh
 
         // 先关自动亮度，再把亮度压到 0；屏幕仍是 ON，SurfaceFlinger 不会停合成。
-        exec("settings put system screen_brightness_mode 0")
-        exec("settings put system screen_brightness 0")
-        exec("settings put system screen_off_timeout 2147483647")
+        // 三条 settings put 合成一次 shell，少两次进程拉起。
+        exec(
+            KEYS.joinToString("; ") { "settings put system $it ${APPLIED.getValue(it)}" },
+        )
         DexCarRepo.log("$TAG: 熄屏保活开启 $originals ids=${fresh.map { it.id }}")
     }
 

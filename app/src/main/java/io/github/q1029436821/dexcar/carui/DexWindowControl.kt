@@ -371,10 +371,14 @@ internal object DexWindowControl {
             "out=${result?.out?.trim()?.take(80)}"
     }
 
-    /** 屏幕宽高 + 任务栏高度，进会话时取一次即可（DPI/分辨率固定）。 */
-    suspend fun geometry(context: Context, displayId: Int): Triple<Int, Int, Int>? {
+    /**
+     * 屏幕宽高 + 任务栏高度，进会话时取一次即可（DPI/分辨率固定）。
+     * [knownTaskbar] > 0 时直接复用会话启动时实测的任务栏高度，省掉一次完整的
+     * `wm size` + `wm density` + `dumpsys window windows`；<= 0 时现场测量。
+     */
+    suspend fun geometry(context: Context, displayId: Int, knownTaskbar: Int = 0): Triple<Int, Int, Int>? {
         val (w, h) = displaySize(displayId) ?: return null
-        val bar = taskbarHeight(context, displayId)
+        val bar = if (knownTaskbar > 0) knownTaskbar else taskbarHeight(context, displayId)
         if (bar <= 0 || h <= bar * 2) return null
         return Triple(w, h, bar)
     }
@@ -448,8 +452,14 @@ internal object DexWindowControl {
         // 任务栏高度按设计不会超过屏幕高度的 12%（720p 63px、1080p 94px）。
         val maxEstimate = (screenH * 0.12f).toInt().coerceAtLeast(48)
         val estimate = rawEstimate.coerceIn(40, maxEstimate)
+        // 只回传解析需要的行（窗口头 / displayId / frame / taskbar 关键字），把 ~200KB 的全量
+        // dumpsys 输出缩到几 KB：Shizuku 管道传输与字符串解析都更快，解析规则完全不变。
         val dump = runCatching {
-            ShizukuTools.exec("dumpsys window windows", 8_000).out
+            ShizukuTools.exec(
+                "dumpsys window windows | grep -iE " +
+                    "'Window #|mDisplayId=|mFrame=\\[|frame=\\[|taskbar|task_bar'",
+                8_000,
+            ).out
         }.getOrDefault("")
         if (dump.isBlank()) return 56
         // 三星 DeX 原生任务栏窗口实测为 fillx56（56px）；找不到时也按 56px 兜底，

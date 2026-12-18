@@ -5,6 +5,8 @@ import io.github.q1029436821.dexcar.session.DexCarRepo
 import io.github.q1029436821.dexcar.shizuku.ExecResult
 import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -121,7 +123,12 @@ internal object DexCompat {
         val changeId: Int = FORCE_RESIZE_APP_ID,
     )
 
-    private data class CompatTarget(val changeId: Int, val packageName: String)
+    internal data class CompatTarget(val changeId: Int, val packageName: String)
+
+    internal class CompatBatchResult(
+        val ok: Set<CompatTarget>,
+        val errors: Map<CompatTarget, String>,
+    )
 
     @Volatile private var appCtx: Context? = null
     /** 本次会话已确认启用横屏方向覆盖的包（fitTask 用：这些包全宽后会按横屏重新布局）。 */
@@ -302,25 +309,52 @@ internal object DexCompat {
 
     private val safePackage = Regex("""[A-Za-z0-9_.]+""")
 
+    /** 批量 `am compat` 的并发度：每块这么多 `am` 并发跑完再 wait 下一块。 */
+    private const val COMPAT_BATCH_PARALLELISM = 8
+
     /**
-     * 一次 shell 批量执行多个 `am compat <action> <changeId> <pkg>`，避免逐个拉起 `am`
-     * 把启动/退出拖慢；返回确认成功的 (changeId, package) 集合；超时/无法解析的视为失败，
-     * 由调用方保留恢复记录兜底。
+     * 生成批量 `am compat` 脚本：按 [parallelism] 分块并发执行（每块 wait 再下一块），
+     * 每个任务把退出码/错误写到 /data/local/tmp 下的临时文件，全部完成后再按顺序输出
+     * @@T:/@@RC:/@@E: 标记 —— 解析结果与逐条串行执行完全一致，但把 108 次 `am` 拉起的
+     * 串行启动耗时（真机实测约 7s）压到 1s 左右。所有路径都用 `$$` 隔离，结束后清理临时目录。
      */
-    private suspend fun runCompatBatch(action: String, targets: List<CompatTarget>): Set<CompatTarget> {
-        val valid = targets.filter { safePackage.matches(it.packageName) && it.changeId in COMPAT_CHANGE_IDS }
-        if (valid.isEmpty()) return emptySet()
-        val script = buildString {
-            for (t in valid) {
-                append("echo @@T:").append(t.changeId).append(':').append(t.packageName).append('\n')
-                append("am compat ").append(action).append(' ').append(t.changeId)
-                    .append(' ').append(t.packageName).append(" 2>&1\n")
-                append("echo @@RC:$?\n")
+    internal fun buildCompatBatchScript(
+        action: String,
+        targets: List<CompatTarget>,
+        parallelism: Int = COMPAT_BATCH_PARALLELISM,
+    ): String {
+        if (targets.isEmpty()) return ""
+        val width = parallelism.coerceAtLeast(1)
+        return buildString {
+            append("D=/data/local/tmp/dexcar-compat-\$\$\n")
+            append("mkdir -p \"\$D\" || exit 1\n")
+            var i = 0
+            while (i < targets.size) {
+                val end = minOf(i + width, targets.size)
+                for (j in i until end) {
+                    val t = targets[j]
+                    append("( am compat ").append(action).append(' ').append(t.changeId).append(' ')
+                        .append(t.packageName)
+                        .append(" >/dev/null 2>\"\$D/").append(j).append(".err\"; echo \$? > \"\$D/")
+                        .append(j).append(".rc\" ) &\n")
+                }
+                append("wait\n")
+                i = end
             }
+            for ((j, t) in targets.withIndex()) {
+                append("echo @@T:").append(t.changeId).append(':').append(t.packageName).append('\n')
+                append("echo @@RC:\$(cat \"\$D/").append(j).append(".rc\" 2>/dev/null || echo 99)\n")
+                append("echo @@E:").append(j).append(":\$(head -c 160 \"\$D/").append(j)
+                    .append(".err\" 2>/dev/null | tr '\\n' ' ')\n")
+            }
+            append("rm -rf \"\$D\"\n")
         }
-        val timeout = (12_000L + valid.size * 1_000L).coerceAtMost(90_000L)
-        val r = execOrNull(script, timeout) ?: return emptySet()
+    }
+
+    /** 解析批量脚本输出的 @@T:/@@RC:/@@E: 标记；exit=0 的目标记为成功，其余带各自错误信息。 */
+    internal fun parseCompatBatchResult(valid: List<CompatTarget>, out: String): CompatBatchResult {
         val ok = HashSet<CompatTarget>(valid.size)
+        val errByIndex = HashMap<Int, String>()
         var current: CompatTarget? = null
         var rc: Int? = null
         fun settle() {
@@ -329,7 +363,7 @@ internal object DexCompat {
             current = null
             rc = null
         }
-        for (raw in r.out.lineSequence()) {
+        for (raw in out.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("@@T:")) {
                 settle()
@@ -343,18 +377,46 @@ internal object DexCompat {
             } else if (line.startsWith("@@RC:")) {
                 rc = line.removePrefix("@@RC:").toIntOrNull()
                 settle()
+            } else if (line.startsWith("@@E:")) {
+                val body = line.removePrefix("@@E:")
+                val sep = body.indexOf(':')
+                if (sep > 0) {
+                    val idx = body.substring(0, sep).toIntOrNull()
+                    val msg = body.substring(sep + 1).trim()
+                    if (idx != null && msg.isNotEmpty()) errByIndex[idx] = msg
+                }
             }
         }
         settle()
+        val errors = HashMap<CompatTarget, String>()
+        for ((j, t) in valid.withIndex()) {
+            if (t !in ok) errByIndex[j]?.let { errors[t] = it }
+        }
+        return CompatBatchResult(ok, errors)
+    }
+
+    /**
+     * 一次 shell 批量执行多个 `am compat <action> <changeId> <pkg>`（块内并发，见
+     * [buildCompatBatchScript]）；返回确认成功的 (changeId, package) 集合；超时/无法解析的视为失败，
+     * 由调用方保留恢复记录兜底。
+     */
+    private suspend fun runCompatBatch(action: String, targets: List<CompatTarget>): Set<CompatTarget> {
+        val valid = targets.filter { safePackage.matches(it.packageName) && it.changeId in COMPAT_CHANGE_IDS }
+        if (valid.isEmpty()) return emptySet()
+        val script = buildCompatBatchScript(action, valid)
+        val timeout = (12_000L + valid.size * 1_000L).coerceAtMost(90_000L)
+        val r = execOrNull(script, timeout) ?: return emptySet()
+        val parsed = parseCompatBatchResult(valid, r.out)
         for (t in valid) {
-            if (t !in ok) {
+            if (t !in parsed.ok) {
+                val detail = parsed.errors[t]?.take(120) ?: r.err.take(120)
                 DexCarRepo.log(
                     "$TAG: am compat $action ${t.changeId} ${t.packageName} 失败或未确认 exit=${r.code} " +
-                        "err=${r.err.take(120)}",
+                        "err=$detail",
                 )
             }
         }
-        return ok
+        return parsed.ok
     }
 
     /**
@@ -371,13 +433,17 @@ internal object DexCompat {
         val stale = restoreJournal("启动前清理残留")
         if (stale.isNotBlank()) out.append("$TAG: $stale\n")
 
-        val initialDump = readDump()
+        // dumpsys platform_compat 与 pm list packages 互不依赖，并发跑省一次 shell 往返。
+        val (initialDump, installedSet) = coroutineScope {
+            val dumpJob = async { readDump() }
+            val installedJob = async { installedPackages() }
+            dumpJob.await() to installedJob.await()
+        }
         if (initialDump == null) {
             DexCarRepo.log("$TAG: 读取 platform_compat 失败，跳过兼容性覆盖")
             out.append("$TAG: platform_compat 读取失败，跳过\n")
             return out.toString()
         }
-        val installedSet = installedPackages()
         if (installedSet == null) {
             DexCarRepo.log("$TAG: 读取已安装应用列表失败，跳过兼容性覆盖")
             out.append("$TAG: 已安装应用列表读取失败，跳过\n")

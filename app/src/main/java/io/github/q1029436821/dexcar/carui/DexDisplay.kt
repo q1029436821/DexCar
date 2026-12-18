@@ -76,8 +76,9 @@ internal object DexDisplay {
                     // 1) 原值全部读到；2) 全部写进恢复日志；3) 两步都成功才允许改系统设置。
                     val originals = HashMap<String, String?>()
                     var failure: String? = null
+                    val read = DexSettingsJournal.readAll("global", targets)
                     for (key in targets) {
-                        when (val r = DexSettingsJournal.read("global", key)) {
+                        when (val r = read[key] ?: DexSettingsJournal.ReadResult.Fail("缺少输出")) {
                             is DexSettingsJournal.ReadResult.Ok -> originals[key] = r.value
                             is DexSettingsJournal.ReadResult.Fail -> {
                                 failure = "读取 $key 失败（${r.reason}）"
@@ -108,8 +109,8 @@ internal object DexDisplay {
                 }
             }
         }
-        for (key in appliedKeys) {
-            out.append(run("settings put global $key 1"))
+        if (appliedKeys.isNotEmpty()) {
+            out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
         }
         globalSettingsPrepared = true
         val check = runCatching {
@@ -148,20 +149,20 @@ internal object DexDisplay {
 
         // 先压制应用自己的方向请求，否则抖音/地图/银行等会按手机竖屏布局，
         // 在 1280x720 车机屏上只占中间一条。这个开关是 per-display 的，
-        // 必须在拿到 displayId 后、应用启动前设置。
-        out.append(run("wm set-ignore-orientation-request -d $displayId true"))
-        val orientation = runCatching {
-            ShizukuTools.exec("wm get-ignore-orientation-request -d $displayId", 3_000)
-        }.getOrNull()
+        // 必须在拿到 displayId 后、应用启动前设置。set + get 合并成一次 shell。
+        val orientationCommand = "wm set-ignore-orientation-request -d $displayId true || echo SET_FAILED; " +
+            "wm get-ignore-orientation-request -d $displayId"
+        val orientation = runCatching { ShizukuTools.exec(orientationCommand, 6_000) }.getOrNull()
+        out.append("$orientationCommand => exit=${orientation?.code} out=${orientation?.out?.take(100)}\n")
         DexCarRepo.log(
             "DEX: orientation display=$displayId exit=${orientation?.code} " +
                 "out=${orientation?.out?.take(100)} err=${orientation?.err?.take(100)}",
         )
 
         // 这三项是三星 DeX 在副屏上进入桌面模式的开关；不同 One UI 版本可能只认其中一项。
-        // 先写 global，再用 wm 把新 display 标记成 windowing mode 5（DeX）。
-        for (key in appliedKeys) {
-            out.append(run("settings put global $key 1"))
+        // 先写 global，再用 wm 把新 display 标记成 windowing mode 5（DeX）。三项一次 shell 写完。
+        if (appliedKeys.isNotEmpty()) {
+            out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
         }
         // 任务栏常驻：不再用 immersive 覆盖系统 bar，让应用按 DexTaskbarWindow 提供的
         // inset 自己让出底部高度（全屏应用也不会被挡住）。只摘掉旧版本写进去的那一项，
@@ -198,11 +199,14 @@ internal object DexDisplay {
                 }
             }
         }
-        out.append(run("wm set-display-windowing-mode -d $displayId 5"))
         // One UI 8 会把外接屏强行改成 3120x1440 之类的桌面分辨率，720P 车机
-        // 上桌面会只占左上角。这里把显示尺寸恢复成物理分辨率，启动桌面后再
-        // 补一次，部分固件会在 DeX 启动后再次改写。
-        out.append(run("wm size reset -d $displayId"))
+        // 上桌面会只占左上角。先标记 windowing mode 5 再立刻把显示尺寸恢复成物理分辨率
+        // （两条 wm 合并成一次 shell），启动桌面后再补一次，部分固件会在 DeX 启动后再次改写。
+        out.append(
+            run(
+                "wm set-display-windowing-mode -d $displayId 5; wm size reset -d $displayId",
+            ),
+        )
         delay(300)
         // 只用三星原生 DeX 桌面。
         out.append(launchSamsungDesktop(displayId))
@@ -211,9 +215,10 @@ internal object DexDisplay {
         out.append(run("wm size reset -d $displayId"))
         delay(350)
         // 有些固件必须等 DeX 服务启动后才接受 SECONDARY_HOME，再补一次作为兜底。
-        val homeOnDisplay = isDeXHomeOnDisplay(displayId)
-        DexDisplayState.setDesktopVisible(homeOnDisplay)
+        // 一次 topTask 同时用于桌面判定与日志，不再重复 dump。
         val top = DexWindowControl.topTask(displayId)
+        val homeOnDisplay = isHomeTask(top)
+        DexDisplayState.setDesktopVisible(homeOnDisplay)
         DexCarRepo.log(
             "DEX: home display=$displayId ok=$homeOnDisplay " +
                 "top=${top.packageName}/${top.activity?.take(80)} task=${top.taskId}",
@@ -223,7 +228,7 @@ internal object DexDisplay {
             delay(500)
             val retryTop = DexWindowControl.topTask(displayId)
             // 第二次拉起后必须重新判定，否则桌面上来了、状态还停在第一次的失败上。
-            val retryHome = isDeXHomeOnDisplay(displayId)
+            val retryHome = isHomeTask(retryTop)
             if (retryHome) DexDisplayState.setDesktopVisible(true)
             DexCarRepo.log(
                 "DEX: home retry display=$displayId ok=$retryHome " +
@@ -250,7 +255,7 @@ internal object DexDisplay {
         val result = runCatching { launchSamsungDesktop(displayId) }.getOrNull()
         delay(900)
         val top = DexWindowControl.topTask(displayId)
-        val ok = isDeXHomeOnDisplay(displayId)
+        val ok = isHomeTask(top)
         DexDisplayState.setDesktopVisible(ok)
         DexCarRepo.log(
             "DEX: desktop relaunch display=$displayId " +
@@ -258,15 +263,18 @@ internal object DexDisplay {
         )
     }
 
-    private suspend fun isDeXHomeOnDisplay(displayId: Int): Boolean = runCatching {
-        val top = DexWindowControl.topTask(displayId)
+    /**
+     * 顶部任务是否就是三星原生 DeX 桌面。
+     * RecentsActivity 与桌面同包名，不能当成桌面已就绪。
+     */
+    internal fun isHomeTask(top: DexWindowControl.TopTask): Boolean {
+        val pkg = top.packageName ?: return false
         val activity = top.activity.orEmpty()
-        // RecentsActivity 与桌面同包名，不能当成桌面已就绪。
-        if (activity.contains("RecentsActivity", ignoreCase = true)) return@runCatching false
-        top.packageName == "com.sec.android.app.launcher" ||
+        if (activity.contains("RecentsActivity", ignoreCase = true)) return false
+        return pkg == "com.sec.android.app.launcher" ||
             activity.contains("SecondaryLauncher") ||
             activity.contains("dexservice")
-    }.getOrDefault(false)
+    }
 
     suspend fun restore() = withContext(NonCancellable + Dispatchers.IO) {
         activeDisplayId = 0

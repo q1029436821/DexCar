@@ -99,8 +99,12 @@ internal class DexTouchStateMachine(
     private var down = false
     private var pressPending = false
     private var fired = false
-    /** 长按已触发且右键还没有注入：期间出现多指、明显移动都会让它失效。 */
-    private var pressValid = false
+    /**
+     * 长按已触发、等待 hover/右键注入的那次手势编号（0 表示没有待注入的右键）。
+     * 与 [gestureId] 不同：手指干净抬起后它仍然保留，直到右键结果回传、新手势开始、
+     * 多指/明显移动/CANCEL、或监听器退役。
+     */
+    private var pendingSecondaryId = 0L
     private var downX = 0
     private var downY = 0
     private var mouseTap = false
@@ -114,16 +118,20 @@ internal class DexTouchStateMachine(
     val longPressFired: Boolean get() = fired
 
     /**
-     * 这次长按（右键）是否仍属于当前手势、且右键还没有注入。
-     * 延迟回调 / hover 等待后的重新校验 / 异步结果回传前都必须检查。
+     * 这次长按（右键）是否仍待注入。
+     * 长按已经触发（手指按满 550ms）后，即使手指随后干净抬起，右键仍允许在 hover
+     * 等待窗口内完成：桌面路径吞掉了原生触摸流，抬手不会向系统发出任何事件，用户
+     * “按到菜单触发就松手”的常见手感也能弹出右键菜单。新手势 DOWN、多指、明显移动、
+     * CANCEL 或监听器退役都会让它失效。
      */
-    fun isLongPressCurrent(id: Long): Boolean = down && fired && pressValid && id == gestureId
+    fun isLongPressCurrent(id: Long): Boolean = id != 0L && id == pendingSecondaryId
 
     fun onFrame(e: Event): List<Action> {
         val out = ArrayList<Action>(4)
         when (e.action) {
             ACTION_DOWN -> {
                 gestureId++
+                pendingSecondaryId = 0L
                 downTime = e.time
                 out += Action.CancelLongPress
                 // 悬浮控制条自己的按钮/拖动不能被“长按=右键”截走。
@@ -131,7 +139,6 @@ internal class DexTouchStateMachine(
                 pressPending = false
                 multiPointerSeen = false
                 fired = false
-                pressValid = false
                 downX = e.x
                 downY = e.y
                 // 任务栏单击：三星任务栏忽略注入触摸、只认鼠标，宿主改用 SpikeShell.mouseClick，
@@ -155,7 +162,7 @@ internal class DexTouchStateMachine(
                 val moved = abs(e.x - downX) > moveSlopPx || abs(e.y - downY) > moveSlopPx
                 if (fired) {
                     // 右键还没注入时手指明显移动（例如开始滑动）：让待执行的长按请求失效。
-                    if (moved) pressValid = false
+                    if (moved) pendingSecondaryId = 0L
                 } else {
                     if (moved) {
                         out += Action.CancelLongPress
@@ -180,7 +187,7 @@ internal class DexTouchStateMachine(
                 if (taskbarTap) {
                     taskbarTap = false
                     out += Action.TaskbarTap(e.x, e.y)
-                    reset()
+                    clearGesture()
                     return out
                 }
                 if (mouseTap && e.time - mouseTapAt < mouseTapTimeoutMs) {
@@ -198,7 +205,7 @@ internal class DexTouchStateMachine(
                         lastTapX = e.x
                         lastTapY = e.y
                     }
-                    reset()
+                    clearGesture()
                     return out
                 }
                 mouseTap = false
@@ -206,26 +213,30 @@ internal class DexTouchStateMachine(
                 // 只有原生手势（应用区或已补发 DOWN 的拖动）才补 UP；
                 // 桌面长按（右键）和多指吞掉的手势都不发送孤立 UP。
                 if (mode == Mode.APP && !fired) out += Action.Pass
-                reset()
+                // 干净抬手：已经触发且仍有效的长按（pendingSecondaryId）保留，等待右键注入完成后
+                // 由 onSecondaryResult 消费；其余状态全部清掉。
+                clearGesture()
             }
             ACTION_CANCEL -> {
                 out += Action.CancelLongPress
+                // 取消手势：待注入的右键一并作废。
+                pendingSecondaryId = 0L
                 if (taskbarTap) {
                     taskbarTap = false
-                    reset()
+                    clearGesture()
                     return out
                 }
                 mouseTap = false
                 if (mode == Mode.APP && !fired) out += Action.Pass
-                reset()
+                clearGesture()
             }
             else -> {
                 if (e.pointerCount > 1) {
                     // 多指按下/抬起：这次手势不再可能是长按，也不再是单击；
-                    // 已经触发但还没注入的右键请求也必须失效。
+                    // 已经触发但还没注入的右键请求也必须失效（即使手指此前已抬起）。
                     multiPointerSeen = true
                     pressPending = false
-                    pressValid = false
+                    pendingSecondaryId = 0L
                     mouseTap = false
                     taskbarTap = false
                     out += Action.CancelLongPress
@@ -246,31 +257,36 @@ internal class DexTouchStateMachine(
         if (!down || fired || !pressPending) return emptyList()
         pressPending = false
         fired = true
-        pressValid = true
+        pendingSecondaryId = gestureId
         // 右键已经发出，松手时不能再补一次左键点击，否则菜单刚弹出就被点掉。
         mouseTap = false
         return listOf(Action.LongPress(gestureId, downX, downY))
     }
 
     /**
-     * 回报长按右键的结果。id 不是当前手势（已松手、已开始新手势、多指/移动让请求失效、监听器已退役）
-     * 或已经回报过时忽略并返回 false，避免旧手势的异步结果污染状态。
+     * 回报长按右键的结果。id 不是待注入的那次长按（已开始新手势、多指/明显移动/CANCEL 让请求失效、
+     * 监听器已退役）或已经回报过时忽略并返回 false，避免旧手势的异步结果污染状态。
      * 桌面长按没有原生 DOWN，因此这里不再关联任何原生 ACTION_CANCEL。
      */
     fun onSecondaryResult(id: Long, secondaryOk: Boolean): Boolean {
         if (!isLongPressCurrent(id)) return false
-        pressValid = false
+        pendingSecondaryId = 0L
         return true
     }
 
-    /** 投屏会话结束 / 监听器退役。之前发出的长按回调全部失效。 */
+    /** 投屏会话结束 / 监听器退役。之前发出的长按回调（包括抬手后仍在等待的右键）全部失效。 */
     fun reset() {
+        pendingSecondaryId = 0L
+        clearGesture()
+    }
+
+    /** 结束当前手势但保留已经触发、仍有效的待注入右键（由 [onSecondaryResult] 消费）。 */
+    private fun clearGesture() {
         mode = Mode.APP
         multiPointerSeen = false
         down = false
         pressPending = false
         fired = false
-        pressValid = false
         mouseTap = false
         taskbarTap = false
     }

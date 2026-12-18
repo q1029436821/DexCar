@@ -1,7 +1,9 @@
 package io.github.q1029436821.dexcar.carui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DexCompatTest {
@@ -101,5 +103,62 @@ class DexCompatTest {
         """.trimIndent()
         assertEquals(setOf("com.baidu.BaiduMap", "com.tencent.mm"), DexCompat.parseInstalledPackages(out))
         assertEquals(emptySet<String>(), DexCompat.parseInstalledPackages(""))
+    }
+
+    @Test
+    fun `批量 compat 脚本按并发度分块并输出可解析标记`() {
+        val targets = (1..5).map { DexCompat.CompatTarget(DexCompat.FORCE_RESIZE_APP_ID, "com.app$it") }
+        val script = DexCompat.buildCompatBatchScript("enable", targets, parallelism = 2)
+        // 5 个任务按并发度 2 分块：2+2+1 —— 3 次 wait，任务都后台执行并在结束时写 rc 文件
+        assertEquals(3, Regex("(?m)^wait$").findAll(script).count())
+        assertEquals(5, script.lines().count { it.endsWith(") &") })
+        assertTrue(script.startsWith("D=/data/local/tmp/dexcar-compat-\$\$\n"))
+        assertTrue(script.contains("mkdir -p \"\$D\" || exit 1"))
+        assertTrue(
+            script.contains(
+                "( am compat enable 174042936 com.app1 >/dev/null 2>\"\$D/0.err\"; echo \$? > \"\$D/0.rc\" ) &",
+            ),
+        )
+        assertTrue(script.contains("echo @@T:174042936:com.app5"))
+        assertTrue(script.contains("echo @@RC:\$(cat \"\$D/4.rc\" 2>/dev/null || echo 99)"))
+        assertTrue(script.contains("tr '\\n' ' '"))
+        assertTrue(script.trimEnd().endsWith("rm -rf \"\$D\""))
+        // 同一任务块内不超过并发度：第 1 块只含 app1/app2，不出现 app3
+        val firstChunk = script.substringBefore("wait")
+        assertTrue(firstChunk.contains("com.app1") && firstChunk.contains("com.app2"))
+        assertFalse(firstChunk.contains("com.app3"))
+        assertEquals("", DexCompat.buildCompatBatchScript("enable", emptyList()))
+    }
+
+    @Test
+    fun `批量 compat 解析成功失败与各自错误信息`() {
+        val a = DexCompat.CompatTarget(DexCompat.FORCE_RESIZE_APP_ID, "com.a")
+        val b = DexCompat.CompatTarget(DexCompat.FORCE_RESIZE_APP_ID, "com.b")
+        val out = """
+            @@T:174042936:com.a
+            @@RC:0
+            @@E:0:
+            @@T:174042936:com.b
+            @@RC:1
+            @@E:1:java.lang.SecurityException: nope
+        """.trimIndent()
+        val result = DexCompat.parseCompatBatchResult(listOf(a, b), out)
+        assertEquals(setOf(a), result.ok)
+        assertEquals("java.lang.SecurityException: nope", result.errors[b])
+        assertNull(result.errors[a])
+    }
+
+    @Test
+    fun `批量 compat 输出缺失或被截断时视为未确认`() {
+        val a = DexCompat.CompatTarget(DexCompat.FORCE_RESIZE_APP_ID, "com.a")
+        val b = DexCompat.CompatTarget(DexCompat.FORCE_RESIZE_APP_ID, "com.b")
+        val truncated = "@@T:174042936:com.a\n@@RC:0\n@@T:174042936:com.b\n"
+        val result = DexCompat.parseCompatBatchResult(listOf(a, b), truncated)
+        assertEquals(setOf(a), result.ok)
+        assertTrue(b !in result.ok)
+        // 临时 rc 文件丢失时脚本输出 99：不能算成功
+        val missingRc = "@@T:174042936:com.a\n@@RC:99\n"
+        assertTrue(DexCompat.parseCompatBatchResult(listOf(a), missingRc).ok.isEmpty())
+        assertTrue(DexCompat.parseCompatBatchResult(listOf(a), "").ok.isEmpty())
     }
 }

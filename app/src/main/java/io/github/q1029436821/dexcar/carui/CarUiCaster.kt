@@ -844,7 +844,11 @@ object CarUiCaster {
             // 只有轻量解析成功的任务才带真实 taskId/边界，可执行 fitTask；完整 dump 回退仅用于状态判断。
             if (fastTask != null && currentTask != null && pkg != null && pkg.isNotEmpty() &&
                 pkg != DexWindowControl.LAUNCHER_PACKAGE) {
-                if (geo == null) geo = runCatching { DexWindowControl.geometry(context, id) }.getOrNull()
+                if (geo == null) {
+                    geo = runCatching {
+                        DexWindowControl.geometry(context, id, dexTaskbarHeight)
+                    }.getOrNull()
+                }
                 geo?.let { g ->
                     val nowTs = android.os.SystemClock.uptimeMillis()
                     if (displayDpi == null) {

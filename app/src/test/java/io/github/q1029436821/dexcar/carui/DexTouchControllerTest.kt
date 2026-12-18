@@ -195,19 +195,22 @@ class DexTouchControllerTest {
     }
 
     @Test
-    fun `长按触发后立即松手不产生 hover 和右键`() = runTest {
+    fun `长按触发后立即松手仍完成右键点击 不补原生触摸`() = runTest {
         val h = Harness(this)
         h.controller.onFrame(70, down(300, 400, 1000, desktop = true), "D0")
         h.controller.onLongPressTimer()
-        // 25ms 延迟内松手
+        // 25ms 延迟内松手：按满 550ms 触发长按后立即抬手是最常见的长按手感，
+        // 桌面路径吞掉了原生触摸流，抬手不产生任何系统事件，右键仍应完成。
         h.controller.onFrame(70, up(300, 400, 1555, desktop = true), "U0")
         advanceUntilIdle()
-        assertTrue(h.exec.calls.isEmpty())
-        assertTrue(h.logs.any { it.contains("已过期") })
+        assertEquals(listOf("hover 300,400 ok=true", "button 300,400 ok=true"), h.exec.calls)
+        assertTrue(h.logs.any { it.contains("secondaryClick display=70 OK") })
+        assertFalse(h.controller.longPressFired)
+        assertTrue(h.exec.calls.none { it.startsWith("touch") })
     }
 
     @Test
-    fun `hover 等待期间松手不注入右键`() = runTest {
+    fun `hover 等待期间松手仍注入右键`() = runTest {
         val h = Harness(this)
         h.controller.onFrame(70, down(300, 400, 1000, desktop = true), "D0")
         h.controller.onLongPressTimer()
@@ -217,8 +220,8 @@ class DexTouchControllerTest {
 
         h.controller.onFrame(70, up(300, 400, 1350, desktop = true), "U0")
         advanceUntilIdle()
-        assertEquals(listOf("hover 300,400 ok=true"), h.exec.calls)
-        assertTrue(h.logs.any { it.contains("等待期间已过期") })
+        assertEquals(listOf("hover 300,400 ok=true", "button 300,400 ok=true"), h.exec.calls)
+        assertTrue(h.logs.any { it.contains("secondaryClick display=70 OK") })
     }
 
     @Test
@@ -501,14 +504,15 @@ class DexTouchControllerTest {
     }
 
     @Test
-    fun `并发边界 最终主线程任务执行前松手 旧手势不注入右键`() {
+    fun `并发边界 最终主线程任务执行前松手 右键仍完成注入`() {
         val h = ManualMainHarness()
         try {
             h.advanceToFinalBlockQueued()
             h.controller.onFrame(70, up(300, 400, 1300, desktop = true), "U0")
             h.runNext()
-            assertEquals(listOf("hover 300,400 ok=true"), h.exec.calls)
-            assertTrue(h.logs.any { it.contains("等待期间已过期") })
+            assertEquals(listOf("hover 300,400 ok=true", "button 300,400 ok=true"), h.exec.calls)
+            assertTrue(h.logs.any { it.contains("secondaryClick display=70 OK") })
+            assertTrue(h.exec.calls.none { it.startsWith("touch") })
         } finally {
             h.dispose()
         }

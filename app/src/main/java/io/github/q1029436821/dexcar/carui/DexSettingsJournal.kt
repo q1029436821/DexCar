@@ -67,6 +67,54 @@ internal object DexSettingsJournal {
     }
 
     /**
+     * 一次 shell 读取同一 namespace 下的多个键：每个键前打印 `@@K:<key>` 标记，
+     * 返回结果与逐个 [read] 完全一致（空/null → Ok(null)；缺输出或整条命令失败 → Fail）。
+     * DeX 启动准备要读 3 个 Global 开关，从 3 次 shell 拉起降为 1 次。
+     */
+    suspend fun readAll(ns: String, keys: List<String>): Map<String, ReadResult> {
+        if (keys.isEmpty()) return emptyMap()
+        if (!ShizukuTools.isReady) return keys.associateWith { ReadResult.Fail("Shizuku 未就绪") }
+        val script = keys.joinToString("\n") { "echo @@K:$it; settings get $ns $it" }
+        val r = runCatching { ShizukuTools.exec(script, 4_000) }.getOrElse { e ->
+            return keys.associateWith { ReadResult.Fail(e.message ?: "exec 异常") }
+        }
+        if (r.code != 0) {
+            val reason = "exit=${r.code} ${r.err.take(60)}"
+            return keys.associateWith { ReadResult.Fail(reason) }
+        }
+        return parseBatchRead(keys, r.out)
+    }
+
+    /** 解析 [readAll] 的多键输出；缺标记的键返回 Fail，不会当成 null 原值。 */
+    internal fun parseBatchRead(keys: List<String>, out: String): Map<String, ReadResult> {
+        val values = HashMap<String, StringBuilder>()
+        var current: String? = null
+        for (raw in out.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("@@K:")) {
+                val key = line.removePrefix("@@K:").trim()
+                current = if (key in keys) key else null
+                current?.let { values.getOrPut(it) { StringBuilder() } }
+            } else if (current != null) {
+                val sb = values.getValue(current)
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(raw)
+            }
+        }
+        val result = LinkedHashMap<String, ReadResult>(keys.size)
+        for (key in keys) {
+            val sb = values[key]
+            if (sb == null) {
+                result[key] = ReadResult.Fail("缺少输出")
+                continue
+            }
+            val v = sb.toString().trim()
+            result[key] = ReadResult.Ok(if (v.isEmpty() || v == "null") null else v)
+        }
+        return result
+    }
+
+    /**
      * 读取全部记录。null 表示不可信（IO 失败、格式损坏、键不在白名单），
      * 调用方必须放弃改动。
      *

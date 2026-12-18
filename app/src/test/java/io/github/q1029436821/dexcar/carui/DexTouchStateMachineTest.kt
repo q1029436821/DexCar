@@ -297,19 +297,67 @@ class DexTouchStateMachineTest {
     }
 
     @Test
-    fun `550ms 后立即松手 过期右键回调不生效`() {
+    fun `550ms 后立即松手 已触发的右键仍待注入且只消费一次`() {
         val m = DexTouchStateMachine()
         m.onFrame(down(300, 400, 1000, desktop = true))
         val lp = longPress(m)!!
         assertTrue(m.isLongPressCurrent(lp.gestureId))
-        // 定时器触发了，但 25ms 延迟内用户松手
-        m.onFrame(up(300, 400, 1555, desktop = true))
+        // 定时器触发后 25ms 内用户松手：干净抬手不补任何事件，但已触发的右键仍可完成
+        assertEquals(listOf(Action.CancelLongPress), m.onFrame(up(300, 400, 1555, desktop = true)))
+        assertTrue(m.isLongPressCurrent(lp.gestureId))
+        // 右键注入完成后消费掉这次长按，重复回传不能再改状态
+        assertTrue(m.onSecondaryResult(lp.gestureId, true))
         assertFalse(m.isLongPressCurrent(lp.gestureId))
-        // 过期回调即使回来也不能修改状态
         assertFalse(m.onSecondaryResult(lp.gestureId, true))
         // 下一次手势不受影响
         m.onFrame(down(100, 200, 2000, desktop = true))
         assertEquals(listOf(Action.CancelLongPress, Action.MouseClick(100, 200, false)), m.onFrame(up(100, 200, 2100, desktop = true)))
+    }
+
+    @Test
+    fun `抬手后新手势 DOWN 让旧右键请求失效`() {
+        val m = DexTouchStateMachine()
+        m.onFrame(down(300, 400, 1000, desktop = true))
+        val lp = longPress(m)!!
+        m.onFrame(up(300, 400, 1555, desktop = true))
+        assertTrue(m.isLongPressCurrent(lp.gestureId))
+        // 新手势开始：旧手势的右键立即过期
+        m.onFrame(down(500, 500, 1600, desktop = true))
+        assertFalse(m.isLongPressCurrent(lp.gestureId))
+        assertFalse(m.onSecondaryResult(lp.gestureId, true))
+        // 新手势正常单击
+        assertEquals(listOf(Action.CancelLongPress, Action.MouseClick(500, 500, false)), m.onFrame(up(500, 500, 1650, desktop = true)))
+    }
+
+    @Test
+    fun `抬手后多指按下或 CANCEL 让旧右键请求失效`() {
+        val multi = DexTouchStateMachine()
+        multi.onFrame(down(300, 400, 1000, desktop = true))
+        val lp1 = longPress(multi)!!
+        multi.onFrame(up(300, 400, 1555, desktop = true))
+        assertTrue(multi.isLongPressCurrent(lp1.gestureId))
+        multi.onFrame(pointerDown(320, 420, 1600, desktop = true))
+        assertFalse(multi.isLongPressCurrent(lp1.gestureId))
+        assertFalse(multi.onSecondaryResult(lp1.gestureId, true))
+
+        val cancel = DexTouchStateMachine()
+        cancel.onFrame(down(300, 400, 1000, desktop = true))
+        val lp2 = longPress(cancel)!!
+        cancel.onFrame(up(300, 400, 1555, desktop = true))
+        assertTrue(cancel.isLongPressCurrent(lp2.gestureId))
+        cancel.onFrame(cancel(1600, desktop = true))
+        assertFalse(cancel.isLongPressCurrent(lp2.gestureId))
+        assertFalse(cancel.onSecondaryResult(lp2.gestureId, true))
+    }
+
+    @Test
+    fun `普通单击的抬手不会留下待注入右键`() {
+        val m = DexTouchStateMachine()
+        m.onFrame(down(300, 400, 1000, desktop = true))
+        val g = m.gestureId
+        m.onFrame(up(300, 400, 1100, desktop = true))
+        assertFalse(m.isLongPressCurrent(g))
+        assertFalse(m.onSecondaryResult(g, true))
     }
 
     @Test
