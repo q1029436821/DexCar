@@ -1,0 +1,69 @@
+name: Publish DexCar 0.3.0.26
+on:
+  push:
+    paths:
+      - .github/workflows/publish-026.yml
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_URL: https://aka.doubaocdn.com/s/dHzC2cosbS
+          APK_URL: https://aka.doubaocdn.com/s/D1oIEPEkjw
+          APK_MD5: aa37e6553e5b2ff712d1da14249ece21
+        run: |
+          set -euo pipefail
+          echo "[1] downloading source"
+          WORK="$RUNNER_TEMP/dexcar-026"
+          rm -rf "$WORK" && mkdir -p "$WORK/src"
+          curl -4 -fsSL --connect-timeout 15 --max-time 180 --retry 3 "$SRC_URL" -o "$WORK/src.zip"
+          ls -lh "$WORK/src.zip"
+          unzip -q "$WORK/src.zip" -d "$WORK/src"
+          test -f "$WORK/src/version.properties"
+          grep -q '^versionName=0.3.0.26$' "$WORK/src/version.properties"
+          echo "[2] syncing source"
+          rsync -a --delete \
+            --exclude '.git' --exclude '.github/workflows' \
+            --exclude 'keystore.properties' --exclude '*.jks' \
+            "$WORK/src"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.26 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+          echo "[3] downloading apk"
+          curl -4 -fsSL --connect-timeout 15 --max-time 240 --retry 3 "$APK_URL" -o "DexCar-0.3.0.26.apk"
+          echo "$APK_MD5  DexCar-0.3.0.26.apk" | md5sum -c -
+          cat > "$WORK/notes.md" <<'NOTES'
+          ### DexCar 0.3.0.26
+
+          - 应用内更新入口：设置 → 关于与更新 可一键检查更新，并新增 GitHub Releases 与 GitHub 仓库直达链接
+          - 启动自动更新通知：每次启动自动检查 GitHub 最新 Release，发现新版本直接弹窗提醒（每个版本提醒一次），支持应用内后台下载、SHA-256 校验与安装，也可跳转浏览器下载
+          - 修复更新源：更新检查、下载地址与 Release 页面全部指向 q1029436821/DexCar，资产名匹配 DexCar-<版本>.apk
+          - 更新检查更及时：启动检查间隔缩短为 1 分钟（手动检查不受限），并识别 GitHub API 403/429 限流并给出提示
+          - 设置页新增“当前版本 / GitHub Releases / GitHub 仓库”展示，客户可随时直达 GitHub 查看更新日志
+
+          构建与验证：
+          - versionName 0.3.0.26 / versionCode 30026
+          - JVM 单元测试全部通过
+          - APK 14,377,802 字节
+          - MD5: aa37e6553e5b2ff712d1da14249ece21
+          - SHA-256: 90cb2810ed2d3fdb808dc9ec173569bb4fa8bd053df09eeffae4d79c752a98cb
+          NOTES
+          echo "[4] creating release"
+          if gh release view v0.3.0.26 >/dev/null 2>&1; then
+            gh release upload v0.3.0.26 "DexCar-0.3.0.26.apk" --clobber
+          else
+            gh release create v0.3.0.26 "DexCar-0.3.0.26.apk" --title "DexCar 0.3.0.26" --notes-file "$WORK/notes.md"
+          fi
+          echo "[5] done"
