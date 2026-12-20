@@ -1,5 +1,8 @@
 package io.github.q1029436821.dexcar.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -32,7 +36,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.q1029436821.dexcar.BuildConfig
+import io.github.q1029436821.dexcar.R
 import io.github.q1029436821.dexcar.core.SessionSnapshot
 import io.github.q1029436821.dexcar.carui.CarUiSettings
 import io.github.q1029436821.dexcar.headunit.ElectricVehicleProfile
@@ -43,14 +49,21 @@ import io.github.q1029436821.dexcar.settings.AppThemeMode
 import io.github.q1029436821.dexcar.settings.SettingsRevision
 import io.github.q1029436821.dexcar.settings.SettingsStore
 import io.github.q1029436821.dexcar.ui.components.AdaptiveChoiceGroup
+import io.github.q1029436821.dexcar.ui.components.CapsuleButton
 import io.github.q1029436821.dexcar.ui.components.CarBrandBadge
 import io.github.q1029436821.dexcar.ui.components.GlassPanel
+import io.github.q1029436821.dexcar.ui.components.InfoRow
 import io.github.q1029436821.dexcar.ui.components.SectionLabel
 import io.github.q1029436821.dexcar.ui.theme.AmberWarning
 import io.github.q1029436821.dexcar.ui.theme.ElectricCyan
+import io.github.q1029436821.dexcar.ui.theme.MintGreen
 import io.github.q1029436821.dexcar.ui.theme.StrokeGlass
 import io.github.q1029436821.dexcar.ui.theme.TextPrimary
 import io.github.q1029436821.dexcar.ui.theme.TextSecondary
+import io.github.q1029436821.dexcar.update.UpdateCenter
+import io.github.q1029436821.dexcar.update.UpdateInstaller
+import io.github.q1029436821.dexcar.update.UpdateUiState
+import kotlinx.coroutines.launch
 
 /**
  * 设置页只保留日常会用到的三组：车机、画面、外观。
@@ -123,6 +136,7 @@ fun SettingsScreen(
             CarSection(startup, linkConnected) { showPicker = true }
             DisplaySection(linkConnected)
             AppearanceSection()
+            UpdateSection()
             LogSection { showLogs = true }
             Text(
                 "DexCar ${BuildConfig.VERSION_NAME}",
@@ -290,6 +304,117 @@ private fun AppearanceSection() {
             },
         )
     }
+}
+
+@Composable
+private fun UpdateSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state by UpdateCenter.state.collectAsStateWithLifecycle()
+    val checking = state is UpdateUiState.Checking
+    SectionLabel("关于与更新")
+    GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = !checking) { scope.launch { UpdateCenter.check(context) } }
+                .padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    if (checking) "正在检查更新…" else "检查更新",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    updateSummary(state),
+                    color = if (state is UpdateUiState.Failed) AmberWarning else TextSecondary,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text("›", color = ElectricCyan, style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(start = 8.dp))
+        }
+        if (state is UpdateUiState.Available) {
+            val info = (state as UpdateUiState.Available).info
+            val titles = remember(info) { info.updateTitles() }
+            SectionDivider()
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "发现新版本 ${info.version}（当前 ${UpdateCenter.currentVersion}）",
+                    color = MintGreen,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                if (titles.isNotEmpty()) {
+                    Text(
+                        titles.take(3).joinToString("\n") { "· $it" },
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CapsuleButton(
+                        text = if (info.apkUrl != null) "下载并安装" else "去 GitHub 下载",
+                        onClick = {
+                            if (info.apkUrl != null) UpdateInstaller.download(context, info)
+                            else openGitHub(context, info.pageUrl)
+                        },
+                        modifier = Modifier.weight(1f),
+                        filled = true,
+                    )
+                    CapsuleButton(
+                        text = "GitHub 发布页",
+                        onClick = { openGitHub(context, info.pageUrl) },
+                        modifier = Modifier.weight(1f),
+                        filled = false,
+                    )
+                }
+            }
+        }
+        SectionDivider()
+        InfoRow(label = "当前版本", value = "DexCar ${UpdateCenter.currentVersion}")
+        InfoRow(
+            label = "GitHub Releases",
+            value = "查看更新日志 ›",
+            onClick = { openGitHub(context, UpdateCenter.RELEASES_URL) },
+        )
+        InfoRow(
+            label = "GitHub 仓库",
+            value = "q1029436821/DexCar ›",
+            onClick = { openGitHub(context, UpdateCenter.REPO_URL) },
+        )
+    }
+}
+
+private fun updateSummary(state: UpdateUiState): String = when (state) {
+    UpdateUiState.Idle -> "启动时自动检查 GitHub 新版本，也可点此手动检查"
+    UpdateUiState.Checking -> "正在查询 GitHub Releases…"
+    is UpdateUiState.UpToDate -> "已是最新版本（${state.latest}）"
+    is UpdateUiState.Available -> "发现新版本 ${state.info.version}，可直接在应用内下载安装"
+    is UpdateUiState.Failed -> "检查失败：${state.message}"
+}
+
+private fun openGitHub(context: android.content.Context, url: String) {
+    val opened = runCatching {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }.isSuccess
+    if (!opened) Toast.makeText(context, R.string.phone_update_no_browser, Toast.LENGTH_SHORT).show()
 }
 
 @Composable

@@ -58,14 +58,18 @@ sealed interface UpdateUiState {
 
 object UpdateCenter {
 
+    /** 本项目的 GitHub 仓库与 Releases 入口（应用内“更新”和“GitHub 仓库”直达链接共用）。 */
+    const val REPO_URL = "https://github.com/q1029436821/DexCar"
+    const val RELEASES_URL = "$REPO_URL/releases"
+
     private const val API = "https://api.github.com/repos/q1029436821/DexCar/releases/latest"
     private const val PREFS = "dexcar_update"
     private const val KEY_LAST_CHECK = "last_check_at"
     private const val KEY_DISMISSED = "dismissed_tag"
     private const val KEY_STARTUP = "check_on_startup"
 
-    /** 自动检查间隔：6 小时（手动检查不受限）。 */
-    private const val AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
+    /** 启动自动检查的最小间隔：1 分钟（防止进程反复重启/崩溃循环刷爆 GitHub API；手动检查不受限）。 */
+    private const val AUTO_CHECK_INTERVAL_MS = 60 * 1000L
 
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state
@@ -157,8 +161,8 @@ object UpdateCenter {
         try {
             val code = conn.responseCode
             if (code == 404) return@withContext null
-            if (code == 403) {
-                // 未认证请求 60 次/小时；超限时给出可读提示
+            if (code == 403 || code == 429) {
+                // 未认证请求 60 次/小时（或触发二级限流）；给出可读提示
                 throw IllegalStateException("GitHub API 限流（稍后再试）")
             }
             if (code !in 200..299) throw IllegalStateException("GitHub 返回 HTTP $code")
@@ -185,8 +189,9 @@ object UpdateCenter {
     internal fun releaseAsset(tag: String, size: Long, hash: String?): ReleaseInfo? {
         if (!tag.matches(Regex("""[vV]?\d+(\.\d+){1,4}"""))) return null
         val version = tag.trimStart('v', 'V')
-        val base = "https://github.com/fw867/dexcar/releases"
-        val name = "DexCar-$version-release.apk"
+        val base = RELEASES_URL
+        // 本仓库 Release 资产统一命名为 DexCar-<version>.apk（见发布工作流）。
+        val name = "DexCar-$version.apk"
         val url = "$base/download/$tag/$name"
         return ReleaseInfo(tag, version, "", "$base/tag/$tag", url, size, "", hash)
     }

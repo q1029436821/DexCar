@@ -25,8 +25,8 @@ import java.util.concurrent.TimeUnit
 
 class UpdateCenterTest {
     private val tag = "v0.1.0.690"
-    private val name = "DexCar-0.1.0.690-release.apk"
-    private val url = "https://github.com/fw867/dexcar/releases/download/$tag/$name"
+    private val name = "DexCar-0.1.0.690.apk"
+    private val url = "https://github.com/q1029436821/DexCar/releases/download/$tag/$name"
     private val hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     private val asset = JSONObject().put("name", name).put("browser_download_url", url)
         .put("size", 3).put("digest", "sha256:$hash")
@@ -270,8 +270,8 @@ class UpdateCenterTest {
     @Test fun startupRespectsSwitchIntervalAndClockRollback() {
         assertFalse(UpdateCenter.due(false, 0, 1))
         assertTrue(UpdateCenter.due(true, 0, 1))
-        assertFalse(UpdateCenter.due(true, 1, 21_600_000))
-        assertTrue(UpdateCenter.due(true, 1, 21_600_001))
+        assertFalse(UpdateCenter.due(true, 1, 60_000))
+        assertTrue(UpdateCenter.due(true, 1, 60_001))
         assertTrue(UpdateCenter.due(true, 100, 90))
     }
 
@@ -288,10 +288,10 @@ class UpdateCenterTest {
         val notes = """
             ### 本次更新
 
-            - feat: 统一 Shizuku 授权管理 ([dab26c9](https://github.com/fw867/dexcar/commit/dab26c9))
-            - fix(ui): **修复地图** ([abc1234](https://github.com/fw867/dexcar/commit/abc1234))
+            - feat: 统一 Shizuku 授权管理 ([dab26c9](https://github.com/q1029436821/DexCar/commit/dab26c9))
+            - fix(ui): **修复地图** ([abc1234](https://github.com/q1029436821/DexCar/commit/abc1234))
 
-            [完整变更](https://github.com/fw867/dexcar/compare/old...new)
+            [完整变更](https://github.com/q1029436821/DexCar/compare/old...new)
             Android 单元测试已通过。
             ### APK（正式签名）
             | SHA-256 | $hash |
@@ -302,13 +302,21 @@ class UpdateCenterTest {
         assertTrue(info.copy(notes = "### APK\n\n| versionCode | 1 |").updateTitles().isEmpty())
     }
 
+    @Test fun pointsUpdatesAtThisRepositoryAndItsApkNaming() {
+        assertEquals("https://github.com/q1029436821/DexCar", UpdateCenter.REPO_URL)
+        assertEquals("https://github.com/q1029436821/DexCar/releases", UpdateCenter.RELEASES_URL)
+        assertEquals(url, UpdateCenter.releaseAsset(tag, 3, hash)?.apkUrl)
+        assertEquals("https://github.com/q1029436821/DexCar/releases/tag/$tag", info.pageUrl)
+        assertFalse(io.github.q1029436821.dexcar.BuildConfig.CUSTOM_BUILD)
+    }
+
     @Test fun acceptsOnlyTheOfficialReleaseAssetAndRetainsPageFallback() {
         assertEquals(url, info.apkUrl)
         assertEquals(hash, info.sha256)
-        asset.put("browser_download_url", url.replace("fw867", "other"))
+        asset.put("browser_download_url", url.replace("q1029436821", "other"))
         val fallback = checkNotNull(UpdateCenter.parseRelease(release))
         assertNull(fallback.apkUrl)
-        assertEquals("https://github.com/fw867/dexcar/releases/tag/$tag", fallback.pageUrl)
+        assertEquals("https://github.com/q1029436821/DexCar/releases/tag/$tag", fallback.pageUrl)
         assertNull(UpdateCenter.parseRelease(release.put("tag_name", "../other")))
     }
 

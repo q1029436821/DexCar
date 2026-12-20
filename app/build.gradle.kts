@@ -35,8 +35,10 @@ android {
         targetSdk = 34
         versionCode = appVersionCode
         versionName = appVersionName
-        // 定制构建：关闭官方更新自检，避免本号段低于上游时每次启动提示升级。
-        buildConfigField("boolean", "CUSTOM_BUILD", "true")
+        // 正常版本：每次启动按间隔检查本仓库 GitHub Releases 并提示更新。
+        // 如需定制构建关闭自动更新自检，可显式传 -Pdexcar.customBuild=true。
+        val customBuild = providers.gradleProperty("dexcar.customBuild").orNull == "true"
+        buildConfigField("boolean", "CUSTOM_BUILD", customBuild.toString())
 
         ndk {
             abiFilters += "arm64-v8a"
