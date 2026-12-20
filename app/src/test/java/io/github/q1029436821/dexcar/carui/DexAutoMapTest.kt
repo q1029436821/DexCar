@@ -7,15 +7,35 @@ import org.junit.Test
 
 class DexAutoMapTest {
     @Test
-    fun `1280x720 with 56 taskbar pins map to right two thirds`() {
-        val b = DexAutoMap.targetBounds(1280, 720, 56)
-        assertEquals(416, b.left)
+    fun `1280x720 map width follows usable height`() {
+        val b = DexAutoMap.targetBounds(1280, 720, 56, DexAutoMap.SIDE_RIGHT)
+        // 可用高度 720-56=664，窗口宽度同样为 664，贴右满高
+        assertEquals(664, b.right - b.left)
+        assertEquals(664, b.bottom)
+        assertEquals(616, b.left)
         assertEquals(0, b.top)
         assertEquals(1280, b.right)
-        assertEquals(664, b.bottom)
-        // 右侧宽度约 2/3，左侧仍保留约 1/3 桌面
-        val mapWidth = b.right - b.left
-        assertTrue(mapWidth in 840..890)
+    }
+
+    @Test
+    fun `ultrawide and left side adapt to screen`() {
+        val wide = DexAutoMap.targetBounds(1920, 720, 56, DexAutoMap.SIDE_RIGHT)
+        assertEquals(1920 - 664, wide.left)
+        assertEquals(1920, wide.right)
+        assertEquals(664, wide.bottom)
+
+        val left = DexAutoMap.targetBounds(1280, 720, 56, DexAutoMap.SIDE_LEFT)
+        assertEquals(0, left.left)
+        assertEquals(664, left.right)
+        assertEquals(664, left.bottom)
+    }
+
+    @Test
+    fun `portrait screen uses full width and available height`() {
+        val b = DexAutoMap.targetBounds(720, 1280, 80, DexAutoMap.SIDE_RIGHT)
+        assertEquals(0, b.left)
+        assertEquals(720, b.right)
+        assertEquals(1200, b.bottom)
     }
 
     @Test
@@ -31,11 +51,11 @@ class DexAutoMapTest {
     fun `matches tolerates a few pixels of system rounding`() {
         val target = DexAutoMap.targetBounds(1280, 720, 56)
         val exact = DexWindowControl.DeckTask(
-            7, DexAutoMap.PACKAGE, 1280, 664, mode = "freeform", left = 416, top = 0,
+            7, DexAutoMap.PACKAGE, 1280, 664, mode = "freeform", left = 616, top = 0,
         )
-        val near = exact.copy(left = 420, top = 2, right = 1275, bottom = 660)
+        val near = exact.copy(left = 620, top = 2, right = 1275, bottom = 660)
         val wrong = exact.copy(left = 200, right = 900, bottom = 500)
-        // 满宽铺满（left=0）时 right/bottom 相同，但左边缘不对，不能误判为已固定到右侧
+        // 满宽铺满（left=0）不能误判为已固定到右侧
         val fullWidth = exact.copy(left = 0)
         assertTrue(DexAutoMap.matches(exact, target))
         assertTrue(DexAutoMap.matches(near, target))
@@ -48,5 +68,12 @@ class DexAutoMapTest {
         assertFalse(DexAutoMap.isResizableMode("fullscreen"))
         assertTrue(DexAutoMap.isResizableMode("freeform"))
         assertTrue(DexAutoMap.isResizableMode("multi-window"))
+    }
+
+    @Test
+    fun `unknown side falls back to right`() {
+        assertEquals(DexAutoMap.SIDE_RIGHT, DexAutoMap.normalizeSide(null))
+        assertEquals(DexAutoMap.SIDE_RIGHT, DexAutoMap.normalizeSide("weird"))
+        assertEquals(DexAutoMap.SIDE_LEFT, DexAutoMap.normalizeSide(DexAutoMap.SIDE_LEFT))
     }
 }

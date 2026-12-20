@@ -834,7 +834,7 @@ object CarUiCaster {
         // taskId -> (边界签名, 最近一次尝试时间, 同签名已尝试次数)。resize 后系统可能延迟一拍才刷新
         // mBounds；若任务拒绝 resize，边界永远不变，没有护栏会每 350ms 重复执行 am task resize。
         val fitAttempts = HashMap<Int, Triple<String, Long, Int>>()
-        // 连接后自动拉起一次百度地图并固定在右侧；失败最多重试 3 次，用户回桌面后不再反复拉起。
+        // 用户开启后自动拉起一次百度地图并按屏幕自适应固定；失败最多重试 3 次，用户回桌面后不再反复拉起。
         var autoMapDone = false
         var autoMapAttempts = 0
         var autoMapNextAttemptAt = 0L
@@ -996,7 +996,7 @@ object CarUiCaster {
                     } else {
                         val autoMap = pkg == DexAutoMap.PACKAGE && SettingsStore.dexAutoMap
                         if (autoMap) {
-                            val target = DexAutoMap.targetBounds(g.first, g.second, g.third)
+                            val target = DexAutoMap.targetBounds(g.first, g.second, g.third, SettingsStore.dexAutoMapSide)
                             if (!DexAutoMap.matches(currentTask, target) &&
                                 DexAutoMap.isResizableMode(currentTask.mode)) {
                                 val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"

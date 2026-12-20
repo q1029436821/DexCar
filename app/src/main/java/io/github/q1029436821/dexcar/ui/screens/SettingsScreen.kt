@@ -219,7 +219,7 @@ private fun DisplaySection(connected: Boolean) {
         Text("DeX 刷新率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
         Text(
-            "稳定 30FPS（车机声明或发热上限更低时自动跟随）；操控或画面变化时保持，静止约 2 秒后降到 10FPS，触摸立即恢复",
+            "稳定 30FPS（车机声明或发热上限更低时自动跟随）；30FPS 下保持恒定帧率，避免编码器频繁重配导致触摸掉帧",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )
@@ -235,10 +235,40 @@ private fun DisplaySection(connected: Boolean) {
             },
         )
         Text(
-            "整段会话维持 20FPS 上限；长时间静止自动降帧，触摸或画面变化时立即恢复",
+            "整段会话维持 20FPS 上限；保持恒定帧率，减少静止/触摸切换时的编码器重配",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )
+
+        SectionDivider()
+        var autoMap by remember(revision) { mutableStateOf(SettingsStore.dexAutoMap) }
+        var mapSide by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapSide) }
+        SwitchLine(
+            title = "连接后自动打开百度地图",
+            checked = autoMap,
+            onCheckedChange = {
+                autoMap = it
+                SettingsStore.dexAutoMap = it
+                SettingsRevision.bump()
+            },
+        )
+        Text(
+            "默认关闭。开启后 DeX 桌面就绪时自动打开百度地图，窗口宽度跟随车机屏幕可用高度自适应（可用高度多少，宽度就多少），其余区域留给桌面；位置可自行选择。",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
+        if (autoMap) {
+            Spacer(Modifier.height(8.dp))
+            AdaptiveChoiceGroup(
+                options = listOf("right" to "右侧区域", "left" to "左侧区域"),
+                selected = if (mapSide == "left") "left" else "right",
+                onSelect = {
+                    mapSide = it
+                    SettingsStore.dexAutoMapSide = it
+                    SettingsRevision.bump()
+                },
+            )
+        }
     }
 }
 
