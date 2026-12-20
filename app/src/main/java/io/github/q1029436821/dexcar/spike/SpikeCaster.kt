@@ -91,6 +91,9 @@ class SpikeCaster(
 
     @Volatile internal var lastMeasuredOutputFps: Double = 0.0
         private set
+    /** 最近一秒编码器实际输出码率（kbps），供 CarUiCaster 做拥塞码率自适应。 */
+    @Volatile internal var lastMeasuredKbps: Double = 0.0
+        private set
     @Volatile internal var lastFrameRateUpdateMs: Long = 0L
         private set
     @Volatile internal var lastFrameRateRequested: Int = fps
@@ -155,6 +158,27 @@ class SpikeCaster(
                     },
                 )
             }
+        }
+    }
+
+    /**
+     * 运行期调整编码码率（bps）。标准 MediaCodec 参数是 PARAMETER_KEY_VIDEO_BITRATE；
+     * 返回 false 表示编码器/HAL 不支持或当前不可用，调用方应停止后续运行时调码率。
+     */
+    fun updateBitrate(targetBps: Int): Boolean {
+        val target = targetBps.coerceIn(500_000, 40_000_000)
+        if (fatalError.get() != null) return false
+        synchronized(lock) {
+            val c = codec ?: return false
+            val result = runCatching {
+                c.setParameters(
+                    Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target) },
+                )
+            }
+            val ok = result.isSuccess
+            SpikeReport.add(tag, "ABR: requested=${target / 1000}kbps result=" +
+                if (ok) "ok" else "unsupported:${result.exceptionOrNull()?.message ?: "error"}")
+            return ok
         }
     }
 
@@ -314,6 +338,7 @@ class SpikeCaster(
             dynamicFps = fps
             lastFrameRateRequested = fps
             lastMeasuredOutputFps = 0.0
+            lastMeasuredKbps = 0.0
             try {
                 enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (t: Exception) {
@@ -547,6 +572,7 @@ class SpikeCaster(
             val period = outputStatistics.record(System.nanoTime(), size)
             if (period != null) {
                 lastMeasuredOutputFps = period.fps
+                lastMeasuredKbps = period.kbps
                 val projection = if (projectionTimestamps) "engine=$videoEngineToken " else ""
                 statsLine = "fps=${"%.1f".format(period.fps)} target_fps=$dynamicFps frames=${outputStatistics.frames} kbps=${period.kbps.toInt()} " +
                     "${projection}lat=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
@@ -557,6 +583,7 @@ class SpikeCaster(
     }
 
     private fun resetOutputTiming() {
+        lastMeasuredKbps = 0.0
         lastPtsUs = 0L
         latIdx = 0
         gapIdx = 0

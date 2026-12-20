@@ -1,6 +1,14 @@
 package io.github.q1029436821.dexcar.carui
 
 /**
+ * 编码器实际输出帧率是否明显超过本次请求的上限（说明热/低功耗降帧在 HAL 上没生效）。
+ * 旧阈值 `requested * 1.35 + 2.0` 在 24fps 时高达 34.4fps，实测 29~30fps 被误判为有效；
+ * 收紧到 `requested + max(2, 12%)`：24→26.9、20→22.4、10→12，既容忍测量抖动又能及时发现降帧无效。
+ */
+internal fun fpsCapIneffective(requestedFps: Int, actualFps: Double): Boolean =
+    requestedFps > 0 && actualFps > 0.0 && actualFps > requestedFps + maxOf(2.0, requestedFps * 0.12)
+
+/**
  * Content/input driven refresh pacing for the DeX virtual display output.
  *
  * The virtual display itself is fixed at creation time (Android virtual displays

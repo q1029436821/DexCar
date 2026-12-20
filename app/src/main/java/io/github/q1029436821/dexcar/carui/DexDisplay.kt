@@ -142,6 +142,9 @@ internal object DexDisplay {
             }
             val compatFailed = compatOut.contains("platform_compat 读取失败") ||
                 compatOut.contains("已安装应用列表读取失败") ||
+                compatOut.contains("恢复日志读取失败") ||
+                compatOut.contains("恢复日志写盘失败") ||
+                compatOut.contains("写恢复日志失败") ||
                 compatOut.contains("准备异常")
             if (!compatFailed) compatPrepared = true
             out.append(compatOut)

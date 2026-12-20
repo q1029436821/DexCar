@@ -8789,16 +8789,35 @@ object DexCarRepo {
     private fun throttleNoise(line: String): Boolean {
         val prefix = LOG_NOISE_PREFIXES.firstOrNull { line.startsWith(it) } ?: return false
         val now = SystemClock.elapsedRealtime()
-        synchronized(logNoiseLock) {
+        val limit = LOG_NOISE_LIMITS[prefix] ?: LOG_NOISE_MAX
+        var summary: String? = null
+        val blocked = synchronized(logNoiseLock) {
             val state = logNoiseRates.getOrPut(prefix) { LogRate(now, 0) }
             if (now - state.windowStart >= LOG_NOISE_WINDOW_MILLIS) {
+                if (state.dropped > 0) {
+                    summary = "LOG: ⚠ $prefix 限流省略 ${state.dropped} 条" +
+                        "（${LOG_NOISE_WINDOW_MILLIS / 1000}s 窗口上限 $limit 条）"
+                }
                 state.windowStart = now
                 state.count = 0
+                state.dropped = 0
             }
-            if (state.count >= LOG_NOISE_MAX) return true
-            state.count++
+            if (state.count >= limit) {
+                state.dropped++
+                true
+            } else {
+                state.count++
+                if (state.dropped > 0) {
+                    summary = "LOG: ⚠ $prefix 限流省略 ${state.dropped} 条" +
+                        "（${LOG_NOISE_WINDOW_MILLIS / 1000}s 窗口上限 $limit 条）"
+                    state.dropped = 0
+                }
+                false
+            }
         }
-        return false
+        // 摘要行不带高频前缀，writeLog 不会再进入限流分支。
+        summary?.let { writeLog(it) }
+        return blocked
     }
 
     private fun writeLog(line: String, eventWallMs: Long? = null) {
@@ -8959,7 +8978,7 @@ object DexCarRepo {
     }
 
     /** 单行日志的限流状态（仅 [logRateLock] 内访问）。 */
-    private class LogRate(var windowStart: Long, var count: Int)
+    private class LogRate(var windowStart: Long, var count: Int, var dropped: Int = 0)
 
     private val logRateLock = Any()
     private val logRates = HashMap<String, LogRate>()
@@ -9161,6 +9180,8 @@ object DexCarRepo {
     )
     private const val LOG_NOISE_MAX = 8
     private const val LOG_NOISE_WINDOW_MILLIS = 5_000L
+    /** 个别诊断通道需要比默认 8 条/5s 更密的节奏（帧反馈 1s 多条，8 条会静默丢关键趋势）。 */
+    private val LOG_NOISE_LIMITS = mapOf("MEDIA-TIMELINE:" to 30)
 
     /** 限流表容量上限（超过就清空重建，避免长跑后无限增长）。 */
     private const val LOG_RATE_MAX_KEYS = 256

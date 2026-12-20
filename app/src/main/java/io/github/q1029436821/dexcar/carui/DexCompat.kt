@@ -130,6 +130,76 @@ internal object DexCompat {
         val errors: Map<CompatTarget, String>,
     )
 
+    internal data class CompatPreparePlan(
+        val adopted: List<Entry>,
+        val cleanup: List<Entry>,
+        val dropped: List<Entry>,
+        val enable: List<Pair<CompatTarget, OverrideState>>,
+        val external: List<CompatTarget>,
+        val unreadable: List<CompatTarget>,
+    )
+
+    /**
+     * 启动前核对恢复日志与当前系统状态，生成最小操作计划：
+     * - 已在日志里且系统回读仍为 ENABLED 的目标直接沿用（不重启进程、不重复写盘）；
+     * - 已卸载的清理记录直接丢弃；不再需要/状态不符的旧记录先还原；
+     * - 其余目标按当前真实状态记录 original 后启用。
+     */
+    internal fun planPrepare(
+        existing: List<Entry>,
+        initialDump: String,
+        installedSet: Set<String>,
+        packages: List<String> = FORCE_RESIZE_PACKAGES,
+        changeIds: List<Int> = COMPAT_CHANGE_IDS,
+    ): CompatPreparePlan {
+        val installedOrdered = packages.distinct().filter { it in installedSet }
+        val configured = installedOrdered.toSet()
+        val changeSet = changeIds.toSet()
+        val states = HashMap<CompatTarget, OverrideState>()
+        val unreadable = LinkedHashSet<CompatTarget>()
+        for (pkg in installedOrdered) {
+            for (changeId in changeIds) {
+                val target = CompatTarget(changeId, pkg)
+                val state = parseOverrideState(initialDump, pkg, changeId)
+                if (state == null) unreadable += target else states[target] = state
+            }
+        }
+        val adopted = ArrayList<Entry>()
+        val cleanup = ArrayList<Entry>()
+        val dropped = ArrayList<Entry>()
+        for (entry in existing) {
+            val target = CompatTarget(entry.changeId, entry.packageName)
+            when {
+                entry.packageName !in installedSet -> dropped += entry
+                target in unreadable -> Unit
+                entry.packageName !in configured || entry.changeId !in changeSet -> cleanup += entry
+                states[target] == OverrideState.ENABLED -> adopted += entry
+                else -> cleanup += entry
+            }
+        }
+        val adoptedTargets = adopted.map { CompatTarget(it.changeId, it.packageName) }.toSet()
+        val existingByTarget = existing.associateBy { CompatTarget(it.changeId, it.packageName) }
+        val enable = ArrayList<Pair<CompatTarget, OverrideState>>()
+        val external = ArrayList<CompatTarget>()
+        for (pkg in installedOrdered) {
+            for (changeId in changeIds) {
+                val target = CompatTarget(changeId, pkg)
+                val state = states[target] ?: continue
+                if (target in adoptedTargets) continue
+                val prior = existingByTarget[target]
+                if (prior != null) {
+                    // 旧记录待清理后重新启用，沿用旧记录里的 original，避免丢失更早的原状态。
+                    enable += target to prior.original
+                } else if (state == OverrideState.ENABLED) {
+                    external += target
+                } else {
+                    enable += target to state
+                }
+            }
+        }
+        return CompatPreparePlan(adopted, cleanup, dropped, enable, external, unreadable.toList())
+    }
+
     @Volatile private var appCtx: Context? = null
     /** 本次会话已确认启用横屏方向覆盖的包（fitTask 用：这些包全宽后会按横屏重新布局）。 */
     @Volatile private var orientationOverridden: Set<String> = emptySet()
@@ -262,18 +332,20 @@ internal object DexCompat {
         }
     }
 
+    /** 一次性追加多条记录，整批只做一次 fsync（108 次逐条 sync 在真机上要 3 秒以上）。 */
     @Synchronized
-    private fun append(entry: Entry): Boolean {
+    private fun appendAll(entries: List<Entry>): Boolean {
+        if (entries.isEmpty()) return true
         val f = file() ?: return false
         return runCatching {
             FileOutputStream(f, true).use { out ->
-                out.write((serializeEntry(entry) + "\n").toByteArray())
+                out.write(entries.joinToString("") { serializeEntry(it) + "\n" }.toByteArray())
                 out.flush()
                 out.fd.sync()
             }
             true
         }.getOrElse {
-            DexCarRepo.log("$TAG: 追加记录失败 ${it.message}")
+            DexCarRepo.log("$TAG: 批量追加记录失败 ${it.message}")
             false
         }
     }
@@ -429,9 +501,14 @@ internal object DexCompat {
     suspend fun prepare(): String = opLock.withLock { prepareLocked() }
 
     private suspend fun prepareLocked(): String {
+        orientationOverridden = emptySet()
         val out = StringBuilder()
-        val stale = restoreJournal("启动前清理残留")
-        if (stale.isNotBlank()) out.append("$TAG: $stale\n")
+        val existing = load()
+        if (existing == null) {
+            DexCarRepo.log("$TAG: 恢复日志读取失败，跳过兼容性覆盖")
+            out.append("$TAG: 恢复日志读取失败，跳过兼容性覆盖\n")
+            return out.toString()
+        }
 
         // dumpsys platform_compat 与 pm list packages 互不依赖，并发跑省一次 shell 往返。
         val (initialDump, installedSet) = coroutineScope {
@@ -450,27 +527,87 @@ internal object DexCompat {
             return out.toString()
         }
 
-        val planned = ArrayList<Pair<CompatTarget, OverrideState>>(FORCE_RESIZE_PACKAGES.size * COMPAT_CHANGE_IDS.size)
-        for (pkg in FORCE_RESIZE_PACKAGES) {
-            if (pkg !in installedSet) continue
-            for (changeId in COMPAT_CHANGE_IDS) {
-                val state = parseOverrideState(initialDump, pkg, changeId)
-                if (state == null) {
-                    DexCarRepo.log("$TAG: $pkg ${changeName(changeId)} 覆盖状态无法识别，跳过")
-                    continue
+        val plan = planPrepare(existing, initialDump, installedSet)
+        for (target in plan.unreadable) {
+            val name = changeName(target.changeId)
+            DexCarRepo.log("$TAG: ${target.packageName} $name 覆盖状态无法识别，跳过")
+            out.append("$TAG: ${target.packageName} $name 覆盖状态无法识别，跳过\n")
+        }
+
+        // 1) 还原不再需要或状态不符的旧记录（卸载的包只清日志，不跑 am）。
+        val commandsOk = HashSet<CompatTarget>()
+        val resetTargets = plan.cleanup.filter { it.original != OverrideState.DISABLED }
+            .map { CompatTarget(it.changeId, it.packageName) }
+        val disableTargets = plan.cleanup.filter { it.original == OverrideState.DISABLED }
+            .map { CompatTarget(it.changeId, it.packageName) }
+        if (resetTargets.isNotEmpty()) commandsOk += runCompatBatch("reset", resetTargets)
+        if (disableTargets.isNotEmpty()) commandsOk += runCompatBatch("disable", disableTargets)
+        val kept = ArrayList<Entry>()
+        val candidates = ArrayList<Entry>(plan.cleanup.size)
+        for (entry in plan.cleanup) {
+            val target = CompatTarget(entry.changeId, entry.packageName)
+            if (target in commandsOk) candidates += entry else kept += entry
+        }
+        var restoredCount = 0
+        if (candidates.isNotEmpty()) {
+            val afterDump = readDump()
+            if (afterDump == null) {
+                DexCarRepo.log("$TAG: 启动前还原 platform_compat 失败，保留=${candidates.size}")
+                kept += candidates
+            } else {
+                for (entry in candidates) {
+                    val after = parseOverrideState(afterDump, entry.packageName, entry.changeId)
+                    val ok = when (entry.original) {
+                        OverrideState.DEFAULT -> after == OverrideState.DEFAULT
+                        OverrideState.DISABLED -> after == OverrideState.DISABLED
+                        OverrideState.ENABLED -> after == OverrideState.ENABLED
+                    }
+                    val name = changeName(entry.changeId)
+                    if (ok) {
+                        restoredCount++
+                        val action = if (entry.original == OverrideState.DISABLED) "disable" else "reset"
+                        DexCarRepo.log(
+                            "$TAG: ${entry.packageName} $name 已还原（$action，original=${entry.original.name}）",
+                        )
+                    } else {
+                        DexCarRepo.log(
+                            "$TAG: ${entry.packageName} $name 还原校验不符 after=$after " +
+                                "original=${entry.original.name}，保留记录",
+                        )
+                        kept += entry
+                    }
                 }
-                if (state == OverrideState.ENABLED) {
-                    DexCarRepo.log("$TAG: $pkg ${changeName(changeId)} 已由外部启用，保持不动")
-                    out.append("$TAG: $pkg ${changeName(changeId)} already enabled by external\n")
-                    continue
-                }
-                // 先落盘再改系统状态；写入失败就绝不改。
-                if (!append(Entry(pkg, state, changeId))) {
-                    DexCarRepo.log("$TAG: $pkg ${changeName(changeId)} 写恢复日志失败，跳过")
-                    continue
-                }
-                planned += CompatTarget(changeId, pkg) to state
             }
+        }
+        for (entry in plan.dropped) {
+            DexCarRepo.log("$TAG: ${entry.packageName} 已卸载，清理覆盖记录")
+        }
+
+        val handledTargets = (plan.adopted + plan.cleanup + plan.dropped)
+            .map { CompatTarget(it.changeId, it.packageName) }.toSet()
+        val preserved = existing.filter { CompatTarget(it.changeId, it.packageName) !in handledTargets }
+        val remaining = (plan.adopted + preserved + kept).distinctBy { it.changeId to it.packageName }
+        if (plan.dropped.isNotEmpty() || restoredCount > 0 || kept.size != plan.cleanup.size) {
+            if (!save(remaining)) {
+                DexCarRepo.log("$TAG: 恢复日志写盘失败，跳过本次启用")
+                out.append("$TAG: 恢复日志写盘失败，跳过本次启用\n")
+                return out.toString()
+            }
+        }
+
+        // 2) 只对尚未生效的目标落盘并启用；沿用项已回读确认 ENABLED，无需重复启用/回读。
+        val remainingTargets = remaining.map { CompatTarget(it.changeId, it.packageName) }.toSet()
+        val planned = plan.enable.filter { it.first !in remainingTargets }
+        if (planned.size < plan.enable.size) {
+            DexCarRepo.log("$TAG: ${plan.enable.size - planned.size} 项目标旧记录未还原，跳过本次启用")
+        }
+        val newEntries = planned.map { (target, original) ->
+            Entry(target.packageName, original, target.changeId)
+        }
+        if (newEntries.isNotEmpty() && !appendAll(newEntries)) {
+            DexCarRepo.log("$TAG: 批量写恢复日志失败，跳过本次启用")
+            out.append("$TAG: 批量写恢复日志失败，跳过本次启用\n")
+            return out.toString()
         }
         val enabled = ArrayList<Pair<CompatTarget, OverrideState>>(planned.size)
         // 按 changeId 分批执行，单个批次超时不会连坐其它 change。
@@ -499,6 +636,18 @@ internal object DexCompat {
             DexCarRepo.log("$TAG: 本次没有成功启用任何兼容覆盖")
         }
 
+        for (entry in plan.adopted) {
+            val name = changeName(entry.changeId)
+            DexCarRepo.log("$TAG: ${entry.packageName} $name=1 original=${entry.original.name}（沿用已生效）")
+            out.append("$TAG: ${entry.packageName} $name=1 original=${entry.original.name} adopted\n")
+            if (entry.changeId in ORIENTATION_CHANGE_IDS) orientationOverridden = orientationOverridden + entry.packageName
+        }
+        for (target in plan.external) {
+            val name = changeName(target.changeId)
+            DexCarRepo.log("$TAG: ${target.packageName} $name 已由外部启用，保持不动")
+            out.append("$TAG: ${target.packageName} $name already enabled by external\n")
+        }
+
         if (enabled.isNotEmpty()) {
             val afterDump = readDump()
             if (afterDump == null) {
@@ -520,7 +669,7 @@ internal object DexCompat {
                         DexCarRepo.log(
                             "$TAG: ${target.packageName} $name 启用后回读校验失败 after=$after，保留恢复记录",
                         )
-                        out.append("$TAG: ${target.packageName} ${name} enable failed after=$after\n")
+                        out.append("$TAG: ${target.packageName} $name enable failed after=$after\n")
                     }
                 }
                 if (orientationConfirmed.isNotEmpty()) {
@@ -528,6 +677,10 @@ internal object DexCompat {
                 }
             }
         }
+        val summary = "准备 沿用=${plan.adopted.size} 还原=$restoredCount 启用=${enabled.size} " +
+            "外部=${plan.external.size} 跳过=${plan.unreadable.size} 保留=${remaining.size}"
+        DexCarRepo.log("$TAG: $summary")
+        out.append("$TAG: $summary\n")
         return out.toString()
     }
 

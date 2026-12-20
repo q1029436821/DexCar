@@ -6,8 +6,8 @@ package io.github.q1029436821.dexcar.carui
  * Thermal status comes from PowerManager:
  * 0 NONE, 1 LIGHT, 2 MODERATE, 3 SEVERE, 4 CRITICAL, 5 EMERGENCY, 6 SHUTDOWN.
  * Only MODERATE and above step the stream down; LIGHT is normal driving warmth.
- * The caps are deliberately one-way inside a session: once cooled we keep the
- * lower rate until the next connection instead of rebuilding back and forth.
+ * 热档在会话内先升后降受 ThermalRecoveryPolicy 滞回约束：只有回落到 MODERATE 及以下
+ * 并持续足够久才允许下调并触发一次受控重建，避免在临界档位之间来回重建。
  */
 data class ThermalStreamTuning(
     val level: Int,
