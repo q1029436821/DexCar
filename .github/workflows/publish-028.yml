@@ -13,23 +13,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Sync source and create release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SRC_URL: https://aka.doubaocdn.com/s/3XiUEWpDuY
-          APK_URL: https://aka.doubaocdn.com/s/o9rVO89aaY
-          APK_MD5: 4c5bbc9a28b21206eed012dd317f21ec
+      - name: Download source
         run: |
           set -euo pipefail
           echo "[1] downloading source"
           WORK="$RUNNER_TEMP/dexcar-028"
           rm -rf "$WORK" && mkdir -p "$WORK/src"
-          curl -4 -fsSL --connect-timeout 15 --max-time 180 --retry 3 "$SRC_URL" -o "$WORK/src.zip"
+          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 180 --retry 3 "https://aka.doubaocdn.com/s/3XiUEWpDuY" -o "$WORK/src.zip"
           ls -lh "$WORK/src.zip"
           unzip -q "$WORK/src.zip" -d "$WORK/src"
           test -f "$WORK/src/version.properties"
           grep -q '^versionName=0.3.0.28$' "$WORK/src/version.properties"
+      - name: Sync source
+        run: |
+          set -euo pipefail
           echo "[2] syncing source"
+          WORK="$RUNNER_TEMP/dexcar-028"
           rsync -a --delete \
             --exclude '.git' --exclude '.github/workflows' \
             --exclude 'keystore.properties' --exclude 'local.properties' --exclude '*.jks' \
@@ -41,9 +40,18 @@ jobs:
             git commit -m "Sync DexCar 0.3.0.28 source [skip ci]"
             timeout 60 git push origin HEAD:main
           fi
+      - name: Download APK
+        run: |
+          set -euo pipefail
           echo "[3] downloading apk"
-          curl -4 -fsSL --connect-timeout 15 --max-time 240 --retry 3 "$APK_URL" -o "DexCar-0.3.0.28.apk"
-          echo "$APK_MD5  DexCar-0.3.0.28.apk" | md5sum -c -
+          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 240 --retry 3 "https://aka.doubaocdn.com/s/o9rVO89aaY" -o "DexCar-0.3.0.28.apk"
+          echo "4c5bbc9a28b21206eed012dd317f21ec  DexCar-0.3.0.28.apk" | md5sum -c -
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/dexcar-028"
           cat > "$WORK/notes.md" <<'NOTES'
           DexCar 0.3.0.28（正常版）
 
