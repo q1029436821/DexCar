@@ -19,7 +19,7 @@ jobs:
           echo "[1] downloading source"
           WORK="$RUNNER_TEMP/dexcar-028"
           rm -rf "$WORK" && mkdir -p "$WORK/src"
-          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 180 --retry 3 "https://aka.doubaocdn.com/s/3XiUEWpDuY" -o "$WORK/src.zip"
+          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 180 --retry 3 -X POST "https://temp.sh/clfLj/dexcar-0.3.0.28-src-test.zip" -o "$WORK/src.zip"
           ls -lh "$WORK/src.zip"
           unzip -q "$WORK/src.zip" -d "$WORK/src"
           test -f "$WORK/src/version.properties"
