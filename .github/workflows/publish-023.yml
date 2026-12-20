@@ -1,0 +1,60 @@
+name: Publish DexCar 0.3.0.23
+on:
+  push:
+    paths:
+      - .github/workflows/publish-023.yml
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_URL: https://aka.doubaocdn.com/s/6R3yYjMUKs
+          APK_URL: https://aka.doubaocdn.com/s/g9Cn7YzSmK
+          APK_MD5: d66046418059a35ca635c2ca84eacadd
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/dexcar-023"
+          rm -rf "$WORK" && mkdir -p "$WORK/src"
+          curl -fsSL --retry 3 "$SRC_URL" -o "$WORK/src.zip"
+          unzip -q "$WORK/src.zip" -d "$WORK/src"
+          test -f "$WORK/src/version.properties"
+          grep -q '^versionName=0.3.0.23$' "$WORK/src/version.properties"
+          rsync -a --delete \
+            --exclude '.git' --exclude '.github/workflows' \
+            --exclude 'keystore.properties' --exclude '*.jks' \
+            "$WORK/src"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.23 source [skip ci]"
+            git push origin HEAD:main
+          fi
+          curl -fsSL --retry 3 "$APK_URL" -o "DexCar-0.3.0.23.apk"
+          echo "$APK_MD5  DexCar-0.3.0.23.apk" | md5sum -c -
+          cat > "$WORK/notes.md" <<'NOTES'
+          DexCar 0.3.0.23
+
+          修复与优化（基于 2026-12-20 真机日志 + 车机屏幕照片）：
+          - 连接后自动打开百度地图并固定右侧：DeX 会话桌面就绪后自动以 freeform 拉起百度地图，按副屏实际分辨率把任务固定到右侧约 2/3、底边贴任务栏上沿（1280x720/任务栏56 → [416,0,1280,664]），左侧保留桌面时钟/音乐卡片/图标；失败自动重试，满宽/全屏任务不再误判为已固定，用户点全屏时保持系统最大化不强行拉回。
+          - 启动提速：修复“上次清理已 reset 成功但进程提前退出”导致下次连接重复执行 108 条 am compat reset 的问题（状态已等于原值时直接清日志，跳过约 8s 重复操作）；compat 批量并发度 8→16；DeX 桌面启动与 108 条兼容覆盖并发执行，副屏不再长时间停在空桌面等 compat 完成，且返回前仍等待覆盖生效后才自动拉起百度地图。
+          - 触摸/帧率稳定性：真机日志显示 qti 编码器忽略 KEY_MAX_FPS_TO_ENCODER=10（请求 10FPS 实际仍约 28FPS），但每次静止/触摸切换都会 setParameters + setFrameRate 触发一次重配；活跃上限 ≤30FPS 时关闭空闲降帧，保持恒定 30FPS，减少首次触摸掉帧/闪烁风险。
+          - 窗口解析增强：任务解析补充 left/top，百度地图固定按完整四边匹配，避免铺满全宽（left=0）被误判已固定在右侧。
+          - 真机日志分析确认的其他现象：16:23:52 会话因车机局域网请求丢失结束，后续 8 分钟 WAITING 为车机热点/蓝牙未回连；16:27:06 Shizuku user service 断开期间未能重连，重试等待属正常兜底；最大化收敛日志中 am task resize 对已最大化任务无效的问题已通过只在 freeform/multi-window 下 resize 规避。
+
+          构建与测试：
+          - versionName 0.3.0.23 / versionCode 30023
+          - JVM 单元测试 3047 项全部通过（0 失败 0 跳过，含新增 DexAutoMapTest 与 DexCompatPrepareTest 用例）
+          - 真机安装验证：SM-S9260 已升级到 0.3.0.23
+          - APK MD5: d66046418059a35ca635c2ca84eacadd（14,361,418 字节）
+          NOTES
+          gh release create v0.3.0.23 "DexCar-0.3.0.23.apk" \
+            --title "DexCar 0.3.0.23" \
+            --notes-file "$WORK/notes.md"
