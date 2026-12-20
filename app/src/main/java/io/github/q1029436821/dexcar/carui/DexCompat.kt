@@ -137,6 +137,8 @@ internal object DexCompat {
         val enable: List<Pair<CompatTarget, OverrideState>>,
         val external: List<CompatTarget>,
         val unreadable: List<CompatTarget>,
+        /** 上次清理被打断但系统状态已是记录原值的条目：只清日志，不再重复跑 am compat。 */
+        val alreadyRestored: List<Entry> = emptyList(),
     )
 
     /**
@@ -167,6 +169,7 @@ internal object DexCompat {
         val adopted = ArrayList<Entry>()
         val cleanup = ArrayList<Entry>()
         val dropped = ArrayList<Entry>()
+        val alreadyRestored = ArrayList<Entry>()
         for (entry in existing) {
             val target = CompatTarget(entry.changeId, entry.packageName)
             when {
@@ -174,6 +177,7 @@ internal object DexCompat {
                 target in unreadable -> Unit
                 entry.packageName !in configured || entry.changeId !in changeSet -> cleanup += entry
                 states[target] == OverrideState.ENABLED -> adopted += entry
+                states[target] == entry.original -> alreadyRestored += entry
                 else -> cleanup += entry
             }
         }
@@ -197,7 +201,7 @@ internal object DexCompat {
                 }
             }
         }
-        return CompatPreparePlan(adopted, cleanup, dropped, enable, external, unreadable.toList())
+        return CompatPreparePlan(adopted, cleanup, dropped, enable, external, unreadable.toList(), alreadyRestored)
     }
 
     @Volatile private var appCtx: Context? = null
@@ -382,7 +386,7 @@ internal object DexCompat {
     private val safePackage = Regex("""[A-Za-z0-9_.]+""")
 
     /** 批量 `am compat` 的并发度：每块这么多 `am` 并发跑完再 wait 下一块。 */
-    private const val COMPAT_BATCH_PARALLELISM = 8
+    private const val COMPAT_BATCH_PARALLELISM = 16
 
     /**
      * 生成批量 `am compat` 脚本：按 [parallelism] 分块并发执行（每块 wait 再下一块），
@@ -583,11 +587,15 @@ internal object DexCompat {
             DexCarRepo.log("$TAG: ${entry.packageName} 已卸载，清理覆盖记录")
         }
 
-        val handledTargets = (plan.adopted + plan.cleanup + plan.dropped)
+        val handledTargets = (plan.adopted + plan.cleanup + plan.dropped + plan.alreadyRestored)
             .map { CompatTarget(it.changeId, it.packageName) }.toSet()
         val preserved = existing.filter { CompatTarget(it.changeId, it.packageName) !in handledTargets }
         val remaining = (plan.adopted + preserved + kept).distinctBy { it.changeId to it.packageName }
-        if (plan.dropped.isNotEmpty() || restoredCount > 0 || kept.size != plan.cleanup.size) {
+        if (plan.alreadyRestored.isNotEmpty()) {
+            DexCarRepo.log("$TAG: ${plan.alreadyRestored.size} 项旧记录已是原状态，直接清理日志（跳过重复 reset）")
+        }
+        if (plan.dropped.isNotEmpty() || plan.alreadyRestored.isNotEmpty() ||
+            restoredCount > 0 || kept.size != plan.cleanup.size) {
             if (!save(remaining)) {
                 DexCarRepo.log("$TAG: 恢复日志写盘失败，跳过本次启用")
                 out.append("$TAG: 恢复日志写盘失败，跳过本次启用\n")
@@ -677,8 +685,8 @@ internal object DexCompat {
                 }
             }
         }
-        val summary = "准备 沿用=${plan.adopted.size} 还原=$restoredCount 启用=${enabled.size} " +
-            "外部=${plan.external.size} 跳过=${plan.unreadable.size} 保留=${remaining.size}"
+        val summary = "准备 沿用=${plan.adopted.size} 还原=$restoredCount 已一致=${plan.alreadyRestored.size} " +
+            "启用=${enabled.size} 外部=${plan.external.size} 跳过=${plan.unreadable.size} 保留=${remaining.size}"
         DexCarRepo.log("$TAG: $summary")
         out.append("$TAG: $summary\n")
         return out.toString()

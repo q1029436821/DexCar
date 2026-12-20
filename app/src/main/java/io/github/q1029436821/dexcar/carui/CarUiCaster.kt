@@ -611,6 +611,10 @@ object CarUiCaster {
                                 fpsSustainedRebuildReason = "thermal"
                             }
                         }
+                        if (activeCap <= 30 && !fpsIdleDisabled) {
+                            fpsIdleDisabled = true
+                            DexCarRepo.log("CARUI-FPS: idle dynamic disabled activeCap=$activeCap; keep constant")
+                        }
                         val nowUptime = SystemClock.uptimeMillis()
                         val target = if (fpsIdleDisabled || fpsDynamicUnsupported) activeCap else policy.targetFps(nowUptime)
                         if (target != fpsLastTarget) {
@@ -830,6 +834,11 @@ object CarUiCaster {
         // taskId -> (边界签名, 最近一次尝试时间, 同签名已尝试次数)。resize 后系统可能延迟一拍才刷新
         // mBounds；若任务拒绝 resize，边界永远不变，没有护栏会每 350ms 重复执行 am task resize。
         val fitAttempts = HashMap<Int, Triple<String, Long, Int>>()
+        // 连接后自动拉起一次百度地图并固定在右侧；失败最多重试 3 次，用户回桌面后不再反复拉起。
+        var autoMapDone = false
+        var autoMapAttempts = 0
+        var autoMapNextAttemptAt = 0L
+        var autoMapLaunchedAt = 0L
         var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
         // 从手机主屏迁到副屏的旧任务会保留 600dpi 布局（微信只剩标题栏+底栏），
         // 检测到密度失配后冷启动重建；按包记录次数与时间，避免反复重启。
@@ -912,9 +921,9 @@ object CarUiCaster {
                 DexDisplayState.markRecentsClosed()
             }
             val stateKey = "$pkg|${activity.orEmpty()}|shade=$notificationShade|switcher=$taskSwitcher"
+            val desktop = isLauncher && !recents && !notificationShade
             if (!pkg.isNullOrEmpty() && stateKey != lastStateKey) {
                 lastStateKey = stateKey
-                val desktop = isLauncher && !recents && !notificationShade
                 DexDisplayState.setDesktopVisible(desktop)
                 dexWallpaper?.requestRender()
                 DexCarRepo.log(
@@ -922,6 +931,36 @@ object CarUiCaster {
                         "desktop=$desktop recents=$recents shade=$notificationShade switcher=$taskSwitcher " +
                         "fallback=${fastTask == null}",
                 )
+            }
+            // 连接后自动打开百度地图：只拉起一次；已经在百度地图（例如热重建保留任务）则直接进入固定流程。
+            // am start 返回成功但进程闪退/启动被拒时，桌面仍在最前，4s 后再补拉，最多 3 次。
+            if (SettingsStore.dexAutoMap) {
+                if (pkg == DexAutoMap.PACKAGE) {
+                    autoMapDone = true
+                } else {
+                    val mayLaunch = !autoMapDone && now >= autoMapNextAttemptAt
+                    val missed = autoMapDone && autoMapLaunchedAt > 0L && now - autoMapLaunchedAt >= 4_000L
+                    if (desktop && autoMapAttempts < 3 && (mayLaunch || missed)) {
+                        autoMapAttempts++
+                        val launched = runCatching { DexAutoMap.launch(id) }
+                            .getOrElse { e ->
+                                DexAutoMap.LaunchResult(false, false, "launch exception ${e.message}")
+                            }
+                        DexCarRepo.log(
+                            "DEX: 自动打开百度地图 attempt=$autoMapAttempts started=${launched.started} " +
+                                "notInstalled=${launched.notInstalled} ${launched.detail}",
+                        )
+                        if (launched.started) {
+                            autoMapDone = true
+                            autoMapLaunchedAt = now
+                            autoMapNextAttemptAt = now + 4_000L
+                        } else if (launched.notInstalled) {
+                            autoMapDone = true
+                        } else {
+                            autoMapNextAttemptAt = now + 2_500L
+                        }
+                    }
+                }
             }
             // 只有轻量解析成功的任务才带真实 taskId/边界，可执行 fitTask；完整 dump 回退仅用于状态判断。
             if (fastTask != null && currentTask != null && pkg != null && pkg.isNotEmpty() &&
@@ -955,22 +994,46 @@ object CarUiCaster {
                         fittedAt.remove(currentTask.taskId)
                         fitAttempts.remove(currentTask.taskId)
                     } else {
-                        val first = fittedAt[currentTask.taskId]
-                        val allowGrow = first == null || nowTs - first < 2_000
-                        if (first == null) fittedAt[currentTask.taskId] = nowTs
-                        val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
-                        val previous = fitAttempts[currentTask.taskId]
-                        val sameBounds = previous != null && previous.first == signature
-                        val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
-                        val exhausted = sameBounds && previous!!.third >= 3
-                        if (!coolingDown && !exhausted) {
-                            val tries = if (sameBounds) previous!!.third + 1 else 1
-                            fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
-                            runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third, allowGrow) }
-                                .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
-                        }
-                        if (fitAttempts.size > 16) {
-                            fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                        val autoMap = pkg == DexAutoMap.PACKAGE && SettingsStore.dexAutoMap
+                        if (autoMap) {
+                            val target = DexAutoMap.targetBounds(g.first, g.second, g.third)
+                            if (!DexAutoMap.matches(currentTask, target) &&
+                                DexAutoMap.isResizableMode(currentTask.mode)) {
+                                val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
+                                val previous = fitAttempts[currentTask.taskId]
+                                val sameBounds = previous != null && previous.first == signature
+                                val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
+                                val exhausted = sameBounds && previous!!.third >= 3
+                                if (!coolingDown && !exhausted) {
+                                    val tries = if (sameBounds) previous!!.third + 1 else 1
+                                    fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
+                                    runCatching { DexAutoMap.pin(currentTask, target) }
+                                        .getOrNull()?.let { DexCarRepo.log(it) }
+                                }
+                            } else if (DexAutoMap.matches(currentTask, target)) {
+                                fitAttempts.remove(currentTask.taskId)
+                            }
+                            if (fitAttempts.size > 16) {
+                                fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                            }
+                        } else {
+                            val first = fittedAt[currentTask.taskId]
+                            val allowGrow = first == null || nowTs - first < 2_000
+                            if (first == null) fittedAt[currentTask.taskId] = nowTs
+                            val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
+                            val previous = fitAttempts[currentTask.taskId]
+                            val sameBounds = previous != null && previous.first == signature
+                            val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
+                            val exhausted = sameBounds && previous!!.third >= 3
+                            if (!coolingDown && !exhausted) {
+                                val tries = if (sameBounds) previous!!.third + 1 else 1
+                                fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
+                                runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third, allowGrow) }
+                                    .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
+                            }
+                            if (fitAttempts.size > 16) {
+                                fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                            }
                         }
                     }
                 }
@@ -1217,7 +1280,10 @@ object CarUiCaster {
             downgradeCooldownMs = DOWNGRADE_COOLDOWN_MS,
         ).also { it.noteContentChanged(SystemClock.uptimeMillis()) } else null
         fpsDynamicUnsupported = false
-        fpsIdleDisabled = false
+        // 活跃上限只有 30FPS 时不做空闲降帧：实测 qti 编码器会把 KEY_MAX_FPS_TO_ENCODER=10
+        // 忽略，实际仍输出 ~28FPS，但每次静止/触摸切换都会 setParameters + setFrameRate，
+        // 既省不了多少电又会在触摸瞬间触发一次编码器重配（卡顿/掉帧）。保持恒定 30FPS 更稳。
+        fpsIdleDisabled = initialActiveFps <= 30
         fpsSustainedRebuildReason = null
         fpsAppliedLowPower = lowPower
         fpsLastTarget = initialActiveFps

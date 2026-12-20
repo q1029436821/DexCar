@@ -80,6 +80,9 @@ internal object DexWindowControl {
         val mode: String? = null,
         /** 任务内 Activity 当前生效的配置密度（dpi），来自 dumpsys 的 CurrentConfiguration。 */
         val densityDpi: Int? = null,
+        /** 任务窗口左上角；与 right/bottom 一起用于判断自由窗口是否真的落在目标区域。 */
+        val left: Int = 0,
+        val top: Int = 0,
     )
 
     private val stackTaskPattern = Regex(
@@ -141,11 +144,13 @@ internal object DexWindowControl {
             val visible: Boolean,
             val mode: String?,
         ) {
+            var left: Int = 0
             var right: Int = 0
+            var top: Int = 0
             var bottom: Int = 0
             var hasMBounds: Boolean = false
             var densityDpi: Int? = null
-            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi)
+            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi, left, top)
         }
 
         var display = -1
@@ -209,6 +214,8 @@ internal object DexWindowControl {
             // taskBounds 会短暂（甚至锁屏时长期）保留旧值，只看它会导致重复 resize 死循环。
             if (!builder.hasMBounds) {
                 dumpTaskMBounds.find(raw)?.let { match ->
+                    match.groupValues[1].toIntOrNull()?.let { builder.left = it }
+                    match.groupValues[2].toIntOrNull()?.let { builder.top = it }
                     match.groupValues[3].toIntOrNull()?.let { builder.right = it }
                     match.groupValues[4].toIntOrNull()?.let { builder.bottom = it }
                     builder.hasMBounds = true
@@ -216,6 +223,8 @@ internal object DexWindowControl {
             }
             if (!builder.hasMBounds && builder.right == 0 && builder.bottom == 0) {
                 dumpTaskBounds.find(raw)?.let { match ->
+                    builder.left = match.groupValues[1].toIntOrNull() ?: builder.left
+                    builder.top = match.groupValues[2].toIntOrNull() ?: builder.top
                     builder.right = match.groupValues[3].toIntOrNull() ?: builder.right
                     builder.bottom = match.groupValues[4].toIntOrNull() ?: builder.bottom
                 }

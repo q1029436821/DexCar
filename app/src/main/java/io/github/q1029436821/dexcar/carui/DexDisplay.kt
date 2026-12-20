@@ -5,6 +5,8 @@ import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
@@ -126,119 +128,131 @@ internal object DexDisplay {
     suspend fun prepare(displayId: Int): String = withContext(Dispatchers.IO) {
         if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX 副屏"
         activeDisplayId = displayId
-        val out = StringBuilder()
-        if (!globalSettingsPrepared) out.append(prepareGlobalSettings())
+        coroutineScope {
+            val out = StringBuilder()
+            if (!globalSettingsPrepared) out.append(prepareGlobalSettings())
 
-        // 百度地图等应用在进入竖屏导航页时会以 size compat 居中缩成一条；
-        // ignore-orientation-request 对声明 resizeableActivity=false 的进程无效，
-        // 需要在桌面和目标应用启动前写入 FORCE_RESIZE_APP 覆盖（会重启目标进程）。
-        if (!compatPrepared) {
-            val compatOut = try {
-                DexCompat.prepare()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                "DEX-COMPAT: 准备异常 ${t.javaClass.simpleName}: ${t.message}\n"
+            // 百度地图等应用在进入竖屏导航页时会以 size compat 居中缩成一条；
+            // ignore-orientation-request 对声明 resizeableActivity=false 的进程无效，
+            // 需要写入 FORCE_RESIZE_APP 覆盖（会重启目标进程）。
+            // 108 条 am compat 需要数秒；桌面先拉起、兼容覆盖并发跑，避免副屏一直黑屏/停在
+            // 空桌面等 compat。新副屏上此时只有 launcher，而 launcher 不在覆盖名单里，
+            // 不会发生“覆盖启用重启前台应用”的竞态；返回前仍会等 compat 完成，调用方
+            // 因此不会在覆盖还没生效时自动启动百度地图。
+            val compatJob = if (!compatPrepared) {
+                async {
+                    try {
+                        DexCompat.prepare()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        "DEX-COMPAT: 准备异常 ${t.javaClass.simpleName}: ${t.message}\n"
+                    }
+                }
+            } else null
+
+            // 先压制应用自己的方向请求，否则抖音/地图/银行等会按手机竖屏布局，
+            // 在 1280x720 车机屏上只占中间一条。这个开关是 per-display 的，
+            // 必须在拿到 displayId 后、应用启动前设置。set + get 合并成一次 shell。
+            val orientationCommand = "wm set-ignore-orientation-request -d $displayId true || echo SET_FAILED; " +
+                "wm get-ignore-orientation-request -d $displayId"
+            val orientation = runCatching { ShizukuTools.exec(orientationCommand, 6_000) }.getOrNull()
+            out.append("$orientationCommand => exit=${orientation?.code} out=${orientation?.out?.take(100)}\n")
+            DexCarRepo.log(
+                "DEX: orientation display=$displayId exit=${orientation?.code} " +
+                    "out=${orientation?.out?.take(100)} err=${orientation?.err?.take(100)}",
+            )
+
+            // 这三项是三星 DeX 在副屏上进入桌面模式的开关；不同 One UI 版本可能只认其中一项。
+            // 先写 global，再用 wm 把新 display 标记成 windowing mode 5（DeX）。三项一次 shell 写完。
+            if (appliedKeys.isNotEmpty()) {
+                out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
             }
-            val compatFailed = compatOut.contains("platform_compat 读取失败") ||
-                compatOut.contains("已安装应用列表读取失败") ||
-                compatOut.contains("恢复日志读取失败") ||
-                compatOut.contains("恢复日志写盘失败") ||
-                compatOut.contains("写恢复日志失败") ||
-                compatOut.contains("准备异常")
-            if (!compatFailed) compatPrepared = true
-            out.append(compatOut)
-        }
-
-        // 先压制应用自己的方向请求，否则抖音/地图/银行等会按手机竖屏布局，
-        // 在 1280x720 车机屏上只占中间一条。这个开关是 per-display 的，
-        // 必须在拿到 displayId 后、应用启动前设置。set + get 合并成一次 shell。
-        val orientationCommand = "wm set-ignore-orientation-request -d $displayId true || echo SET_FAILED; " +
-            "wm get-ignore-orientation-request -d $displayId"
-        val orientation = runCatching { ShizukuTools.exec(orientationCommand, 6_000) }.getOrNull()
-        out.append("$orientationCommand => exit=${orientation?.code} out=${orientation?.out?.take(100)}\n")
-        DexCarRepo.log(
-            "DEX: orientation display=$displayId exit=${orientation?.code} " +
-                "out=${orientation?.out?.take(100)} err=${orientation?.err?.take(100)}",
-        )
-
-        // 这三项是三星 DeX 在副屏上进入桌面模式的开关；不同 One UI 版本可能只认其中一项。
-        // 先写 global，再用 wm 把新 display 标记成 windowing mode 5（DeX）。三项一次 shell 写完。
-        if (appliedKeys.isNotEmpty()) {
-            out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
-        }
-        // 任务栏常驻：不再用 immersive 覆盖系统 bar，让应用按 DexTaskbarWindow 提供的
-        // inset 自己让出底部高度（全屏应用也不会被挡住）。只摘掉旧版本写进去的那一项，
-        // 不整键删除——policy_control 里可能还有用户自己的其它策略。
-        if (!journalUsable) {
-            DexCarRepo.log("DEX: 恢复日志不可用，跳过 policy_control 清理")
-        } else if ("global|policy_control" in pendingKeys) {
-            // 上次清理没恢复干净时，再建一条同键记录会把“已经被改过的值”当原值。
-            DexCarRepo.log("DEX: policy_control 存在未解决记录，跳过旧策略清理")
-        } else when (val policyRead = DexSettingsJournal.read("global", "policy_control")) {
-            is DexSettingsJournal.ReadResult.Fail ->
-                DexCarRepo.log("DEX: policy_control 读取失败（${policyRead.reason}），保持不动")
-            is DexSettingsJournal.ReadResult.Ok -> {
-                val current = policyRead.value
-                if (current != null && current.contains(LEGACY_POLICY_MARK)) {
-                    val cleaned = current.split(":").map { it.trim() }
-                        .filter { it.isNotEmpty() && !it.contains(LEGACY_POLICY_MARK) }
-                        .joinToString(":")
-                        .takeIf { it.isNotEmpty() }
-                    val id = DexSettingsJournal.record("global", "policy_control", current, cleaned)
-                    if (id != null) {
-                        sessionEntries = sessionEntries +
-                            DexJournalCodec.Entry(id, "global", "policy_control", current, cleaned)
-                        out.append(
-                            if (cleaned == null) {
-                                run("settings delete global policy_control")
-                            } else {
-                                run("settings put global policy_control " + quote(cleaned))
-                            },
-                        )
-                    } else {
-                        DexCarRepo.log("DEX: policy_control 日志写入失败，保留原值")
+            // 任务栏常驻：不再用 immersive 覆盖系统 bar，让应用按 DexTaskbarWindow 提供的
+            // inset 自己让出底部高度（全屏应用也不会被挡住）。只摘掉旧版本写进去的那一项，
+            // 不整键删除——policy_control 里可能还有用户自己的其它策略。
+            if (!journalUsable) {
+                DexCarRepo.log("DEX: 恢复日志不可用，跳过 policy_control 清理")
+            } else if ("global|policy_control" in pendingKeys) {
+                // 上次清理没恢复干净时，再建一条同键记录会把“已经被改过的值”当原值。
+                DexCarRepo.log("DEX: policy_control 存在未解决记录，跳过旧策略清理")
+            } else when (val policyRead = DexSettingsJournal.read("global", "policy_control")) {
+                is DexSettingsJournal.ReadResult.Fail ->
+                    DexCarRepo.log("DEX: policy_control 读取失败（${policyRead.reason}），保持不动")
+                is DexSettingsJournal.ReadResult.Ok -> {
+                    val current = policyRead.value
+                    if (current != null && current.contains(LEGACY_POLICY_MARK)) {
+                        val cleaned = current.split(":").map { it.trim() }
+                            .filter { it.isNotEmpty() && !it.contains(LEGACY_POLICY_MARK) }
+                            .joinToString(":")
+                            .takeIf { it.isNotEmpty() }
+                        val id = DexSettingsJournal.record("global", "policy_control", current, cleaned)
+                        if (id != null) {
+                            sessionEntries = sessionEntries +
+                                DexJournalCodec.Entry(id, "global", "policy_control", current, cleaned)
+                            out.append(
+                                if (cleaned == null) {
+                                    run("settings delete global policy_control")
+                                } else {
+                                    run("settings put global policy_control " + quote(cleaned))
+                                },
+                            )
+                        } else {
+                            DexCarRepo.log("DEX: policy_control 日志写入失败，保留原值")
+                        }
                     }
                 }
             }
-        }
-        // One UI 8 会把外接屏强行改成 3120x1440 之类的桌面分辨率，720P 车机
-        // 上桌面会只占左上角。先标记 windowing mode 5 再立刻把显示尺寸恢复成物理分辨率
-        // （两条 wm 合并成一次 shell），启动桌面后再补一次，部分固件会在 DeX 启动后再次改写。
-        out.append(
-            run(
-                "wm set-display-windowing-mode -d $displayId 5; wm size reset -d $displayId",
-            ),
-        )
-        delay(300)
-        // 只用三星原生 DeX 桌面。
-        out.append(launchSamsungDesktop(displayId))
-        delay(900)
-        // 部分 One UI 8 固件在桌面启动后再次把副屏改成 3120x1440，再 reset 一次。
-        out.append(run("wm size reset -d $displayId"))
-        delay(350)
-        // 有些固件必须等 DeX 服务启动后才接受 SECONDARY_HOME，再补一次作为兜底。
-        // 一次 topTask 同时用于桌面判定与日志，不再重复 dump。
-        val top = DexWindowControl.topTask(displayId)
-        val homeOnDisplay = isHomeTask(top)
-        DexDisplayState.setDesktopVisible(homeOnDisplay)
-        DexCarRepo.log(
-            "DEX: home display=$displayId ok=$homeOnDisplay " +
-                "top=${top.packageName}/${top.activity?.take(80)} task=${top.taskId}",
-        )
-        if (!homeOnDisplay) {
-            out.append(launchSamsungDesktop(displayId))
-            delay(500)
-            val retryTop = DexWindowControl.topTask(displayId)
-            // 第二次拉起后必须重新判定，否则桌面上来了、状态还停在第一次的失败上。
-            val retryHome = isHomeTask(retryTop)
-            if (retryHome) DexDisplayState.setDesktopVisible(true)
-            DexCarRepo.log(
-                "DEX: home retry display=$displayId ok=$retryHome " +
-                    "top=${retryTop.packageName}/${retryTop.activity?.take(80)}",
+            // One UI 8 会把外接屏强行改成 3120x1440 之类的桌面分辨率，720P 车机
+            // 上桌面会只占左上角。先标记 windowing mode 5 再立刻把显示尺寸恢复成物理分辨率
+            // （两条 wm 合并成一次 shell），启动桌面后再补一次，部分固件会在 DeX 启动后再次改写。
+            out.append(
+                run(
+                    "wm set-display-windowing-mode -d $displayId 5; wm size reset -d $displayId",
+                ),
             )
+            delay(300)
+            // 只用三星原生 DeX 桌面。
+            out.append(launchSamsungDesktop(displayId))
+            delay(900)
+            // 部分 One UI 8 固件在桌面启动后再次把副屏改成 3120x1440，再 reset 一次。
+            out.append(run("wm size reset -d $displayId"))
+            delay(350)
+            // 有些固件必须等 DeX 服务启动后才接受 SECONDARY_HOME，再补一次作为兜底。
+            // 一次 topTask 同时用于桌面判定与日志，不再重复 dump。
+            val top = DexWindowControl.topTask(displayId)
+            val homeOnDisplay = isHomeTask(top)
+            DexDisplayState.setDesktopVisible(homeOnDisplay)
+            DexCarRepo.log(
+                "DEX: home display=$displayId ok=$homeOnDisplay " +
+                    "top=${top.packageName}/${top.activity?.take(80)} task=${top.taskId}",
+            )
+            if (!homeOnDisplay) {
+                out.append(launchSamsungDesktop(displayId))
+                delay(500)
+                val retryTop = DexWindowControl.topTask(displayId)
+                // 第二次拉起后必须重新判定，否则桌面上来了、状态还停在第一次的失败上。
+                val retryHome = isHomeTask(retryTop)
+                if (retryHome) DexDisplayState.setDesktopVisible(true)
+                DexCarRepo.log(
+                    "DEX: home retry display=$displayId ok=$retryHome " +
+                        "top=${retryTop.packageName}/${retryTop.activity?.take(80)}",
+                )
+            }
+
+            val compatOut = compatJob?.await()
+            if (compatOut != null) {
+                val compatFailed = compatOut.contains("platform_compat 读取失败") ||
+                    compatOut.contains("已安装应用列表读取失败") ||
+                    compatOut.contains("恢复日志读取失败") ||
+                    compatOut.contains("恢复日志写盘失败") ||
+                    compatOut.contains("写恢复日志失败") ||
+                    compatOut.contains("准备异常")
+                if (!compatFailed) compatPrepared = true
+                out.append(compatOut)
+            }
+            out.toString()
         }
-        return@withContext out.toString()
     }
 
     private suspend fun launchSamsungDesktop(displayId: Int): String =

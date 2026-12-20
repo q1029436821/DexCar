@@ -48,6 +48,34 @@ class DexCompatPrepareTest {
     }
 
     @Test
+    fun `stale journal entry already at original default is cleared without redundant am reset`() {
+        // 上次清理已经 reset 成功、但在清日志前进程被杀：系统状态回到 DEFAULT（与记录原值一致），
+        // 再跑 108 条 am compat reset 只会白等约 8 秒并拖慢副屏启动。
+        val dump = changeLine(resize)
+        val existing = listOf(DexCompat.Entry("com.a", DexCompat.OverrideState.DEFAULT, resize))
+        val plan = DexCompat.planPrepare(existing, dump, setOf("com.a"), listOf("com.a"), listOf(resize))
+        assertTrue(plan.cleanup.isEmpty())
+        assertEquals(existing, plan.alreadyRestored)
+        assertEquals(
+            listOf(DexCompat.CompatTarget(resize, "com.a") to DexCompat.OverrideState.DEFAULT),
+            plan.enable,
+        )
+    }
+
+    @Test
+    fun `stale journal entry already at original disabled is cleared without redundant am disable`() {
+        val dump = changeLine(resize, "com.a=false")
+        val existing = listOf(DexCompat.Entry("com.a", DexCompat.OverrideState.DISABLED, resize))
+        val plan = DexCompat.planPrepare(existing, dump, setOf("com.a"), listOf("com.a"), listOf(resize))
+        assertTrue(plan.cleanup.isEmpty())
+        assertEquals(existing, plan.alreadyRestored)
+        assertEquals(
+            listOf(DexCompat.CompatTarget(resize, "com.a") to DexCompat.OverrideState.DISABLED),
+            plan.enable,
+        )
+    }
+
+    @Test
     fun `entry removed from configured package list is cleaned and not re-enabled`() {
         val dump = changeLine(resize, "com.a=true")
         val existing = listOf(DexCompat.Entry("com.a", DexCompat.OverrideState.DEFAULT, resize))
