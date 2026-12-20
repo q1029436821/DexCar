@@ -179,4 +179,22 @@
     <string name="hud_signal_yellow">Yellow %1$ds</string>
     <string name="hud_signal_straight">Straight %1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
+    <string name="car_recents_title">Recent apps</string>
+    <string name="car_recents_count">%1$d running apps</string>
+    <string name="car_recents_loading">Loading apps…</string>
+    <string name="car_recents_empty_title">No recent apps</string>
+    <string name="car_recents_empty_hint">Open an app, then tap Recents in the taskbar</string>
+    <string name="car_recents_error_title">Could not load recent apps</string>
+    <string name="car_recents_retry">Retry</string>
+    <string name="car_recents_refresh">Refresh</string>
+    <string name="car_recents_clear_all">Clear all</string>
+    <string name="car_recents_clear_confirm">Tap again to confirm</string>
+    <string name="car_recents_clear_progress">Clearing…</string>
+    <string name="car_recents_done">Back</string>
+    <string name="car_recents_recent">Recent</string>
+    <string name="car_recents_running">Running</string>
+    <string name="car_recents_hint_recent">Last foreground app</string>
+    <string name="car_recents_hint_running">Tap to switch</string>
+    <string name="car_recents_switch_failed">Could not switch app, try again</string>
+    <string name="car_recents_footer">Tap a card to switch · Taskbar stays available</string>
 </resources>

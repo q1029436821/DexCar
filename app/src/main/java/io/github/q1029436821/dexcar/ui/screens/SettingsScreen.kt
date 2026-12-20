@@ -256,7 +256,6 @@ private fun DisplaySection(connected: Boolean) {
 
         SectionDivider()
         var autoMapApp by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapApp) }
-        var mapSide by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapSide) }
         Text("连接后自动打开地图", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(8.dp))
         AdaptiveChoiceGroup(
@@ -269,22 +268,10 @@ private fun DisplaySection(connected: Boolean) {
             },
         )
         Text(
-            "默认关闭。开启后 DeX 桌面就绪时自动打开所选地图，窗口宽度跟随车机屏幕可用高度自适应（可用高度多少，宽度就多少），其余区域留给桌面；若未安装所选地图会自动跳过。",
+            "默认关闭。开启后连接 DeX 时自动以全屏打开所选地图；可正常全屏使用、返回或关闭，关闭地图回到桌面后不会再次自动拉起。若未安装所选地图会自动跳过。",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )
-        if (autoMapApp == "amap" || autoMapApp == "baidu") {
-            Spacer(Modifier.height(8.dp))
-            AdaptiveChoiceGroup(
-                options = listOf("right" to "右侧区域", "left" to "左侧区域"),
-                selected = if (mapSide == "left") "left" else "right",
-                onSelect = {
-                    mapSide = it
-                    SettingsStore.dexAutoMapSide = it
-                    SettingsRevision.bump()
-                },
-            )
-        }
     }
 }
 

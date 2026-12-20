@@ -234,6 +234,227 @@ internal object DexWindowControl {
         return visibleRecents ?: visibleApp ?: visibleLauncher ?: fallback
     }
 
+    private const val SELF_PACKAGE = "io.github.q1029436821.dexcar"
+    private val recentTaskTypePattern = Regex("""\btype=(\w+)""")
+
+    /**
+     * 从过滤后的 `dumpsys activity activities` 中列出目标副屏上的应用任务（最近使用/运行中），
+     * 顺序与系统一致：顶层在前。只保留应用叶子任务：
+     * - 跳过 Organizer 容器（type=undefined / home / recents）以及 launcher 桌面、本应用面板；
+     * - 同一包多任务时保留最靠前的一个，避免同一应用重复占多张卡片；
+     * - 不要求 visible=true，因为除当前顶层外的应用都会被系统标成 invisible。
+     */
+    internal fun parseRecentTasks(
+        out: String,
+        displayId: Int,
+        excludePackages: Set<String> = setOf(SELF_PACKAGE),
+    ): List<DeckTask> {
+        class Builder(
+            val taskId: Int,
+            var packageName: String,
+            var activity: String?,
+            val visible: Boolean,
+            val mode: String?,
+            val type: String?,
+        ) {
+            fun build() = DeckTask(taskId, packageName, 0, 0, activity, mode, null, 0, 0)
+        }
+
+        var display = -1
+        var current: Builder? = null
+        val tasks = ArrayList<DeckTask>()
+        val seenPackages = HashSet<String>()
+        fun flush() {
+            val b = current ?: return
+            current = null
+            if (display != displayId) return
+            val pkg = b.packageName.trim()
+            if (pkg.isEmpty() || pkg == LAUNCHER_PACKAGE || pkg in excludePackages) return
+            if (pkg == "android" || pkg.startsWith("com.android.systemui")) return
+            val type = b.type
+            if (type == "home" || type == "recents" || type == "undefined") return
+            if (!seenPackages.add(pkg)) return
+            tasks += b.build()
+        }
+        for (raw in out.lineSequence()) {
+            if (raw.trim() == "ActivityTaskSupervisor state:") break
+            val header = dumpDisplayHeader.find(raw)
+            if (header != null) {
+                flush()
+                display = header.groupValues[1].toIntOrNull() ?: -1
+                continue
+            }
+            if (display != displayId) continue
+            val taskMatch = dumpTaskPattern.find(raw)
+            if (taskMatch != null) {
+                flush()
+                val id = taskMatch.groupValues[1].toIntOrNull() ?: continue
+                val intent = dumpTaskIntent.find(raw)
+                val pkg = intent?.groupValues?.get(1)
+                    ?: dumpTaskApp.find(raw)?.groupValues?.get(1)
+                    ?: ""
+                val visible = dumpTaskVisible.find(raw)?.groupValues?.get(1) != "false"
+                val mode = dumpTaskMode.find(raw)?.groupValues?.get(1)
+                val type = recentTaskTypePattern.find(raw)?.groupValues?.get(1)
+                current = Builder(
+                    taskId = id,
+                    packageName = pkg,
+                    activity = intent?.groupValues?.get(2),
+                    visible = visible,
+                    mode = mode,
+                    type = type,
+                )
+                continue
+            }
+            val builder = current ?: continue
+            dumpResumedActivity.find(raw)?.let { match ->
+                builder.packageName = match.groupValues[1]
+                builder.activity = match.groupValues[2].trim()
+            }
+        }
+        flush()
+        return tasks
+    }
+
+    /**
+     * 列出副屏上的应用任务。优先用轻量过滤 dump；只有过滤输出里没有该 Display 段
+     * （命令失败/被截断）才回退一次完整 dump，避免每次都读 ~100KB。
+     */
+    suspend fun recentTasks(
+        displayId: Int,
+        excludePackages: Set<String> = setOf(SELF_PACKAGE),
+    ): List<DeckTask> {
+        val filtered = runCatching { ShizukuTools.exec(TASK_DUMP_COMMAND, 4_000).out }.getOrNull().orEmpty()
+        val hasDisplay = Regex("""(?m)^\s*Display #$displayId\b""").containsMatchIn(filtered)
+        if (hasDisplay) return parseRecentTasks(filtered, displayId, excludePackages)
+        if (filtered.isNotBlank()) return emptyList()
+        val full = runCatching { ShizukuTools.exec("dumpsys activity activities", 8_000).out }
+            .getOrDefault("")
+        return parseRecentTasks(full, displayId, excludePackages)
+    }
+
+    /**
+     * 从过滤后的 activity dump 里找目标副屏的 launcher Home 任务 id。
+     * 三星副屏桌面通常是 `type=home` 的 SecondaryLauncher 任务；RecentsActivity 属于同包但必须排除。
+     */
+    internal fun parseLauncherHomeTaskId(out: String, displayId: Int): Int {
+        var display = -1
+        var candidate = -1
+        var isHome = false
+        var found = -1
+        fun flush() {
+            if (display == displayId && isHome && candidate > 0) found = candidate
+        }
+        for (raw in out.lineSequence()) {
+            if (raw.trim() == "ActivityTaskSupervisor state:") break
+            val header = dumpDisplayHeader.find(raw)
+            if (header != null) {
+                flush()
+                display = header.groupValues[1].toIntOrNull() ?: -1
+                candidate = -1
+                isHome = false
+                continue
+            }
+            if (display != displayId) continue
+            val task = dumpTaskPattern.find(raw)
+            if (task != null) {
+                flush()
+                candidate = task.groupValues[1].toIntOrNull() ?: -1
+                isHome = raw.contains("type=home") ||
+                    (raw.contains("com.sec.android.app.launcher") &&
+                        !raw.contains("RecentsActivity", ignoreCase = true))
+                continue
+            }
+            if (candidate <= 0) continue
+            if (raw.contains("RecentsActivity", ignoreCase = true)) {
+                isHome = false
+            } else if (raw.contains("SecondaryLauncher")) {
+                isHome = true
+            }
+        }
+        flush()
+        return found
+    }
+
+    /** 读取目标副屏的 launcher Home 任务 id；读取/解析失败返回 -1。 */
+    suspend fun launcherHomeTaskId(displayId: Int): Int {
+        val out = runCatching { ShizukuTools.exec(TASK_DUMP_COMMAND, 4_000).out }.getOrNull()
+            ?: return -1
+        return parseLauncherHomeTaskId(out, displayId)
+    }
+
+    /** 由包名 + 顶层 Activity 拼出 `am start -n` 可用的 component。 */
+    internal fun taskComponent(task: DeckTask): String? {
+        val pkg = task.packageName.trim().ifEmpty { return null }
+        val raw = task.activity?.substringBefore('{')?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val cls = when {
+            raw.startsWith("$pkg.") -> raw
+            raw.startsWith(".") -> pkg + raw
+            raw.contains(".") -> raw
+            else -> "$pkg.$raw"
+        }
+        return "$pkg/$cls"
+    }
+
+    /** 轻量判定 am 命令是否实际失败了；`am` 许多错误仍返回 exit=0，不能只看 exit code。 */
+    internal fun commandFailed(code: Int, out: String, err: String): Boolean {
+        if (code != 0) return true
+        val text = (out + "\n" + err).lowercase()
+        return "unknown command" in text || "error:" in text || "exception" in text ||
+            "failure calling service" in text || "does not exist" in text ||
+            "no activities found" in text
+    }
+
+    /**
+     * 切换回指定任务：按 `am task focus` → `am task move-to-front` → 按原 Activity
+     * `am start --display ... -f REORDER_TO_FRONT` 逐级兜底，并回读顶层任务校验。
+     * 返回执行结果摘要（写日志用），成功时以 via=... 开头。
+     */
+    suspend fun bringTaskToFront(task: DeckTask, displayId: Int): String {
+        val component = taskComponent(task)
+        data class Attempt(val via: String, val command: String, val allowNewTaskId: Boolean)
+        val attempts = buildList {
+            add(Attempt("task_focus", "am task focus ${task.taskId}", false))
+            add(Attempt("task_move_to_front", "am task move-to-front ${task.taskId}", false))
+            if (component != null) {
+                add(
+                    Attempt(
+                        "am_start_reorder",
+                        "am start --display $displayId --user 0 -n ${io.github.q1029436821.dexcar.shizuku.shellQuote(component)} -f 0x00020000",
+                        true,
+                    ),
+                )
+            }
+        }
+        var last = "no_attempt"
+        for (attempt in attempts) {
+            val r = runCatching { ShizukuTools.exec(attempt.command, 4_000) }.getOrNull()
+            last = "${attempt.via}(exit=${r?.code} out=${r?.out?.trim()?.take(60)} err=${r?.err?.trim()?.take(40)})"
+            if (r == null || commandFailed(r.code, r.out, r.err)) continue
+            var top: DeckTask? = null
+            for (poll in 0 until 3) {
+                kotlinx.coroutines.delay(if (poll == 0) 150 else 130)
+                top = runCatching { topTaskFast(displayId) }.getOrNull()
+                val matched = top != null && (
+                    top.taskId == task.taskId ||
+                        (attempt.allowNewTaskId && top.packageName == task.packageName))
+                if (matched) return "${attempt.via} top=${top?.taskId} pkg=${top?.packageName}"
+                if (top != null && top.activity?.contains("CarRecentsActivity") != true &&
+                    top.packageName != SELF_PACKAGE) break
+            }
+        }
+        return "failed last=$last"
+    }
+
+    /** 关闭/清理单个任务；`am stack remove` 失败时退回 `am task remove`。 */
+    suspend fun removeTask(taskId: Int): Boolean {
+        for (command in listOf("am stack remove $taskId", "am task remove $taskId")) {
+            val r = runCatching { ShizukuTools.exec(command, 4_000) }.getOrNull() ?: continue
+            if (!commandFailed(r.code, r.out, r.err)) return true
+        }
+        return false
+    }
+
     /** 用过滤后的 `dumpsys activity activities` 轻量读取副屏最上层任务，含 taskId 和真实 bounds。 */
     suspend fun topTaskFast(displayId: Int): DeckTask? {
         val out = runCatching { ShizukuTools.exec(TASK_DUMP_COMMAND, 4_000).out }.getOrNull()

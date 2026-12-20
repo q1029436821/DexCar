@@ -545,10 +545,6 @@ object SettingsStore {
             if (value == "amap" || value == "baidu") value else "off",
         ).apply()
 
-    /** 自动地图停靠侧：right（默认）或 left；窗口大小由 DexAutoMap 按车机屏幕自适应计算。 */
-    var dexAutoMapSide: String
-        get() = p().getString("dex_auto_map_side", "right") ?: "right"
-        set(value) = p().edit().putString("dex_auto_map_side", if (value == "left") "left" else "right").apply()
     val carLifeMode: Boolean get() = io.github.q1029436821.dexcar.session.CarLifeSourcePolicy.isGateway(carSource)
 
     var carRingtone: Boolean
