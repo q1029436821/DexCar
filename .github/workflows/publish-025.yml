@@ -1,0 +1,72 @@
+name: Publish DexCar 0.3.0.25
+on:
+  push:
+    paths:
+      - .github/workflows/publish-025.yml
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_URL: https://aka.doubaocdn.com/s/8PeTBBFmTt
+          APK_URL: https://aka.doubaocdn.com/s/B3xRGGkXYp
+          APK_MD5: ad3104723fdd6da41860d63f8fb3d45e
+        run: |
+          set -euo pipefail
+          echo "[1] downloading source"
+          WORK="$RUNNER_TEMP/dexcar-025"
+          rm -rf "$WORK" && mkdir -p "$WORK/src"
+          curl -4 -fsSL --connect-timeout 15 --max-time 180 --retry 3 "$SRC_URL" -o "$WORK/src.zip"
+          ls -lh "$WORK/src.zip"
+          unzip -q "$WORK/src.zip" -d "$WORK/src"
+          test -f "$WORK/src/version.properties"
+          grep -q '^versionName=0.3.0.25$' "$WORK/src/version.properties"
+          echo "[2] syncing source"
+          rsync -a --delete \
+            --exclude '.git' --exclude '.github/workflows' \
+            --exclude 'keystore.properties' --exclude '*.jks' \
+            "$WORK/src"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.25 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+          echo "[3] downloading apk"
+          curl -4 -fsSL --connect-timeout 15 --max-time 240 --retry 3 "$APK_URL" -o "DexCar-0.3.0.25.apk"
+          echo "$APK_MD5  DexCar-0.3.0.25.apk" | md5sum -c -
+          cat > "$WORK/notes.md" <<'NOTES'
+          DexCar 0.3.0.25（正常版）
+
+          自动地图支持高德地图 / 百度地图，由用户自行选择：
+          - 设置 → 画面 → 连接后自动打开地图：可选“关闭 / 高德地图 / 百度地图”，默认关闭。
+          - 选择高德地图（com.autonavi.minimap）或百度地图（com.baidu.BaiduMap）后，DeX 桌面就绪时自动以 freeform 打开对应地图，并按车机屏幕可用高度自适应窗口宽度（可用高度多少，宽度就多少），可选右侧/左侧区域。
+          - 连接中切换地图或关闭会重置尝试状态：切换到另一款地图会立即重新拉起并校准；未安装所选地图时直接跳过，不影响正常桌面使用。
+          - 兼容 0.3.0.24 的设置：旧版开启过自动百度地图的用户自动迁移为“百度地图”，无需重新设置。
+          - 仅在 freeform/多窗口状态执行四边校准；用户手动最大化/全屏时不强行拉回；失败最多重试 3 次。
+
+          保留本版真机日志修复：
+          - 活跃上限 ≤30FPS 时禁用空闲降帧，保持恒定 30FPS，避免 qti 编码器忽略 10FPS 限制却反复重配造成触摸掉帧/闪烁。
+          - DexCompat 清理新增“状态已一致”分类，跳过上次已 reset 成功的 108 条重复 reset；批量并发 8→16；桌面启动与兼容覆盖并发执行，返回前等待兼容完成。
+
+          构建与测试：
+          - versionName 0.3.0.25 / versionCode 30025
+          - JVM 单元测试 3051 项全部通过（0 失败 0 跳过）
+          - APK MD5: ad3104723fdd6da41860d63f8fb3d45e（14,361,418 字节）
+          NOTES
+          echo "[4] creating release"
+          if gh release view v0.3.0.25 >/dev/null 2>&1; then
+            gh release upload v0.3.0.25 "DexCar-0.3.0.25.apk" --clobber
+          else
+            gh release create v0.3.0.25 "DexCar-0.3.0.25.apk" --title "DexCar 0.3.0.25" --notes-file "$WORK/notes.md"
+          fi
+          echo "[5] done"
