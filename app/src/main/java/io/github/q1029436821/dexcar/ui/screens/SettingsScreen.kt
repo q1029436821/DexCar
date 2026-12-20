@@ -241,23 +241,25 @@ private fun DisplaySection(connected: Boolean) {
         )
 
         SectionDivider()
-        var autoMap by remember(revision) { mutableStateOf(SettingsStore.dexAutoMap) }
+        var autoMapApp by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapApp) }
         var mapSide by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapSide) }
-        SwitchLine(
-            title = "连接后自动打开百度地图",
-            checked = autoMap,
-            onCheckedChange = {
-                autoMap = it
-                SettingsStore.dexAutoMap = it
+        Text("连接后自动打开地图", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(8.dp))
+        AdaptiveChoiceGroup(
+            options = listOf("off" to "关闭", "amap" to "高德地图", "baidu" to "百度地图"),
+            selected = if (autoMapApp == "amap" || autoMapApp == "baidu") autoMapApp else "off",
+            onSelect = {
+                autoMapApp = it
+                SettingsStore.dexAutoMapApp = it
                 SettingsRevision.bump()
             },
         )
         Text(
-            "默认关闭。开启后 DeX 桌面就绪时自动打开百度地图，窗口宽度跟随车机屏幕可用高度自适应（可用高度多少，宽度就多少），其余区域留给桌面；位置可自行选择。",
+            "默认关闭。开启后 DeX 桌面就绪时自动打开所选地图，窗口宽度跟随车机屏幕可用高度自适应（可用高度多少，宽度就多少），其余区域留给桌面；若未安装所选地图会自动跳过。",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )
-        if (autoMap) {
+        if (autoMapApp == "amap" || autoMapApp == "baidu") {
             Spacer(Modifier.height(8.dp))
             AdaptiveChoiceGroup(
                 options = listOf("right" to "右侧区域", "left" to "左侧区域"),

@@ -834,11 +834,12 @@ object CarUiCaster {
         // taskId -> (边界签名, 最近一次尝试时间, 同签名已尝试次数)。resize 后系统可能延迟一拍才刷新
         // mBounds；若任务拒绝 resize，边界永远不变，没有护栏会每 350ms 重复执行 am task resize。
         val fitAttempts = HashMap<Int, Triple<String, Long, Int>>()
-        // 用户开启后自动拉起一次百度地图并按屏幕自适应固定；失败最多重试 3 次，用户回桌面后不再反复拉起。
+        // 用户开启后自动拉起所选地图（高德/百度）并按屏幕自适应固定；失败最多重试 3 次，用户回桌面后不再反复拉起。
         var autoMapDone = false
         var autoMapAttempts = 0
         var autoMapNextAttemptAt = 0L
         var autoMapLaunchedAt = 0L
+        var autoMapBoundPkg: String? = null
         var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
         // 从手机主屏迁到副屏的旧任务会保留 600dpi 布局（微信只剩标题栏+底栏），
         // 检测到密度失配后冷启动重建；按包记录次数与时间，避免反复重启。
@@ -932,23 +933,34 @@ object CarUiCaster {
                         "fallback=${fastTask == null}",
                 )
             }
-            // 连接后自动打开百度地图：只拉起一次；已经在百度地图（例如热重建保留任务）则直接进入固定流程。
+            // 连接后自动打开所选地图（高德/百度）：只拉起一次；已在前台（例如热重建保留任务）则直接进入固定流程。
+            // 用户在连接中切换地图/关闭时重置尝试状态，切到另一款地图会立即重新拉起并校准。
+            val autoMapApp = SettingsStore.dexAutoMapApp
+            val autoMapPkg = DexAutoMap.packageFor(autoMapApp)
+            if (autoMapPkg != autoMapBoundPkg) {
+                autoMapBoundPkg = autoMapPkg
+                autoMapDone = false
+                autoMapAttempts = 0
+                autoMapNextAttemptAt = 0L
+                autoMapLaunchedAt = 0L
+                fitAttempts.clear()
+            }
             // am start 返回成功但进程闪退/启动被拒时，桌面仍在最前，4s 后再补拉，最多 3 次。
-            if (SettingsStore.dexAutoMap) {
-                if (pkg == DexAutoMap.PACKAGE) {
+            if (autoMapPkg != null) {
+                if (pkg == autoMapPkg) {
                     autoMapDone = true
                 } else {
                     val mayLaunch = !autoMapDone && now >= autoMapNextAttemptAt
                     val missed = autoMapDone && autoMapLaunchedAt > 0L && now - autoMapLaunchedAt >= 4_000L
                     if (desktop && autoMapAttempts < 3 && (mayLaunch || missed)) {
                         autoMapAttempts++
-                        val launched = runCatching { DexAutoMap.launch(id) }
+                        val launched = runCatching { DexAutoMap.launch(id, autoMapPkg) }
                             .getOrElse { e ->
                                 DexAutoMap.LaunchResult(false, false, "launch exception ${e.message}")
                             }
                         DexCarRepo.log(
-                            "DEX: 自动打开百度地图 attempt=$autoMapAttempts started=${launched.started} " +
-                                "notInstalled=${launched.notInstalled} ${launched.detail}",
+                            "DEX: 自动打开${DexAutoMap.labelFor(autoMapApp)} attempt=$autoMapAttempts " +
+                                "started=${launched.started} notInstalled=${launched.notInstalled} ${launched.detail}",
                         )
                         if (launched.started) {
                             autoMapDone = true
@@ -994,7 +1006,7 @@ object CarUiCaster {
                         fittedAt.remove(currentTask.taskId)
                         fitAttempts.remove(currentTask.taskId)
                     } else {
-                        val autoMap = pkg == DexAutoMap.PACKAGE && SettingsStore.dexAutoMap
+                        val autoMap = autoMapPkg != null && pkg == autoMapPkg
                         if (autoMap) {
                             val target = DexAutoMap.targetBounds(g.first, g.second, g.third, SettingsStore.dexAutoMapSide)
                             if (!DexAutoMap.matches(currentTask, target) &&

@@ -530,12 +530,20 @@ object SettingsStore {
     val dexMode: Boolean get() = carSource == "dex"
 
     /**
-     * DeX 连接成功后是否自动打开百度地图并自适应排列。
-     * 正常版本默认关闭，由用户在设置页自行选择开启以及靠左/靠右。
+     * DeX 连接成功后自动打开的地图：off（默认关闭）、amap（高德地图）或 baidu（百度地图）。
+     * 兼容 0.3.0.24 的旧布尔键 dex_auto_map（开启时迁移为百度地图），之后以新键为准。
      */
-    var dexAutoMap: Boolean
-        get() = p().getBoolean("dex_auto_map", false)
-        set(value) = p().edit().putBoolean("dex_auto_map", value).apply()
+    var dexAutoMapApp: String
+        get() {
+            val prefs = p()
+            val stored = prefs.getString("dex_auto_map_app", null)
+            if (stored != null) return if (stored == "amap" || stored == "baidu") stored else "off"
+            return if (prefs.getBoolean("dex_auto_map", false)) "baidu" else "off"
+        }
+        set(value) = p().edit().putString(
+            "dex_auto_map_app",
+            if (value == "amap" || value == "baidu") value else "off",
+        ).apply()
 
     /** 自动地图停靠侧：right（默认）或 left；窗口大小由 DexAutoMap 按车机屏幕自适应计算。 */
     var dexAutoMapSide: String

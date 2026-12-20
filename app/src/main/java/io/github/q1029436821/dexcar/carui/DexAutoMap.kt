@@ -3,17 +3,39 @@ package io.github.q1029436821.dexcar.carui
 import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 
 /**
- * DeX 连接后的百度地图可选自动布局（正常版本默认关闭，由用户在设置页选择开启/左右位置）。
+ * DeX 连接后的地图可选自动布局（正常版本默认关闭，由用户在设置页选择高德地图/百度地图以及左右位置）。
  *
  * 窗口大小自适应车机屏幕：宽度跟随屏幕可用高度（屏幕高度减去任务栏），也就是“可用高度多少，
  * 窗口宽度就多少”，始终贴满可用高度并保留其余区域给桌面；横屏小宽度时地图最多占 3/4 屏宽，
  * 竖屏时占满屏宽。坐标全部按实际副屏分辨率与任务栏高度实时换算，不写死任何分辨率。
  */
 internal object DexAutoMap {
-    const val PACKAGE = "com.baidu.BaiduMap"
+    const val APP_OFF = "off"
+    const val APP_AMAP = "amap"
+    const val APP_BAIDU = "baidu"
+    const val PACKAGE_AMAP = "com.autonavi.minimap"
+    const val PACKAGE_BAIDU = "com.baidu.BaiduMap"
     const val SIDE_RIGHT = "right"
     const val SIDE_LEFT = "left"
     private const val TAG = "DEX-AUTO"
+
+    /** 自动地图选项规范化：支持高德地图（amap）、百度地图（baidu），其余一律视为关闭。 */
+    fun normalizeApp(value: String?): String = when (value) {
+        APP_AMAP, APP_BAIDU -> value
+        else -> APP_OFF
+    }
+
+    fun packageFor(app: String?): String? = when (normalizeApp(app)) {
+        APP_AMAP -> PACKAGE_AMAP
+        APP_BAIDU -> PACKAGE_BAIDU
+        else -> null
+    }
+
+    fun labelFor(app: String?): String = when (normalizeApp(app)) {
+        APP_AMAP -> "高德地图"
+        APP_BAIDU -> "百度地图"
+        else -> "地图"
+    }
 
     data class TargetBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
@@ -21,7 +43,7 @@ internal object DexAutoMap {
 
     fun normalizeSide(value: String?): String = if (value == SIDE_LEFT) SIDE_LEFT else SIDE_RIGHT
 
-    /** 纯逻辑：按屏幕宽高、任务栏高度与用户选择的一侧，计算百度地图的目标窗口边界（像素）。 */
+    /** 纯逻辑：按屏幕宽高、任务栏高度与用户选择的一侧，计算地图的目标窗口边界（像素）。 */
     fun targetBounds(
         screenW: Int,
         screenH: Int,
@@ -55,8 +77,8 @@ internal object DexAutoMap {
     fun isResizableMode(mode: String?): Boolean =
         mode == null || mode == "freeform" || mode == "multi-window"
 
-    /** 在副屏冷启动百度地图，显式使用 freeform，保证后续 `am task resize` 可生效。 */
-    suspend fun launch(displayId: Int, packageName: String = PACKAGE): LaunchResult {
+    /** 在副屏冷启动所选地图，显式使用 freeform，保证后续 `am task resize` 可生效。 */
+    suspend fun launch(displayId: Int, packageName: String = PACKAGE_BAIDU): LaunchResult {
         val resolve = runCatching {
             ShizukuTools.exec(
                 "cmd package resolve-activity --brief -a android.intent.action.MAIN " +
@@ -93,7 +115,7 @@ internal object DexAutoMap {
     }
 
     /**
-     * 把百度地图任务固定到目标区域。
+     * 把地图任务固定到目标区域。
      * 返回 null 表示已经就位/当前模式不可 resize（例如用户手动最大化）；否则返回日志行。
      */
     suspend fun pin(task: DexWindowControl.DeckTask, target: TargetBounds): String? {

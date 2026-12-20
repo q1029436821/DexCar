@@ -51,7 +51,7 @@ class DexAutoMapTest {
     fun `matches tolerates a few pixels of system rounding`() {
         val target = DexAutoMap.targetBounds(1280, 720, 56)
         val exact = DexWindowControl.DeckTask(
-            7, DexAutoMap.PACKAGE, 1280, 664, mode = "freeform", left = 616, top = 0,
+            7, DexAutoMap.PACKAGE_BAIDU, 1280, 664, mode = "freeform", left = 616, top = 0,
         )
         val near = exact.copy(left = 620, top = 2, right = 1275, bottom = 660)
         val wrong = exact.copy(left = 200, right = 900, bottom = 500)
@@ -75,5 +75,19 @@ class DexAutoMapTest {
         assertEquals(DexAutoMap.SIDE_RIGHT, DexAutoMap.normalizeSide(null))
         assertEquals(DexAutoMap.SIDE_RIGHT, DexAutoMap.normalizeSide("weird"))
         assertEquals(DexAutoMap.SIDE_LEFT, DexAutoMap.normalizeSide(DexAutoMap.SIDE_LEFT))
+    }
+
+    @Test
+    fun `amap and baidu selections map to their packages`() {
+        assertEquals(DexAutoMap.PACKAGE_AMAP, DexAutoMap.packageFor("amap"))
+        assertEquals(DexAutoMap.PACKAGE_BAIDU, DexAutoMap.packageFor("baidu"))
+        assertEquals("com.autonavi.minimap", DexAutoMap.PACKAGE_AMAP)
+        assertEquals(null, DexAutoMap.packageFor("off"))
+        assertEquals(null, DexAutoMap.packageFor("unknown"))
+        assertEquals(DexAutoMap.APP_OFF, DexAutoMap.normalizeApp(null))
+        assertEquals(DexAutoMap.APP_OFF, DexAutoMap.normalizeApp("weird"))
+        assertEquals(DexAutoMap.APP_AMAP, DexAutoMap.normalizeApp("amap"))
+        assertEquals("高德地图", DexAutoMap.labelFor("amap"))
+        assertEquals("百度地图", DexAutoMap.labelFor("baidu"))
     }
 }
