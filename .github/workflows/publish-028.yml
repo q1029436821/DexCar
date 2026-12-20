@@ -1,0 +1,73 @@
+name: Publish DexCar 0.3.0.28
+on:
+  push:
+    paths:
+      - .github/workflows/publish-028.yml
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source and create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SRC_URL: https://aka.doubaocdn.com/s/3XiUEWpDuY
+          APK_URL: https://aka.doubaocdn.com/s/o9rVO89aaY
+          APK_MD5: 4c5bbc9a28b21206eed012dd317f21ec
+        run: |
+          set -euo pipefail
+          echo "[1] downloading source"
+          WORK="$RUNNER_TEMP/dexcar-028"
+          rm -rf "$WORK" && mkdir -p "$WORK/src"
+          curl -4 -fsSL --connect-timeout 15 --max-time 180 --retry 3 "$SRC_URL" -o "$WORK/src.zip"
+          ls -lh "$WORK/src.zip"
+          unzip -q "$WORK/src.zip" -d "$WORK/src"
+          test -f "$WORK/src/version.properties"
+          grep -q '^versionName=0.3.0.28$' "$WORK/src/version.properties"
+          echo "[2] syncing source"
+          rsync -a --delete \
+            --exclude '.git' --exclude '.github/workflows' \
+            --exclude 'keystore.properties' --exclude 'local.properties' --exclude '*.jks' \
+            "$WORK/src"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.28 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+          echo "[3] downloading apk"
+          curl -4 -fsSL --connect-timeout 15 --max-time 240 --retry 3 "$APK_URL" -o "DexCar-0.3.0.28.apk"
+          echo "$APK_MD5  DexCar-0.3.0.28.apk" | md5sum -c -
+          cat > "$WORK/notes.md" <<'NOTES'
+          DexCar 0.3.0.28（正常版）
+
+          一、自建多任务面板（最近任务）
+          - 点底部任务栏“最近任务”按钮或对应按键，在副屏全屏打开自建面板，不再依赖三星 Quickstep 空壳页面。
+          - 每张应用卡片显示真实图标、应用名与状态；顶部/后台任务文案统一为“最近任务 / 后台任务”，空状态为“暂无最近任务”。
+          - 支持点按卡片切换应用、单卡片关闭、全部清理（二次确认）、刷新、返回按钮与硬件返回键收起；清理后列表即时更新。
+
+          二、全屏显示与关闭体验修复
+          - 宿主自绘页面（首页、多任务面板）统一加 `--windowingMode 1` 全屏启动，不再继承上一次遗留的 freeform 小窗尺寸。
+          - 切换任务按 `am task focus` → `am task move-to-front` → `am start --windowingMode 1 -f 0x00020000` 逐级兜底；后台任务缺少 topResumedActivity 时自动解析桌面入口组件再重试，并延长切换结果轮询，减少慢机误报失败。
+          - 打开多任务面板前先快照“原界面是否桌面”，避免启动瞬间状态被轮询改写导致关闭后桌面鼠标语义恢复延迟。
+          - 自动地图（设置 → 画面 → 连接后自动打开地图：关闭 / 高德地图 / 百度地图）继续以标准全屏拉起，不固定窗口位置、不执行 resize；组件名改为安全引号；地图关闭回到桌面后不会被再次拉起。
+
+          三、构建与测试
+          - versionName 0.3.0.28 / versionCode 30028
+          - JVM 单元测试 3058 项全部通过（0 失败 0 跳过）
+          - 在手机 1280×720 虚拟副屏验证：多任务面板两张应用卡片、点按切换、全部清理、返回键收起、百度地图全屏（控件比例正常）与 HOME 兜底切回桌面。
+          - APK MD5: 4c5bbc9a28b21206eed012dd317f21ec（14,484,466 字节）
+          NOTES
+          echo "[4] creating release"
+          if gh release view v0.3.0.28 >/dev/null 2>&1; then
+            gh release upload v0.3.0.28 "DexCar-0.3.0.28.apk" --clobber
+          else
+            gh release create v0.3.0.28 "DexCar-0.3.0.28.apk" --title "DexCar 0.3.0.28" --notes-file "$WORK/notes.md"
+          fi
+          echo "[5] done"
