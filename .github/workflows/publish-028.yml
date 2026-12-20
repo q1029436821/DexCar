@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "[3] downloading apk"
-          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 240 --retry 3 "https://aka.doubaocdn.com/s/o9rVO89aaY" -o "DexCar-0.3.0.28.apk"
+          curl -4 -fsSL --retry-all-errors --connect-timeout 15 --max-time 240 --retry 3 -X POST "https://temp.sh/tUMMy/DexCar-0.3.0.28.apk" -o "DexCar-0.3.0.28.apk"
           echo "4c5bbc9a28b21206eed012dd317f21ec  DexCar-0.3.0.28.apk" | md5sum -c -
       - name: Create release
         env:
