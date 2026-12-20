@@ -405,35 +405,60 @@ internal object DexWindowControl {
             "no activities found" in text
     }
 
+    /** 解析 `cmd package resolve-activity --brief` 输出中的 `pkg/component` 行。 */
+    internal fun parseResolveActivityComponent(out: String, packageName: String): String? {
+        val expectedPrefix = "$packageName/"
+        return out.lineSequence()
+            .map { it.trim() }
+            .lastOrNull { line ->
+                line.startsWith(expectedPrefix) && '/' in line && ' ' !in line &&
+                    !line.contains("Exception", ignoreCase = true)
+            }
+    }
+
+    /** 后台任务在过滤 dump 里常常没有 topResumedActivity；兜底时查一下桌面入口组件。 */
+    private suspend fun resolveLauncherComponent(packageName: String): String? {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return null
+        val r = runCatching {
+            ShizukuTools.exec(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN " +
+                    "-c android.intent.category.LAUNCHER ${io.github.q1029436821.dexcar.shizuku.shellQuote(pkg)}",
+                3_000,
+            )
+        }.getOrNull() ?: return null
+        if (commandFailed(r.code, r.out, r.err)) return null
+        return parseResolveActivityComponent(r.out, pkg)
+    }
+
     /**
      * 切换回指定任务：按 `am task focus` → `am task move-to-front` → 按原 Activity
-     * `am start --display ... -f REORDER_TO_FRONT` 逐级兜底，并回读顶层任务校验。
+     * `am start --display ... --windowingMode 1 -f REORDER_TO_FRONT` 逐级兜底，
+     * 后台任务没有 topResumedActivity 时再解析桌面入口组件重试；每步都回读顶层任务校验。
      * 返回执行结果摘要（写日志用），成功时以 via=... 开头。
      */
+    internal fun reorderStartCommand(displayId: Int, component: String): String =
+        "am start --display $displayId --user 0 --windowingMode 1 " +
+            "-n ${io.github.q1029436821.dexcar.shizuku.shellQuote(component)} -f 0x00020000"
+
     suspend fun bringTaskToFront(task: DeckTask, displayId: Int): String {
-        val component = taskComponent(task)
         data class Attempt(val via: String, val command: String, val allowNewTaskId: Boolean)
+        val known = taskComponent(task)
         val attempts = buildList {
             add(Attempt("task_focus", "am task focus ${task.taskId}", false))
             add(Attempt("task_move_to_front", "am task move-to-front ${task.taskId}", false))
-            if (component != null) {
-                add(
-                    Attempt(
-                        "am_start_reorder",
-                        "am start --display $displayId --user 0 -n ${io.github.q1029436821.dexcar.shizuku.shellQuote(component)} -f 0x00020000",
-                        true,
-                    ),
-                )
+            if (known != null) {
+                add(Attempt("am_start_reorder", reorderStartCommand(displayId, known), true))
             }
         }
         var last = "no_attempt"
-        for (attempt in attempts) {
+        suspend fun tryAttempt(attempt: Attempt): String? {
             val r = runCatching { ShizukuTools.exec(attempt.command, 4_000) }.getOrNull()
             last = "${attempt.via}(exit=${r?.code} out=${r?.out?.trim()?.take(60)} err=${r?.err?.trim()?.take(40)})"
-            if (r == null || commandFailed(r.code, r.out, r.err)) continue
+            if (r == null || commandFailed(r.code, r.out, r.err)) return null
             var top: DeckTask? = null
-            for (poll in 0 until 3) {
-                kotlinx.coroutines.delay(if (poll == 0) 150 else 130)
+            for (poll in 0 until 5) {
+                kotlinx.coroutines.delay(if (poll == 0) 150 else 140)
                 top = runCatching { topTaskFast(displayId) }.getOrNull()
                 val matched = top != null && (
                     top.taskId == task.taskId ||
@@ -441,6 +466,16 @@ internal object DexWindowControl {
                 if (matched) return "${attempt.via} top=${top?.taskId} pkg=${top?.packageName}"
                 if (top != null && top.activity?.contains("CarRecentsActivity") != true &&
                     top.packageName != SELF_PACKAGE) break
+            }
+            return null
+        }
+        for (attempt in attempts) tryAttempt(attempt)?.let { return it }
+        // 只有在 task focus / move-to-front 都不可用时才去解析桌面入口，避免正常切换多出一次 shell 往返。
+        if (known == null) {
+            val resolved = resolveLauncherComponent(task.packageName)
+            if (resolved != null) {
+                tryAttempt(Attempt("am_start_resolved", reorderStartCommand(displayId, resolved), true))
+                    ?.let { return it }
             }
         }
         return "failed last=$last"

@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.carui
 
 import io.github.q1029436821.dexcar.shizuku.ShizukuTools
+import io.github.q1029436821.dexcar.shizuku.shellQuote
 
 /**
  * DeX 连接后的地图可选自动打开（正常版本默认关闭，由用户在设置页选择高德地图/百度地图）。
@@ -41,7 +42,7 @@ internal object DexAutoMap {
     /** 纯逻辑：生成全屏拉起命令（不指定 freeform，不写死窗口位置/大小）。 */
     internal fun launchCommand(displayId: Int, packageName: String, component: String?): String =
         if (component != null) {
-            "am start --display $displayId --user 0 --windowingMode $WINDOWING_FULLSCREEN -n $component"
+            "am start --display $displayId --user 0 --windowingMode $WINDOWING_FULLSCREEN -n ${shellQuote(component)}"
         } else {
             "am start --display $displayId --user 0 --windowingMode $WINDOWING_FULLSCREEN " +
                 "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $packageName"

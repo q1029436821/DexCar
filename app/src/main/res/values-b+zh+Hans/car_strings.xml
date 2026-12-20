@@ -180,9 +180,9 @@
     <string name="hud_signal_straight">直行%1$s</string>
     <string name="car_turn_and_road">%1$s %2$s</string>
     <string name="car_recents_title">最近任务</string>
-    <string name="car_recents_count">%1$d 个正在运行的应用</string>
+    <string name="car_recents_count">%1$d 个最近任务</string>
     <string name="car_recents_loading">正在读取任务…</string>
-    <string name="car_recents_empty_title">暂无运行中的应用</string>
+    <string name="car_recents_empty_title">暂无最近任务</string>
     <string name="car_recents_empty_hint">打开应用后，再点任务栏多任务键试试</string>
     <string name="car_recents_error_title">读取任务列表失败</string>
     <string name="car_recents_retry">重试</string>
@@ -192,7 +192,7 @@
     <string name="car_recents_clear_progress">正在清理…</string>
     <string name="car_recents_done">返回</string>
     <string name="car_recents_recent">最近使用</string>
-    <string name="car_recents_running">正在运行</string>
+    <string name="car_recents_running">后台任务</string>
     <string name="car_recents_hint_recent">刚刚在前台</string>
     <string name="car_recents_hint_running">点按切换</string>
     <string name="car_recents_switch_failed">切换失败，请重试</string>

@@ -32,7 +32,7 @@ class DexAutoMapTest {
         )
         assertTrue(cmd.contains("--display 7"))
         assertTrue(cmd.contains("--windowingMode 1"))
-        assertTrue(cmd.contains("-n com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0"))
+        assertTrue(cmd.contains("-n 'com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0'"))
         // 不再使用 freeform，也不带任何固定位置/大小参数。
         assertFalse(cmd.contains("--windowingMode 5"))
         assertFalse(cmd.contains("resize"))

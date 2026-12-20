@@ -7,15 +7,22 @@ import io.github.q1029436821.dexcar.shizuku.shellQuote
 object SpikeDisplay {
     internal data class LaunchResult(val ok: Boolean, val detail: String)
 
-    suspend fun amStartComponentOnDisplay(
+    internal fun componentLaunchCommand(
         displayId: Int,
         component: String,
         clearTask: Boolean = false,
     ): String {
         val flag = if (clearTask) "--activity-clear-task " else ""
-        val command = "am start $flag-n ${shellQuote(component)} --display $displayId --user 0"
-        return amStart(command).detail
+        // 宿主自绘的页面（首页 / 最近任务面板）必须是全屏任务；不能继承上一次遗留的
+        // freeform/分屏窗口模式，否则车机上会出现界面只占一块小窗、按钮难点的旧问题。
+        return "am start $flag-n ${shellQuote(component)} --display $displayId --user 0 --windowingMode 1"
     }
+
+    suspend fun amStartComponentOnDisplay(
+        displayId: Int,
+        component: String,
+        clearTask: Boolean = false,
+    ): String = amStart(componentLaunchCommand(displayId, component, clearTask)).detail
 
     internal fun launcherCommand(
         displayId: Int, component: String, freeform: Boolean = false, newFullscreenTask: Boolean = false,

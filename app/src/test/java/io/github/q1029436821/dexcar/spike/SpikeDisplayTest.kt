@@ -16,6 +16,18 @@ class SpikeDisplayTest {
         assertFalse(SpikeShell.hasHomeDisplayIsolation("OK id=4063 flags=0x404b rejected=[0x5c4b=denied]"))
         assertFalse(SpikeShell.hasHomeDisplayIsolation("ERR flags=0x5c4b"))
     }
+    @Test fun hostComponentLaunchIsForcedFullscreen() {
+        assertEquals(
+            "am start -n 'io.github.q1029436821.dexcar/.carui.CarRecentsActivity' " +
+                "--display 8 --user 0 --windowingMode 1",
+            SpikeDisplay.componentLaunchCommand(8, "io.github.q1029436821.dexcar/.carui.CarRecentsActivity"),
+        )
+        assertTrue(
+            SpikeDisplay.componentLaunchCommand(8, "io.github.q1029436821.dexcar/.ui.MainActivity", clearTask = true)
+                .contains("--activity-clear-task -n 'io.github.q1029436821.dexcar/.ui.MainActivity' --display 8 --user 0 --windowingMode 1"),
+        )
+    }
+
     @Test fun projectionLaunchUsesTheDesktopActionAndCategory() {
         assertEquals(
             "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER " +

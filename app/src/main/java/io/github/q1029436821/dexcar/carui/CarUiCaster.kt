@@ -1844,6 +1844,9 @@ object CarUiCaster {
              */
             private suspend fun openCustomRecents(target: Int): Boolean {
                 val component = "io.github.q1029436821.dexcar/" + CarRecentsActivity::class.java.name
+                // 必须在 am start 之前快照：Activity 可能比 shell 命令返回更早显示，watch 轮询
+                // 会先把 desktopVisible 置 false，事后读取会把“从桌面打开”误记成“从应用打开”。
+                val wasDesktop = DexDisplayState.desktopVisible
                 val launch = runCatching {
                     SpikeDisplay.amStartComponentOnDisplay(target, component, clearTask = false)
                 }.getOrElse { "exception:${it.javaClass.simpleName}:${it.message}" }
@@ -1851,7 +1854,7 @@ object CarUiCaster {
                 if (ok) {
                     // 面板启动是异步的：先记住原界面是否桌面，再立刻退出桌面鼠标语义，
                     // 防止首屏前几百毫秒触摸被误判；原样关闭回桌面时可用它即时恢复。
-                    CarRecentsPanel.noteBeforeOpen(DexDisplayState.desktopVisible)
+                    CarRecentsPanel.noteBeforeOpen(wasDesktop)
                     DexDisplayState.setOverlays(false, false)
                     DexDisplayState.markRecentsClosed()
                     DexDisplayState.setDesktopVisible(false)

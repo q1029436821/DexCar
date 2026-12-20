@@ -113,4 +113,24 @@ class CarRecentsTest {
         )
         assertEquals(-1, DexWindowControl.parseLauncherHomeTaskId(noHome, 137))
     }
+
+    @Test fun resolveActivityOutputExtractsLauncherComponent() {
+        val out = """
+            priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true
+            com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0
+        """.trimIndent()
+        assertEquals(
+            "com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0",
+            DexWindowControl.parseResolveActivityComponent(out, "com.baidu.BaiduMap"),
+        )
+        assertNull(DexWindowControl.parseResolveActivityComponent("No activity found", "com.example.none"))
+        assertNull(DexWindowControl.parseResolveActivityComponent("com.other/.MainActivity", "com.baidu.BaiduMap"))
+    }
+
+    @Test fun resolvedSwitchFallbackLaunchesFullscreenReorder() {
+        assertEquals(
+            "am start --display 9 --user 0 --windowingMode 1 -n 'com.baidu.BaiduMap/.MapsActivity' -f 0x00020000",
+            DexWindowControl.reorderStartCommand(9, "com.baidu.BaiduMap/.MapsActivity"),
+        )
+    }
 }
