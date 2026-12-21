@@ -1,0 +1,53 @@
+name: publish-0.3.0.38
+
+on:
+  push:
+    paths:
+      - .github/workflows/publish-038.yml
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify artifacts
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o /tmp/DexCar-0.3.0.38.apk "https://aka.doubaocdn.com/s/Uxis2hEtWl"
+          echo "ed5067f78183e8f7bb67323163171382  /tmp/DexCar-0.3.0.38.apk" | md5sum -c -
+          curl -fL --retry 3 -o /tmp/dexcar-038-src.zip "https://aka.doubaocdn.com/s/ON7SP54t4C"
+          echo "e6b650a9fb20feb036af3ebf62c7e1a9  /tmp/dexcar-038-src.zip" | md5sum -c -
+          unzip -o /tmp/dexcar-038-src.zip -d .
+          chmod +x gradlew || true
+      - name: Commit source and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "release: v0.3.0.38 [skip ci]"
+          git push origin HEAD:main
+          git tag v0.3.0.38
+          git push origin v0.3.0.38
+          cat > /tmp/notes.md <<'EOF'
+          DexCar 0.3.0.38：完整三星 DeX + CarPlay 原生侧通道分工
+
+          - 完整 DeX 桌面继续保留；不采用轻量化自绘桌面。
+          - DeX 模式 HUD 不再按手机默认地图门控：高德/百度/Google 持续导航通知分别解析，按更新时间取最新一条交给 iAP2；无通知时回退高德 Link 结构化路线。
+          - 新增百度地图通知导航源（仅 HUD/iAP2，不改变手机地图界面）。
+          - CarPlay 主屏资源联动省电：车机收回主屏资源（screenOwned=false）后编码器目标帧率降至 5fps，重新授权后恢复原帧率；不重建虚拟屏、不打断 DeX 任务与音频；首次等待授权保留 8 秒宽限期避免首帧重配置。
+          - 通话仍走 M11PRO 保留的 HFP/A2DP 车机原生蓝牙通道；媒体信息/媒体键/触摸/车辆数据与导航提示继续走 CarPlay/iAP2。
+          - 全量单测与 Release 构建通过；APK 已安装到三星 S24+ 启动冒烟测试无崩溃。
+          - 说明：车机 CarPlay 接收端无法运行 APK 或迁移 DeX 应用渲染/编码；车机 GNSS 暂不能注入无 root 的第三方 DeX 地图应用。
+          EOF
+          gh release create v0.3.0.38 /tmp/DexCar-0.3.0.38.apk --title "DexCar 0.3.0.38" --notes-file /tmp/notes.md
+          git rm .github/workflows/publish-038.yml
+          git commit -m "ci: remove one-shot publish workflow [skip ci]"
+          git push origin HEAD:main
