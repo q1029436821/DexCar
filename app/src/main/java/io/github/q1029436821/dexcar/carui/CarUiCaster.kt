@@ -433,6 +433,12 @@ object CarUiCaster {
                         "keyguard=$keyguardShowing locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked")
                 }
                 DexLockStatusBar.sync(app, id, lockStatusBarVisible)
+                // 锁屏时原生 DeX 底部任务栏也会被隐藏：同一可见性下补一条可交互的底部任务栏，
+                // 高度用会话实测的任务栏像素高度，解锁稳定后随顶部状态栏一起收起。
+                DexLockTaskbar.sync(
+                    app, id, lockStatusBarVisible,
+                    dexTaskbarHeight.takeIf { it > 0 } ?: 56,
+                )
                 if (DexScreenPolicy.shouldRestoreForUse(
                         interactive, keyguardShowing, keyguard?.isDeviceLocked, DexScreen.isHidden,
                         settled = settledUnlocked,
@@ -1991,11 +1997,43 @@ object CarUiCaster {
                 if (retired) return
                 scope.launch {
                     val nav = dexTaskbarNavAt(x)
+                    // 锁屏补位任务栏激活时，图标区由宿主接管并切回对应应用；
+                    // 原生任务栏此时已被三星隐藏，绝不能再把点击透传给原生。
+                    val lockBarActive = DexLockTaskbar.isActiveFor(target)
+                    if (lockBarActive) {
+                        DexLockTaskbar.flashTap(target, x)
+                        if (nav == null) {
+                            val item = DexLockTaskbar.itemAt(target, x, width)
+                            if (item == null) return@launch
+                            val pkg = item.packageName
+                            DexLockTaskbar.setActiveOptimistic(target, pkg)
+                            val startedAt = SystemClock.uptimeMillis()
+                            val result = try {
+                                DexWindowControl.bringTaskToFront(item.task, target)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                "ERR:${t.javaClass.simpleName}:${t.message.orEmpty().take(80)}"
+                            }
+                            val costMs = SystemClock.uptimeMillis() - startedAt
+                            DexLockTaskbar.requestRefresh()
+                            DexCarRepo.log(
+                                "DEX: lock_taskbar icon display=$target x=$x pkg=$pkg " +
+                                    "label=${item.label} costMs=$costMs result=${result.take(160)}",
+                            )
+                            if (!result.startsWith("failed") && !result.startsWith("ERR")) {
+                                // 乐观高亮已生效，这里只校准桌面/多任务状态，避免下一次触摸语义错位。
+                                reconcileTaskbar(target, "lock-icon pkg=$pkg")
+                            }
+                            return@launch
+                        }
+                    }
                     val customBefore = CarRecentsPanel.isOpen(target)
                     val switcherBefore = DexDisplayState.taskSwitcherVisible ||
                         DexDisplayState.recentsLikelyOpen
                     val shadeBefore = DexDisplayState.notificationShadeVisible
-                    if (dexOverlayNative) {
+                    // 锁屏补位任务栏激活时三键也必须走宿主逻辑（原生任务栏已隐藏，注入只会落空）。
+                    if (dexOverlayNative && !lockBarActive) {
                         if (customBefore) {
                             val closed = CarRecentsPanel.closeAndAwait(target)
                             DexCarRepo.log("DEX: taskbar native custom-recents-close display=$target nav=$nav closed=$closed")
@@ -2526,6 +2564,7 @@ object CarUiCaster {
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
         DexLockStatusBar.hide()
+        DexLockTaskbar.hide()
         if (!running && displayId < 0 && caster == null && !dexActive) return
         if (dexActive && !preserveDesktop) {
             runCatching { DexScreen.exit() }
