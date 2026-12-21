@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.carui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,5 +47,55 @@ class DexLockTaskbarLayoutTest {
         val lastRight = DexLockTaskbarLayout.itemLeft(capacity, 56)
         assertTrue(lastRight <= width - DexLockTaskbarLayout.rightReserve(width, 56))
         assertTrue(m.cellWidth > m.iconSize)
+    }
+
+    @Test fun lockTaskbarAlwaysOwnsWholeBottomStrip() {
+        // 锁屏补位栏激活时，即使通知面板状态残留或非原生覆盖层，右侧图标区也必须由宿主接管。
+        assertTrue(
+            shouldRouteBottomBar(
+                inBarY = true,
+                lockTaskbarActive = true,
+                dexOverlayNative = false,
+                shadeVisible = true,
+                navColumn = false,
+            ),
+        )
+        assertFalse(
+            shouldRouteBottomBar(
+                inBarY = false,
+                lockTaskbarActive = true,
+                dexOverlayNative = true,
+                shadeVisible = false,
+                navColumn = true,
+            ),
+        )
+        // 未锁屏、无补位栏时保留原规则：通知面板打开只接管左下三键，其余留给面板。
+        assertFalse(
+            shouldRouteBottomBar(
+                inBarY = true,
+                lockTaskbarActive = false,
+                dexOverlayNative = false,
+                shadeVisible = true,
+                navColumn = false,
+            ),
+        )
+        assertTrue(
+            shouldRouteBottomBar(
+                inBarY = true,
+                lockTaskbarActive = false,
+                dexOverlayNative = false,
+                shadeVisible = true,
+                navColumn = true,
+            ),
+        )
+        assertTrue(
+            shouldRouteBottomBar(
+                inBarY = true,
+                lockTaskbarActive = false,
+                dexOverlayNative = true,
+                shadeVisible = true,
+                navColumn = false,
+            ),
+        )
     }
 }

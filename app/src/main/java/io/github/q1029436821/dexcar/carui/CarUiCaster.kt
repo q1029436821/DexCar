@@ -2064,7 +2064,9 @@ object CarUiCaster {
                                 scope.launch { reconcileTaskbar(target, "back-custom-dismiss closed=$closed") }
                                 return@launch
                             }
-                            if (switcherBefore) {
+                            // 锁屏补位任务栏激活时原生 Quickstep 任务栏已被隐藏，旧的 switcher 状态
+                            // 可能只是锁屏前的残留：不能为它发 APP_SWITCH/移除任务，直接给应用发 BACK。
+                            if (switcherBefore && !lockBarActive) {
                                 val closed = dismissRecents(target)
                                 DexCarRepo.log(
                                     "DEX: taskbar nav=back display=$target at=$x,$y action=dismiss " +
@@ -2122,10 +2124,16 @@ object CarUiCaster {
                             val homeY = (height - taskbarPx() / 2).coerceIn(0, (height - 1).coerceAtLeast(0))
                             val homeX = 103.coerceIn(0, (width - 1).coerceAtLeast(0))
                             val tapAt = android.os.SystemClock.uptimeMillis()
-                            val click = runCatching { SpikeShell.mouseClick(target, homeX, homeY) }.getOrDefault("ERR")
+                            // 锁屏补位任务栏激活时原生任务栏已被三星隐藏，绝不能先向底栏坐标注入鼠标点击：
+                            // 那一击会穿透到正在导航/播放的应用内容上。直接走 display 级 HOME 流程。
+                            val click = if (lockBarActive) {
+                                "skip_lock_bar"
+                            } else {
+                                runCatching { SpikeShell.mouseClick(target, homeX, homeY) }.getOrDefault("ERR")
+                            }
                             val costMs = android.os.SystemClock.uptimeMillis() - tapAt
                             scope.launch {
-                                if (switcherBefore || shadeBefore) {
+                                if (!lockBarActive && (switcherBefore || shadeBefore)) {
                                     kotlinx.coroutines.delay(240)
                                     if (recentsVisible(target)) {
                                         val closed = dismissRecents(target)
@@ -2135,10 +2143,10 @@ object CarUiCaster {
                                     }
                                     if (DexDisplayState.notificationShadeVisible) dismissShade(target)
                                 }
-                                kotlinx.coroutines.delay(220)
+                                if (!lockBarActive) kotlinx.coroutines.delay(220)
                                 var top = currentTop(target)
                                 var home = DexWindowControl.isLauncherHome(top)
-                                var via = "native_click"
+                                var via = if (lockBarActive) "lock_skip_native" else "native_click"
                                 var consoleResult: String? = null
                                 var inputExit: Int? = null
                                 var launched: Boolean? = null
@@ -2250,8 +2258,9 @@ object CarUiCaster {
                                 scope.launch { reconcileTaskbar(target, "recents-custom-dismiss closed=$closed") }
                                 return@launch
                             }
-                            if (switcherBefore) {
+                            if (switcherBefore && !lockBarActive) {
                                 // 兼容旧 Quickstep 多任务页：若它意外还在前台，先走原收起兜底链。
+                                // 锁屏补位任务栏下原生栏已隐藏，跳过这条会向栏后注入点击的路径。
                                 val clicked = runCatching { SpikeShell.mouseClick(target, x, y) }
                                     .getOrDefault("ERR")
                                 scope.launch {
@@ -2412,8 +2421,15 @@ object CarUiCaster {
                         DexDisplayState.notificationShadeVisible))),
                 // 通知/媒体面板打开时，底部非导航区域属于面板内容（媒体控件等），必须走原生触摸；
                 // 左下角 BACK/HOME/RECENTS 三键仍由宿主接管，保证面板打开时也能返回/回桌面/切多任务。
-                inTaskbar = inTaskbar(frame.y) && (dexOverlayNative ||
-                    !DexDisplayState.notificationShadeVisible || dexTaskbarNavAt(frame.x) != null),
+                // 锁屏补位任务栏激活时整条底栏都归补位栏（含图标区），即使状态残留为“面板打开”
+                // 或原生任务栏已被三星隐藏，也必须走宿主分发，不能把图标点击透传到栏后应用。
+                inTaskbar = shouldRouteBottomBar(
+                    inBarY = inTaskbar(frame.y),
+                    lockTaskbarActive = DexLockTaskbar.isActiveFor(target),
+                    dexOverlayNative = dexOverlayNative,
+                    shadeVisible = DexDisplayState.notificationShadeVisible,
+                    navColumn = dexTaskbarNavAt(frame.x) != null,
+                ),
                 overlayContains = false,
             )
             dexTouch.onFrame(target, event, frame)
