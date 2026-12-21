@@ -245,6 +245,7 @@ object CarUiCaster {
         var unlockedSinceUptime = 0L
         var hiddenReapplyUntil = 0L
         var nextHiddenReapplyAt = 0L
+        var lockStatusBarVisible = false
         var fpsCapWarnedTarget = -1
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
@@ -416,6 +417,22 @@ object CarUiCaster {
                 val settledUnlocked = rawUnlocked && (userPresentEvent ||
                     (restoreNow >= wakeGraceUntil && unlockedSinceUptime != 0L &&
                         restoreNow - unlockedSinceUptime >= 800L))
+                // 锁屏保活时三星 DeX 会隐藏原生顶部状态栏，这里在虚拟屏上补一条只读状态栏；
+                // 解锁稳定后收起，交还原生状态栏。它不参与输入焦点，也不影响安全锁屏。
+                val lockStatusBarWant = DexLockStatusBarPolicy.nextVisible(
+                    currentlyVisible = lockStatusBarVisible,
+                    projectionActive = running && id > 0,
+                    displayId = id,
+                    keyguardShowing = keyguardShowing,
+                    deviceLocked = keyguard?.isDeviceLocked == true,
+                    settledUnlocked = settledUnlocked,
+                )
+                if (lockStatusBarWant != lockStatusBarVisible) {
+                    lockStatusBarVisible = lockStatusBarWant
+                    log("event=lock_status_bar visible=$lockStatusBarWant displayId=$id " +
+                        "keyguard=$keyguardShowing locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked")
+                }
+                DexLockStatusBar.sync(app, id, lockStatusBarVisible)
                 if (DexScreenPolicy.shouldRestoreForUse(
                         interactive, keyguardShowing, keyguard?.isDeviceLocked, DexScreen.isHidden,
                         settled = settledUnlocked,
@@ -475,6 +492,7 @@ object CarUiCaster {
                             log("event=lock_keepalive wake cycle=$cycle reason=$reason interactive=$interactive " +
                                 "displayAwake=$homeDisplayAwakeForWake keyguard=$keyguardShowing " +
                                 "secure=${keyguard?.isKeyguardSecure} hidden=${DexScreen.isHidden} " +
+                                "fullWake=${DexScreen.isLockWakeHeld} " +
                                 "exit=${wake?.code} err=${wake?.err?.take(80)}")
                         }
                     }
@@ -2507,6 +2525,7 @@ object CarUiCaster {
         preserveDesktop: Boolean = false,
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
+        DexLockStatusBar.hide()
         if (!running && displayId < 0 && caster == null && !dexActive) return
         if (dexActive && !preserveDesktop) {
             runCatching { DexScreen.exit() }

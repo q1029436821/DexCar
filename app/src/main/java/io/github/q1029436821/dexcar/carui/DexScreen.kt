@@ -19,9 +19,18 @@ import kotlinx.coroutines.sync.withLock
  * 若用户按电源键真正进入安全锁屏，CarUiCaster 的 ProjectionLockKeepAlive 会在熄屏时
  * 先调用 [hideForLock] 再 WAKEUP（不绕过密码）；锁屏状态下再次按电源键要求点亮时，
  * 会先 [showForUnlocked] 再唤醒，正常显示锁屏界面方便指纹/PIN 解锁。
+ *
+ * 实测 S24+（Android 16）锁屏窗口 NotificationShade 带 userActivityTimeout=5000，
+ * 即使 screen_off_timeout 拉满，亮屏 5 秒后仍会自动 Doze 并再次发 ACTION_SCREEN_OFF；
+ * 旧逻辑会把它误判为“用户再次按电源键要求解锁”，于是每 6 秒循环一次黑屏→正常亮屏。
+ * 因此隐藏期间还要持有 shell FULL_WAKE_LOCK 阻止自动 Doze；用户真正按电源键仍会让
+ * 锁屏进入 Dozing 并触发一次 SCREEN_OFF，从而走 SHOW_FOR_UNLOCK 正常点亮锁屏。
+ * 解锁稳定或退出投屏时立即释放，避免长期占用。
  */
 internal object DexScreen {
     private const val TAG = "DEX-SCREEN"
+    private const val WAKE_LOCK_ACQUIRE = "cmd power set-wakelock acquire FULL_WAKE_LOCK"
+    private const val WAKE_LOCK_RELEASE = "cmd power set-wakelock release FULL_WAKE_LOCK"
 
     /** 记录与还原顺序：先关自动亮度再压亮度，避免自动亮度在中间把值拉回去。 */
     private val KEYS = listOf("screen_brightness_mode", "screen_brightness", "screen_off_timeout")
@@ -37,16 +46,20 @@ internal object DexScreen {
     private val lock = Mutex()
     @Volatile private var activeEntries: List<DexJournalCodec.Entry> = emptyList()
     @Volatile private var hidden = false
+    @Volatile private var lockWakeHeld = false
+    private var lastWakeLockFailureLogAt = 0L
 
     /** 当前是否处于锁屏隐藏（亮度 0）状态，供监控循环判断解锁恢复与二次电源键。 */
     val isHidden: Boolean get() = hidden
+    val isLockWakeHeld: Boolean get() = lockWakeHeld
 
-    /** 连接建立：只清理上次未完成的 Journal 记录，不修改用户亮度/超时。 */
+    /** 连接建立：清理上次未完成的 Journal 记录与残留 WakeLock，不修改用户亮度/超时。 */
     suspend fun enter() {
         if (!ShizukuTools.isReady) {
             DexCarRepo.log("$TAG: Shizuku 未就绪，连接期间保持用户亮度；锁屏隐藏暂不可用")
             return
         }
+        releaseLockWakeLocked("enter_cleanup", force = true)
         val stale = runCatching { DexSettingsJournal.restoreStale() }.getOrNull()
         if (stale is DexSettingsJournal.RestoreResult.Pending) {
             DexCarRepo.log("$TAG: 仍有未恢复的旧设置记录 ${stale.keys}，锁屏隐藏会在恢复后可用")
@@ -61,7 +74,7 @@ internal object DexScreen {
      * 锁屏以正常亮度点亮。
      */
     suspend fun hideForLock(): Boolean = lock.withLock {
-        if (hidden) return@withLock true
+        if (hidden) return@withLock ensureLockWakeLocked("already_hidden")
         if (!ShizukuTools.isReady) {
             DexCarRepo.log("$TAG: Shizuku 未就绪，跳过锁屏隐藏")
             return@withLock false
@@ -117,8 +130,13 @@ internal object DexScreen {
         }
         activeEntries = fresh
         hidden = true
-        DexCarRepo.log("$TAG: 锁屏隐藏已开启（仅锁屏保活期间；解锁立即恢复原亮度） ids=${fresh.map { it.id }}")
-        true
+        val wakeReady = ensureLockWakeLocked("hide")
+        if (wakeReady) {
+            DexCarRepo.log("$TAG: 锁屏隐藏已开启（仅锁屏保活期间；解锁立即恢复原亮度） ids=${fresh.map { it.id }}")
+        } else {
+            DexCarRepo.log("$TAG: 隐藏设置已写入，但 FULL_WAKE_LOCK 未持有，等待保活循环重试")
+        }
+        wakeReady
     }
 
     /**
@@ -129,6 +147,7 @@ internal object DexScreen {
     suspend fun reapplyHidden(): Boolean = lock.withLock {
         if (!hidden) return@withLock true
         if (!ShizukuTools.isReady) return@withLock false
+        if (!ensureLockWakeLocked("reapply")) return@withLock false
         val r = runCatching { ShizukuTools.exec(HIDE_COMMAND, 4_000) }.getOrNull()
         val ok = r != null && r.code == 0
         if (!ok) {
@@ -142,6 +161,7 @@ internal object DexScreen {
      * 返回 false 表示仍有记录未还原，调用方可稍后重试。
      */
     suspend fun showForUnlocked(): Boolean = lock.withLock {
+        releaseLockWakeLocked("unlock")
         if (!hidden) return@withLock true
         val entries = activeEntries
         if (entries.isEmpty()) {
@@ -160,8 +180,9 @@ internal object DexScreen {
         ok
     }
 
-    /** 退出投屏：若仍处于隐藏状态立即恢复；否则只清理可能残留的旧记录。 */
+    /** 退出投屏：若仍处于隐藏状态立即恢复；否则只清理可能残留的旧记录与 WakeLock。 */
     suspend fun exit() = lock.withLock {
+        releaseLockWakeLocked("exit", force = true)
         if (hidden) {
             val r = DexSettingsJournal.restoreSession(activeEntries)
             DexCarRepo.log(
@@ -173,6 +194,55 @@ internal object DexScreen {
             runCatching { DexSettingsJournal.restoreStale() }
         }
         Unit
+    }
+
+    /**
+     * 隐藏锁屏必须同时持有 FULL_WAKE_LOCK：三星锁屏窗口固定 5 秒自动 Doze，
+     * 单靠 screen_off_timeout 无法阻止 ACTION_SCREEN_OFF 反复打断虚拟屏与编码器。
+     * WakeLock 由 shell 持有，解锁或退出时必须释放；进入连接时先清理一次上次残留。
+     */
+    private suspend fun ensureLockWakeLocked(reason: String): Boolean {
+        if (lockWakeHeld) return true
+        if (!ShizukuTools.isReady) return false
+        val r = runCatching { ShizukuTools.exec(WAKE_LOCK_ACQUIRE, 4_000) }.getOrNull()
+        val ok = r != null && r.code == 0
+        if (ok) {
+            lockWakeHeld = true
+            lastWakeLockFailureLogAt = 0L
+            DexCarRepo.log("$TAG: 锁屏保活 FULL_WAKE_LOCK 已持有（阻止锁屏 5 秒自动 Doze） reason=$reason")
+        } else {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastWakeLockFailureLogAt >= 10_000L) {
+                lastWakeLockFailureLogAt = now
+                DexCarRepo.log("$TAG: 锁屏保活 FULL_WAKE_LOCK 获取失败 reason=$reason exit=${r?.code} err=${r?.err?.take(80)}")
+            }
+        }
+        return ok
+    }
+
+    private suspend fun releaseLockWakeLocked(reason: String, force: Boolean = false): Boolean {
+        if (!lockWakeHeld && !force) return true
+        if (!ShizukuTools.isReady) {
+            if (lockWakeHeld) DexCarRepo.log("$TAG: Shizuku 未就绪，FULL_WAKE_LOCK 暂未释放 reason=$reason")
+            return false
+        }
+        var r: io.github.q1029436821.dexcar.shizuku.ExecResult? = null
+        for (attempt in 0 until 2) {
+            r = runCatching { ShizukuTools.exec(WAKE_LOCK_RELEASE, 4_000) }.getOrNull()
+            if (r?.code == 0) break
+            // 没有持有过时 release 会抛 under-locked；这代表已经处于释放态，不是失败。
+            if (r?.err?.contains("under-locked", ignoreCase = true) == true) break
+        }
+        val ok = r?.code == 0 ||
+            r?.err?.contains("under-locked", ignoreCase = true) == true
+        if (ok) {
+            val wasHeld = lockWakeHeld
+            lockWakeHeld = false
+            if (wasHeld) DexCarRepo.log("$TAG: 锁屏保活 FULL_WAKE_LOCK 已释放 reason=$reason")
+        } else {
+            DexCarRepo.log("$TAG: 锁屏保活 FULL_WAKE_LOCK 释放失败 reason=$reason exit=${r?.code} err=${r?.err?.take(80)}")
+        }
+        return ok
     }
 }
 
