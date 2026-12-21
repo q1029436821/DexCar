@@ -1,0 +1,53 @@
+name: publish-036
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/publish-036.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish release and sync source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK=/tmp/DexCar-0.3.0.36.apk
+          SRC=/tmp/dexcar-036-src.zip
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$APK" "https://aka.doubaocdn.com/s/SOBd2r2K0z"
+          echo "423276c3d899937f6351e63a8a2fd147  $APK" | md5sum -c -
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$SRC" "https://aka.doubaocdn.com/s/WOfLXiBHyV"
+          echo "5af1887d14658f18338380f055795acd  $SRC" | md5sum -c -
+          unzip -o "$SRC" -d .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git ls-remote --exit-code --tags origin refs/tags/v0.3.0.36 >/dev/null 2>&1; then
+            git tag v0.3.0.36
+            timeout 60 git push origin v0.3.0.36
+          fi
+          if gh release view v0.3.0.36 >/dev/null 2>&1; then
+            gh release upload v0.3.0.36 "$APK" --clobber
+          else
+            gh release create v0.3.0.36 "$APK" --title "DexCar 0.3.0.36" --notes "DexCar 0.3.0.36: fix recurring lockscreen black-screen wake cycle and audio UDP starvation under degraded Wi-Fi uplink. After our own WAKEUP already made the phone interactive, a late-arriving SCREEN_OFF broadcast is no longer mistaken for a second power press, so the hidden lock screen stays black and keeps FULL_WAKE_LOCK instead of repeatedly restoring brightness and lighting the lock screen. Video ABR now also reacts to fresh TCP RTT (>=120ms) and send-queue buildup (>=160KB) with a fast 2.5s-cooldown stepdown bounded by kernel delivery rate, leaving uplink headroom for audio UDP and preventing music stutter/stops when the car hotspot TX link drops to 6-13Mbps."
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.36 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+      - name: Remove one-time workflow
+        run: |
+          set -e
+          git rm .github/workflows/publish-036.yml || true
+          git commit -m "Remove one-time DexCar 0.3.0.36 publish workflow [skip ci]" || true
+          timeout 60 git push origin HEAD:main
