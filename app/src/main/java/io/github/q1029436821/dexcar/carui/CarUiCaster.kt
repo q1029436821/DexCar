@@ -241,6 +241,7 @@ object CarUiCaster {
         val lockKeepAlive = ProjectionLockKeepAlive()
         var wakeGraceUntil = 0L
         var lastWakeLogAt = 0L
+        var nextBrightnessRestoreAt = 0L
         var fpsCapWarnedTarget = -1
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
@@ -397,24 +398,56 @@ object CarUiCaster {
                     log("event=${event?.first ?: "state_changed"} eventElapsedMs=${event?.second ?: SystemClock.elapsedRealtime()} $state")
                     previous = state
                 }
+                // 连接/正常使用时不再长期压最低亮度：只有锁屏保活把框架拉回 interactive 前才临时隐藏屏幕；
+                // 一旦真正解锁并开始使用手机，立即恢复用户原来的亮度/自动亮度/息屏时间。
+                if (DexScreenPolicy.shouldRestoreForUse(
+                        interactive, keyguardShowing, keyguard?.isDeviceLocked, DexScreen.isHidden,
+                    ) && SystemClock.uptimeMillis() >= nextBrightnessRestoreAt) {
+                    val restored = DexScreen.showForUnlocked()
+                    nextBrightnessRestoreAt = SystemClock.uptimeMillis() + if (restored) 0L else 1_500L
+                    if (restored) {
+                        log("event=lock_brightness_restore mode=unlocked")
+                    }
+                }
                 // 物理电源键熄屏会把 VirtualDisplay 推入 DOZE/DOZE_SUSPEND，合成随后停摆。
                 // 锁屏/息屏期间也持续把系统框架保持 interactive（安全锁屏仍是锁定的，不绕过密码），
                 // 让 ALWAYS_UNLOCKED 虚拟屏继续全速渲染；不能因为 keyguard locked 就停止唤醒。
+                // 仅锁屏隐藏期间把亮度压到 0，先隐藏再 WAKEUP，避免锁屏以正常亮度闪亮。
                 val screenOffEvent = event?.first == Intent.ACTION_SCREEN_OFF
                 val homeDisplayAwakeForWake = id <= 0 || homeDisplayState == Display.STATE_ON
                 if (ShizukuTools.isReady &&
                     lockKeepAlive.shouldWake(now, MapController.screenCycle, screenOffEvent, running, mainAlive,
                         interactive, homeDisplayAwakeForWake)) {
                     val cycle = MapController.screenCycle
-                    wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
-                    val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
-                    lockKeepAlive.noteWake(now, cycle, screenOffEvent)
-                    if (wake?.code == 0 || now - lastWakeLogAt >= 5_000L) {
-                        lastWakeLogAt = now
-                        val reason = if (screenOffEvent) "screen_off" else "inactive"
-                        log("event=lock_keepalive wake cycle=$cycle reason=$reason interactive=$interactive " +
-                            "displayAwake=$homeDisplayAwakeForWake keyguard=$keyguardShowing " +
-                            "secure=${keyguard?.isKeyguardSecure} exit=${wake?.code} err=${wake?.err?.take(80)}")
+                    val prepare = DexScreenPolicy.beforeWake(screenOffEvent, DexScreen.isHidden, keyguardShowing)
+                    val ready = when (prepare) {
+                        DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK -> DexScreen.hideForLock()
+                        DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> DexScreen.showForUnlocked()
+                    }
+                    if (!ready) {
+                        lockKeepAlive.noteWake(now, cycle, screenOffEvent)
+                        if (now - lastWakeLogAt >= 5_000L) {
+                            lastWakeLogAt = now
+                            log("event=lock_keepalive skip_wake reason=prepare_failed prepare=$prepare " +
+                                "interactive=$interactive displayAwake=$homeDisplayAwakeForWake " +
+                                "keyguard=$keyguardShowing hidden=${DexScreen.isHidden}")
+                        }
+                    } else {
+                        wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
+                        val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
+                        lockKeepAlive.noteWake(now, cycle, screenOffEvent)
+                        if (wake?.code == 0 || now - lastWakeLogAt >= 5_000L) {
+                            lastWakeLogAt = now
+                            val reason = when {
+                                prepare == DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> "unlock_request"
+                                screenOffEvent -> "screen_off"
+                                else -> "inactive"
+                            }
+                            log("event=lock_keepalive wake cycle=$cycle reason=$reason interactive=$interactive " +
+                                "displayAwake=$homeDisplayAwakeForWake keyguard=$keyguardShowing " +
+                                "secure=${keyguard?.isKeyguardSecure} hidden=${DexScreen.isHidden} " +
+                                "exit=${wake?.code} err=${wake?.err?.take(80)}")
+                        }
                     }
                 }
                 // 锁屏态下 DeX 虚拟屏的 ALWAYS_UNLOCKED 标志保证它不被 Keyguard 覆盖；

@@ -1,0 +1,51 @@
+package io.github.q1029436821.dexcar.carui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DexScreenPolicyTest {
+    @Test fun firstPowerPressHidesLockscreenBeforeWake() {
+        assertEquals(
+            DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
+            DexScreenPolicy.beforeWake(screenOffEvent = true, hidden = false, keyguardShowing = false),
+        )
+        assertEquals(
+            DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
+            DexScreenPolicy.beforeWake(screenOffEvent = true, hidden = false, keyguardShowing = true),
+        )
+    }
+
+    @Test fun secondPowerPressOnHiddenSecureLockShowsLockScreenForUnlock() {
+        // 已隐藏的锁屏再次熄屏：用户按电源键希望看到锁屏并解锁，应先恢复原亮度再唤醒。
+        assertEquals(
+            DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK,
+            DexScreenPolicy.beforeWake(screenOffEvent = true, hidden = true, keyguardShowing = true),
+        )
+    }
+
+    @Test fun inactiveRetryStillHidesWhenAlreadyHidden() {
+        assertEquals(
+            DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
+            DexScreenPolicy.beforeWake(screenOffEvent = false, hidden = true, keyguardShowing = true),
+        )
+    }
+
+    @Test fun restoreOnlyWhenInteractiveAndReallyUnlocked() {
+        assertTrue(DexScreenPolicy.shouldRestoreForUse(
+            interactive = true, keyguardShowing = false, deviceLocked = false, hidden = true,
+        ))
+        // 熄屏事件到达瞬间 keyguard 可能还没更新，interactive=false 时绝不能当作已解锁。
+        assertFalse(DexScreenPolicy.shouldRestoreForUse(
+            interactive = false, keyguardShowing = false, deviceLocked = false, hidden = true,
+        ))
+        // 锁屏界面仍显示时保持隐藏，避免未解锁就闪亮锁屏。
+        assertFalse(DexScreenPolicy.shouldRestoreForUse(
+            interactive = true, keyguardShowing = true, deviceLocked = true, hidden = true,
+        ))
+        assertFalse(DexScreenPolicy.shouldRestoreForUse(
+            interactive = true, keyguardShowing = false, deviceLocked = false, hidden = false,
+        ))
+    }
+}
