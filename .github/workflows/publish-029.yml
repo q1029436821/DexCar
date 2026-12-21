@@ -18,7 +18,7 @@ jobs:
       - name: Download and verify 0.3.0.29 source delta
         run: |
           set -euo pipefail
-          curl -fL --retry 6 --retry-all-errors --retry-delay 3 --max-time 180 -o /tmp/delta.zip https://temp.sh/gJpoW/dexcar-0.3.0.29-delta.zip
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 3 --max-time 180 -X POST -d '' -o /tmp/delta.zip https://temp.sh/gJpoW/dexcar-0.3.0.29-delta.zip
           echo "6cff26935e72e209dc248fb1fb7a0588  /tmp/delta.zip" | md5sum -c -
           unzip -o /tmp/delta.zip -d .
       - name: Commit source sync and remove one-time workflow
@@ -33,7 +33,7 @@ jobs:
       - name: Download and verify 0.3.0.29 APK
         run: |
           set -euo pipefail
-          curl -fL --retry 6 --retry-all-errors --retry-delay 3 --max-time 300 -o DexCar-0.3.0.29.apk https://temp.sh/zKnrI/DexCar-0.3.0.29.apk
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 3 --max-time 300 -X POST -d '' -o DexCar-0.3.0.29.apk https://temp.sh/zKnrI/DexCar-0.3.0.29.apk
           echo "0f02dc67f09ff7d275d8e8adbd31b2d1  DexCar-0.3.0.29.apk" | md5sum -c -
       - name: Create GitHub Release v0.3.0.29
         env:
@@ -41,4 +41,4 @@ jobs:
         run: |
           set -euo pipefail
           gh release delete v0.3.0.29 --yes --repo q1029436821/DexCar 2>/dev/null || true
-          gh release create v0.3.0.29 DexCar-0.3.0.29.apk --repo q1029436821/DexCar --target main --title "DexCar 0.3.0.29" --notes "锁屏车机模式（CarLife 风格）与热档非破坏性调优：\n\n- 手机锁屏/熄屏期间持续唤醒框架保持 interactive（安全锁屏不绕过、不自动解锁），ALWAYS_UNLOCKED 虚拟屏继续全速渲染；\n- 熄屏唤醒后 3 秒电源宽限，不把正在导航的全屏地图误降级成卡片；\n- 热档/低功耗只调整帧率目标与码率，不再重建虚拟屏，避免闪屏、任务丢失和音乐中断；\n- 热档回落后不重建虚拟屏，帧率恢复推迟到下一次连接；\n- 3063 项 JVM 单测通过（0 失败）。"
+          gh release create v0.3.0.29 DexCar-0.3.0.29.apk --repo q1029436821/DexCar --target main --title "DexCar 0.3.0.29" --notes "锁屏车机模式（CarLife 风格）与热档非破坏性调优：\n\n- 手机锁屏/息屏期间持续唤醒框架保持 interactive（安全锁屏不绕过、不自动解锁），ALWAYS_UNLOCKED 虚拟屏继续全速渲染；\n- 熄屏唤醒后 3 秒电源宽限，不把正在导航的全屏地图误降级成卡片；\n- 热档/低功耗只调整帧率目标与码率，不再重建虚拟屏，避免闪屏、任务丢失和音乐中断；\n- 热档回落后不重建虚拟屏，帧率恢复推迟到下一次连接；\n- 3063 项 JVM 单测通过（0 失败）。"
