@@ -54,10 +54,10 @@ internal object DexScreen {
     val isLockWakeHeld: Boolean get() = lockWakeHeld
 
     /** 连接建立：清理上次未完成的 Journal 记录与残留 WakeLock，不修改用户亮度/超时。 */
-    suspend fun enter() {
+    suspend fun enter() = DexStaleRecovery.exclusive {
         if (!ShizukuTools.isReady) {
             DexCarRepo.log("$TAG: Shizuku 未就绪，连接期间保持用户亮度；锁屏隐藏暂不可用")
-            return
+            return@exclusive
         }
         releaseLockWakeLocked("enter_cleanup", force = true)
         val stale = runCatching { DexSettingsJournal.restoreStale() }.getOrNull()

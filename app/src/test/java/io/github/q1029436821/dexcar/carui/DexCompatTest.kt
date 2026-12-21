@@ -75,18 +75,20 @@ class DexCompatTest {
             "v1|com.tencent.mm|default",
             "v2|com.tencent.mm|enabled|${DexCompat.OVERRIDE_ANY_ORIENTATION_ID}",
             "v2|com.tencent.mm|default|${DexCompat.OVERRIDE_ANY_ORIENTATION_TO_USER_ID}",
+            "v2|com.baidu.BaiduMap|default|${DexCompat.LEGACY_UNDEFINED_TO_NOSENSOR_ID}",
             "v2|com.tencent.mm|default|999999",
             "v1|com.tencent.mm|default",
             "v2|com.bad.app|unknown|${DexCompat.FORCE_RESIZE_APP_ID}",
             "garbage",
         )
         val entries = DexCompat.parseJournalLines(lines)
-        assertEquals(3, entries.size)
+        assertEquals(4, entries.size)
         assertEquals(DexCompat.FORCE_RESIZE_APP_ID, entries[0].changeId)
         assertEquals(DexCompat.OverrideState.DEFAULT, entries[0].original)
         assertEquals(DexCompat.OVERRIDE_ANY_ORIENTATION_ID, entries[1].changeId)
         assertEquals(DexCompat.OverrideState.ENABLED, entries[1].original)
         assertEquals(DexCompat.OVERRIDE_ANY_ORIENTATION_TO_USER_ID, entries[2].changeId)
+        assertEquals(DexCompat.LEGACY_UNDEFINED_TO_NOSENSOR_ID, entries[3].changeId)
         assertEquals(entries.map { it.changeId to it.packageName }.toSet().size, entries.size)
         // 序列化后可原样解析回来
         val round = DexCompat.parseJournalLines(entries.map { DexCompat.serializeEntry(it) })

@@ -35,6 +35,7 @@ import io.github.q1029436821.dexcar.bluetooth.SystemDiscoverabilityPrompt
 import io.github.q1029436821.dexcar.bluetooth.firstPairingDiscoverabilityReady
 import io.github.q1029436821.dexcar.autowake.DexCarService
 import io.github.q1029436821.dexcar.carui.CarUiCaster
+import io.github.q1029436821.dexcar.carui.DexStaleRecovery
 import io.github.q1029436821.dexcar.carui.MusicBridge
 import io.github.q1029436821.dexcar.core.AudioStats
 import io.github.q1029436821.dexcar.core.LinkState
@@ -168,6 +169,7 @@ object DexCarRepo {
 
     @Volatile
     private var initialized = false
+    private val staleRecoveryStarted = AtomicBoolean(false)
 
     @Volatile
     private var iap2: Iap2Coordinator? = null
@@ -859,8 +861,19 @@ object DexCarRepo {
             scope.launch {
                 ShizukuTools.status.collect { state ->
                     refreshSystemState()
-                    if (state == io.github.q1029436821.dexcar.shizuku.ShizukuState.Ready && SettingsStore.autoConnect &&
-                        SettingsStore.carSource == "car_ui" && !hasCurrentSession) startAutomaticListening(app)
+                    if (state == io.github.q1029436821.dexcar.shizuku.ShizukuState.Ready) {
+                        // 上一次进程被强停/崩溃后可能留下 platform_compat 覆盖、亮度/Global 设置与
+                        // shell WakeLock；后台做一次幂等自愈，不阻塞自动待机监听。自愈与会话
+                        // 系统设置准备共用 DexStaleRecovery 的串行门，会话已开始时自动跳过。
+                        if (staleRecoveryStarted.compareAndSet(false, true)) {
+                            scope.launch {
+                                runCatching { DexStaleRecovery.recoverIfIdle("Shizuku就绪") }
+                                    .onFailure { log("DEX-RECOVER: 启动自愈异常 ${it.javaClass.simpleName}: ${it.message}") }
+                            }
+                        }
+                        if (SettingsStore.autoConnect && SettingsStore.carSource == "car_ui" &&
+                            !hasCurrentSession) startAutomaticListening(app)
+                    }
                 }
             }
             scope.launch {

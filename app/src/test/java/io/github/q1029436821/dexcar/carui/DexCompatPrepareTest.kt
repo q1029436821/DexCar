@@ -132,4 +132,15 @@ class DexCompatPrepareTest {
         )
         assertTrue(plan.cleanup.isEmpty())
     }
+
+    @Test
+    fun `legacy orientation journal entry is cleaned instead of silently ignored`() {
+        val legacy = DexCompat.LEGACY_UNDEFINED_TO_NOSENSOR_ID
+        val dump = changeLine(legacy, "com.a=true")
+        val existing = listOf(DexCompat.Entry("com.a", DexCompat.OverrideState.DEFAULT, legacy))
+        val plan = DexCompat.planPrepare(existing, dump, setOf("com.a"), listOf("com.a"), listOf(resize))
+        assertEquals(existing, plan.cleanup)
+        assertTrue(plan.enable.isEmpty())
+        assertTrue(plan.adopted.isEmpty())
+    }
 }

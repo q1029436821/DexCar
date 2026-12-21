@@ -47,7 +47,8 @@ internal object DexDisplay {
      * 才会把该虚拟屏当作外接显示器并自动拉起 DeX 桌面；若建屏后再写，屏幕不会进入桌面模式。
      * 仍走 DexSettingsJournal 记录原值，会话结束由 restore() 还原。
      */
-    suspend fun prepareGlobalSettings(): String = withContext(Dispatchers.IO) {
+    suspend fun prepareGlobalSettings(): String = DexStaleRecovery.exclusive {
+        withContext(Dispatchers.IO) {
         if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX Global 开关"
         val out = StringBuilder()
         journalUsable = true
@@ -123,6 +124,7 @@ internal object DexDisplay {
                 "out=${out.toString().replace('\n', ' ').take(320)}",
         )
         out.toString()
+        }
     }
 
     suspend fun prepare(displayId: Int): String = withContext(Dispatchers.IO) {

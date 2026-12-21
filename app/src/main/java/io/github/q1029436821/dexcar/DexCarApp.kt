@@ -29,6 +29,7 @@ class DexCarApp : Application() {
         SettingsStore.migrateLegacyListeningMode(this)
         io.github.q1029436821.dexcar.carui.DexSettingsJournal.init(this)
         io.github.q1029436821.dexcar.carui.DexCompat.init(this)
+        io.github.q1029436821.dexcar.spike.MapCompat.init(this)
         SettingsStore.dexNativeResolutionMigrated = true
         refreshNotificationChannels()
         // 会话总管：注入 ACL 唤醒 handler + Rust 回调监听（秒连链路的第一环）

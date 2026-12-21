@@ -37,12 +37,15 @@ internal object DexCompat {
      */
     const val OVERRIDE_ANY_ORIENTATION_ID = 265464455
     const val OVERRIDE_ANY_ORIENTATION_TO_USER_ID = 310816437
+    /** 旧版本使用过的方向兼容 ID；新会话不再启用，但日志里出现时必须能照常 reset。 */
+    const val LEGACY_UNDEFINED_TO_NOSENSOR_ID = 265451093
 
     val COMPAT_CHANGE_IDS = listOf(
         FORCE_RESIZE_APP_ID,
         OVERRIDE_ANY_ORIENTATION_ID,
         OVERRIDE_ANY_ORIENTATION_TO_USER_ID,
     )
+    private val JOURNAL_CHANGE_IDS = COMPAT_CHANGE_IDS + LEGACY_UNDEFINED_TO_NOSENSOR_ID
     private val ORIENTATION_CHANGE_IDS = setOf(OVERRIDE_ANY_ORIENTATION_ID, OVERRIDE_ANY_ORIENTATION_TO_USER_ID)
     private const val TAG = "DEX-COMPAT"
     private const val FILE = "dex-compat.journal"
@@ -215,6 +218,7 @@ internal object DexCompat {
         FORCE_RESIZE_APP_ID -> "FORCE_RESIZE_APP"
         OVERRIDE_ANY_ORIENTATION_ID -> "OVERRIDE_ANY_ORIENTATION"
         OVERRIDE_ANY_ORIENTATION_TO_USER_ID -> "OVERRIDE_ANY_ORIENTATION_TO_USER"
+        LEGACY_UNDEFINED_TO_NOSENSOR_ID -> "LEGACY_OVERRIDE_UNDEFINED_TO_NOSENSOR"
         else -> changeId.toString()
     }
     /** 串行化 prepare/restore，避免退出清理与启动覆盖并发交叉执行。 */
@@ -241,7 +245,8 @@ internal object DexCompat {
 
     /**
      * 解析恢复日志行：v1（3 段，仅 FORCE_RESIZE_APP）与 v2（4 段，含 changeId）都兼容；
-     * 无法识别或 changeId 不属于本版本兼容集合的行直接忽略。
+     * 无法识别或不属于已知兼容集合的行忽略。旧版的 LEGACY_UNDEFINED_TO_NOSENSOR_ID
+     * 记录仍要保留，才能在下一次清理时真正 reset 系统里的残留覆盖。
      */
     internal fun parseJournalLines(lines: List<String>): List<Entry> {
         val entries = mutableListOf<Entry>()
@@ -262,7 +267,7 @@ internal object DexCompat {
                 p[0] == VERSION && p.size == 4 -> p[3].toIntOrNull() ?: continue
                 else -> continue
             }
-            if (changeId !in COMPAT_CHANGE_IDS) continue
+            if (changeId !in JOURNAL_CHANGE_IDS) continue
             entries += Entry(pkg, original, changeId)
         }
         return entries.distinctBy { it.changeId to it.packageName }
@@ -477,7 +482,7 @@ internal object DexCompat {
      * 由调用方保留恢复记录兜底。
      */
     private suspend fun runCompatBatch(action: String, targets: List<CompatTarget>): Set<CompatTarget> {
-        val valid = targets.filter { safePackage.matches(it.packageName) && it.changeId in COMPAT_CHANGE_IDS }
+        val valid = targets.filter { safePackage.matches(it.packageName) && it.changeId in JOURNAL_CHANGE_IDS }
         if (valid.isEmpty()) return emptySet()
         val script = buildCompatBatchScript(action, valid)
         val timeout = (12_000L + valid.size * 1_000L).coerceAtMost(90_000L)
@@ -692,8 +697,8 @@ internal object DexCompat {
         return out.toString()
     }
 
-    /** 会话正常结束时还原本次/残留的覆盖。 */
-    suspend fun restore(): String = opLock.withLock { restoreJournal("会话还原") }
+    /** 会话正常结束时还原本次/残留的覆盖；启动自愈等场景可传入自定义原因。 */
+    suspend fun restore(reason: String = "会话还原"): String = opLock.withLock { restoreJournal(reason) }
 
     private suspend fun restoreJournal(reason: String): String {
         orientationOverridden = emptySet()
