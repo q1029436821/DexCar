@@ -7,7 +7,8 @@ package io.github.q1029436821.dexcar.carui
  * 0 NONE, 1 LIGHT, 2 MODERATE, 3 SEVERE, 4 CRITICAL, 5 EMERGENCY, 6 SHUTDOWN.
  * Only MODERATE and above step the stream down; LIGHT is normal driving warmth.
  * 热档在会话内先升后降受 ThermalRecoveryPolicy 滞回约束：只有回落到 MODERATE 及以下
- * 并持续足够久才允许下调并触发一次受控重建，避免在临界档位之间来回重建。
+ * 并持续足够久才允许下调。运行期只调整帧率目标和码率，不重建虚拟屏，避免闪屏、
+ * 任务丢失和音频中断。
  */
 data class ThermalStreamTuning(
     val level: Int,

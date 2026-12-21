@@ -57,6 +57,7 @@ object CarUiCaster {
     private const val IDLE_CONFIRM_MS = 1_200L
     private const val DOWNGRADE_COOLDOWN_MS = 1_800L
     private const val FPS_VERIFY_DELAY_MS = 3_000L
+    private const val WAKE_POWER_GRACE_MS = 3_000L
     private var width = 1920
     private var height = 720
     @Volatile var plan = io.github.q1029436821.dexcar.settings.VideoEncodingPlan.fit(2560, 744)
@@ -91,15 +92,18 @@ object CarUiCaster {
     @Volatile private var streamFpsPolicy: AdaptiveRefreshPolicy? = null
     @Volatile private var fpsDynamicUnsupported = false
     @Volatile private var fpsIdleDisabled = false
-    @Volatile private var fpsSustainedRebuildReason: String? = null
     @Volatile private var fpsAppliedLowPower = false
     @Volatile private var fpsLastTarget = 0
     @Volatile private var fpsLastVerifyUpdateAt = 0L
     @Volatile private var fpsLastVerifyTarget = 0
-    /** 热档回落后是否还需要一次受控重建把帧率恢复到 plan 允许的上限。 */
-    @Volatile private var thermalCooledForRecovery = false
-    /** 当前编码器会话的目标码率（ABR 运行期下调时同步更新；新会话/重建重置）。 */
+    /** 当前编码器会话启动时的码率（用于热档回落后的非重建恢复）。 */
+    @Volatile private var streamInitialBitrate = 0
+    /** 当前编码器会话的目标码率（ABR/热档运行期调整时同步更新；新会话/重建重置）。 */
     @Volatile private var streamBitrate = 0
+    /** 当前热档码率上限（只记录本会话已应用的热档目标，避免覆盖 ABR 的进一步下调）。 */
+    @Volatile private var thermalBitrateTarget = 0
+    /** 已提示过“当前 plan.fps 受创建时热档限制”的会话计划，避免同一次会话重复刷日志。 */
+    @Volatile private var thermalPlanLimitLogged = -1
     @Volatile private var monitorWake: (() -> Unit)? = null
     private var wakeRenewJob: kotlinx.coroutines.Job? = null
     private val wakeLockGuard = Any()
@@ -234,7 +238,10 @@ object CarUiCaster {
         var previousThermalStatus = -1
         var pending = false
         var retryAt = 0L
-        var lastScreenOffWakeCycle = -1L
+        val lockKeepAlive = ProjectionLockKeepAlive()
+        var wakeGraceUntil = 0L
+        var lastWakeLogAt = 0L
+        var fpsCapWarnedTarget = -1
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
         val watchdog = CarUiFrameWatchdog()
@@ -366,6 +373,7 @@ object CarUiCaster {
                 val id = displayId
                 val display = displays?.getDisplay(id)
                 val homeState = displayState(id, display)
+                val homeDisplayState = if (id > 0) display?.state else null
                 val pipeline = DexCarRepo.snapshots.value.pipeline
                 val now = SystemClock.elapsedRealtime()
                 if (pipeline !== lastSnapshot) {
@@ -390,25 +398,33 @@ object CarUiCaster {
                     previous = state
                 }
                 // 物理电源键熄屏会把 VirtualDisplay 推入 DOZE/DOZE_SUSPEND，合成随后停摆。
-                // 亮度已被 DexScreen 压到 0 时，立刻唤醒系统只会让面板重新进入“黑但 interactive”的保活状态，
-                // 从而避免 watchdog 反复拆建虚拟屏；每个熄屏周期只尝试一次，锁屏状态不抢唤醒。
-                if (event?.first == Intent.ACTION_SCREEN_OFF && running && mainAlive && ShizukuTools.isReady &&
-                    keyguard?.isDeviceLocked != true) {
+                // 锁屏/息屏期间也持续把系统框架保持 interactive（安全锁屏仍是锁定的，不绕过密码），
+                // 让 ALWAYS_UNLOCKED 虚拟屏继续全速渲染；不能因为 keyguard locked 就停止唤醒。
+                val screenOffEvent = event?.first == Intent.ACTION_SCREEN_OFF
+                val homeDisplayAwakeForWake = id <= 0 || homeDisplayState == Display.STATE_ON
+                if (ShizukuTools.isReady &&
+                    lockKeepAlive.shouldWake(now, MapController.screenCycle, screenOffEvent, running, mainAlive,
+                        interactive, homeDisplayAwakeForWake)) {
                     val cycle = MapController.screenCycle
-                    if (lastScreenOffWakeCycle != cycle) {
-                        lastScreenOffWakeCycle = cycle
-                        val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
-                        log("event=screen_off_wakeup cycle=$cycle exit=${wake?.code} err=${wake?.err?.take(80)}")
+                    wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
+                    val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
+                    lockKeepAlive.noteWake(now, cycle, screenOffEvent)
+                    if (wake?.code == 0 || now - lastWakeLogAt >= 5_000L) {
+                        lastWakeLogAt = now
+                        val reason = if (screenOffEvent) "screen_off" else "inactive"
+                        log("event=lock_keepalive wake cycle=$cycle reason=$reason interactive=$interactive " +
+                            "displayAwake=$homeDisplayAwakeForWake keyguard=$keyguardShowing " +
+                            "secure=${keyguard?.isKeyguardSecure} exit=${wake?.code} err=${wake?.err?.take(80)}")
                     }
                 }
-                // 锁屏态下 DeX 虚拟屏会被系统合成节流到 ~10Hz。非安全锁屏自动收起；安全锁屏
-                // 不绕过用户锁屏，只记录一次诊断（解锁后下一轮循环自动恢复全帧率）。
+                // 锁屏态下 DeX 虚拟屏的 ALWAYS_UNLOCKED 标志保证它不被 Keyguard 覆盖；
+                // 非安全锁屏自动收起，安全锁屏绝不绕过用户锁屏，只记录一次诊断。
                 if (keyguardShowing && interactive == true && running && id > 0 && recovery == null) {
                     val cycle = MapController.screenCycle
                     if (keyguard?.isKeyguardSecure == true) {
                         if (keyguardHintCycle != cycle) {
                             keyguardHintCycle = cycle
-                            log("CARUI-FPS: keyguard_secure throttles virtual display while locked cycle=$cycle; unlock to restore full frame rate")
+                            log("CARUI-FPS: keyguard_secure active; keep virtual display alive without dismissing keyguard cycle=$cycle")
                         }
                     } else if (mainAlive && keyguardDismissCycle != cycle) {
                         keyguardDismissCycle = cycle
@@ -457,7 +473,8 @@ object CarUiCaster {
                 // Try the actual attached outputs before latching the lock fallback. Never power
                 // a parked display, private Presentation, or a different UserService's display.
                 if (projectionNeedsPower && running && mainAlive && userService != null &&
-                    displayService === userService && displays != null && recovery == null) {
+                    displayService === userService && displays != null && recovery == null &&
+                    uptime >= wakeGraceUntil) {
                     fun stillCurrent() = active() && running && displayId == id && displayService === userService &&
                         MapController.screenCycle == observedCycle && ShizukuTools.isReady &&
                         SpikeShell.userServiceBinder === userService &&
@@ -482,7 +499,10 @@ object CarUiCaster {
                     fun currentFrame() = mapFrameTime(output.mode)?.takeIf { it >= output.attachedAt }
                     val window = currentWindow()
                     val frameAt = currentFrame()
-                    val blocked = lockRecovery.observe(uptime, keyguardShowing, displayOn, frameAt, window,
+                    // 熄屏唤醒后的 3 秒内，显示电源状态可能还是 DOZE/OFF；这段时间不锁存“锁屏暂停”，
+                    // 避免一次正常的熄屏保活把正在导航的全屏地图降级成卡片。
+                    val blocked = if (uptime < wakeGraceUntil) MapController.mapPausedForLock
+                    else lockRecovery.observe(uptime, keyguardShowing, displayOn, frameAt, window,
                         checkFrameStall = !output.alwaysUnlocked)
                     readyToRestore = !blocked && MapController.mapPausedForLock
                     if (blocked != MapController.mapPausedForLock) {
@@ -561,7 +581,6 @@ object CarUiCaster {
                 }
                 val online = videoOnline(pipeline, now)
                 val homeCovered = homeWindow.get()?.let { it.displayId == id && it.screenCycle == observedCycle && it.keyguard } == true
-                val homeDisplayState = if (id > 0) displays?.getDisplay(id)?.state else null
                 val homeDisplayAwake = homeDisplayState == null || homeDisplayState == Display.STATE_ON
                 val watchFrames = !MapController.switchingVideoSource &&
                     interactive != false && !keyguardShowing && homeDisplayAwake
@@ -581,8 +600,6 @@ object CarUiCaster {
                 val thermalLevelIncreased = thermalTuning.level > appliedThermalLevel
                 val lowPower = dexActive && running && SettingsStore.lowPowerVideo
                 val lowPowerChanged = dexActive && running && lowPower != fpsAppliedLowPower
-                var fpsRelief = false
-                var fpsReliefReason: String? = null
                 if (dexActive && running && id > 0 && recovery == null && !MapController.switchingVideoSource) {
                     val c = caster
                     val policy = streamFpsPolicy
@@ -592,7 +609,6 @@ object CarUiCaster {
                         if (cooledLevel != null && cooledLevel < appliedThermalLevel) {
                             val previousLevel = appliedThermalLevel
                             appliedThermalLevel = cooledLevel
-                            thermalCooledForRecovery = true
                             log("CARUI-FPS: thermal_cooled applied=$previousLevel->$cooledLevel " +
                                 "status=$thermalStatus profile=${StreamThermalPolicy.tuningFor(cooledLevel).label}")
                         }
@@ -605,11 +621,6 @@ object CarUiCaster {
                             policy.updateMaxFps(SystemClock.uptimeMillis(), activeCap)
                             log("CARUI-FPS: active_cap=$activeCap previous=$previousCap thermal=$thermalStatus " +
                                 "profile=${effectiveThermal.label} lowPower=${fpsAppliedLowPower} plan=${plan.fps}")
-                            if (lowPowerChanged) {
-                                fpsSustainedRebuildReason = if (lowPower) "low_power" else "low_power_off"
-                            } else if (thermalLevelIncreased) {
-                                fpsSustainedRebuildReason = "thermal"
-                            }
                         }
                         if (activeCap <= 30 && !fpsIdleDisabled) {
                             fpsIdleDisabled = true
@@ -619,18 +630,22 @@ object CarUiCaster {
                         val target = if (fpsIdleDisabled || fpsDynamicUnsupported) activeCap else policy.targetFps(nowUptime)
                         if (target != fpsLastTarget) {
                             val previousTarget = fpsLastTarget
-                            val ok = if (fpsDynamicUnsupported) false else c.updateFrameRate(target)
+                            val ok = if (fpsDynamicUnsupported && target < activeCap) false else c.updateFrameRate(target)
                             fpsLastTarget = target
-                            fpsLastVerifyTarget = target
-                            fpsLastVerifyUpdateAt = if (ok) SystemClock.elapsedRealtime() else 0L
                             if (!ok) {
-                                fpsDynamicUnsupported = true
-                                if (target < activeCap) fpsIdleDisabled = true
-                                fpsLastTarget = activeCap
-                                log("CARUI-FPS: dynamic update rejected target=$target previous=$previousTarget; " +
-                                    "sustained changes use controlled rebuild")
+                                if (target < activeCap) {
+                                    fpsIdleDisabled = true
+                                    fpsDynamicUnsupported = true
+                                    fpsLastTarget = activeCap
+                                    log("CARUI-FPS: dynamic update rejected target=$target previous=$previousTarget; " +
+                                        "keep active_cap=$activeCap without rebuild")
+                                } else {
+                                    log("CARUI-FPS: active cap update rejected target=$target previous=$previousTarget; " +
+                                        "keep current stream without rebuild")
+                                }
                             } else {
-                                if (target == activeCap) fpsSustainedRebuildReason = null
+                                fpsLastVerifyTarget = target
+                                fpsLastVerifyUpdateAt = SystemClock.elapsedRealtime()
                                 log("CARUI-FPS: target=$target previous=$previousTarget activeCap=$activeCap " +
                                     "thermal=$thermalStatus lowPower=${fpsAppliedLowPower}")
                             }
@@ -648,41 +663,54 @@ object CarUiCaster {
                                     fpsLastTarget = activeCap
                                     log("CARUI-FPS: idle dynamic ineffective requested=$requested " +
                                         "actual=${"%.1f".format(actual)}; keep active_cap=$activeCap reverted=$reverted")
-                                } else if (activeCap < plan.fps || fpsSustainedRebuildReason != null) {
-                                    fpsSustainedRebuildReason = fpsSustainedRebuildReason ?: "thermal"
-                                    log("CARUI-FPS: sustained dynamic ineffective requested=$activeCap " +
-                                        "actual=${"%.1f".format(actual)}; rebuild fallback")
-                                    fpsDynamicUnsupported = true
+                                } else {
+                                    // 编码器/虚拟屏刷新在热档下可能不接受更低 target；接受实际帧率并继续推流。
+                                    // 重建虚拟屏会移除 DeX 任务、闪屏并中断音频，代价远大于多出的几帧。
+                                    if (fpsCapWarnedTarget != activeCap) {
+                                        fpsCapWarnedTarget = activeCap
+                                        log("CARUI-FPS: cap not enforced requested=$requested " +
+                                            "actual=${"%.1f".format(actual)}; keep stream without rebuild")
+                                    }
                                 }
                             }
                         }
-                        if (fpsSustainedRebuildReason != null && fpsDynamicUnsupported) {
-                            fpsRelief = true
-                            fpsReliefReason = fpsSustainedRebuildReason
+                        // 热档只做非破坏性的码率下调；回落时只在 ABR 没有进一步下调的情况下恢复。
+                        val thermalTarget = ((dexBaseBitrate(plan) * effectiveThermal.bitrateScale).toLong())
+                            .coerceAtLeast(2_000_000L).toInt()
+                        if (thermalTarget != thermalBitrateTarget) {
+                            val previous = thermalBitrateTarget
+                            thermalBitrateTarget = thermalTarget
+                            val targetBitrate = when {
+                                thermalTarget < previous -> thermalTarget
+                                streamBitrate == previous -> minOf(thermalTarget, streamInitialBitrate)
+                                else -> streamBitrate
+                            }
+                            if (targetBitrate != streamBitrate) {
+                                val oldBitrate = streamBitrate
+                                val ok = c.updateBitrate(targetBitrate)
+                                if (ok) {
+                                    streamBitrate = targetBitrate
+                                    log("CARUI-FPS: thermal bitrate=${oldBitrate / 1000}->${targetBitrate / 1000}kbps " +
+                                        "profile=${effectiveThermal.label}")
+                                } else {
+                                    log("CARUI-FPS: thermal bitrate update rejected target=${targetBitrate / 1000}kbps; " +
+                                        "keep ${oldBitrate / 1000}kbps")
+                                }
+                            }
                         }
-                        // 若本次会话是在热档/低功耗低帧率下建的屏，编码器 plan.fps 和虚拟屏 refresh
-                        // 都只有较低上限；恢复（关闭低功耗或热档回落后）仅靠 updateFrameRate 无法超过
-                        // plan.fps，必须重建一次才能恢复到允许的帧率上限。
-                        if (!lowPower && !fpsRelief) {
+                        // 如果会话是在低帧率热档/低功耗下建的屏，plan.fps 和虚拟屏 refresh 已固定；
+                        // 恢复时不再重建虚拟屏（会丢失正在运行的地图/音乐），下次连接自动恢复到高帧率。
+                        if (!fpsAppliedLowPower) {
                             val desired = StreamThermalPolicy.dexActiveFps(
                                 SettingsStore.dexRefresh,
                                 SettingsStore.receiverMaxFps,
                                 lowPower = false,
                                 thermalStatus = appliedThermalLevel,
                             )
-                            if (desired > plan.fps) {
-                                val reason = if (thermalCooledForRecovery) "thermal_recovery" else "low_power_off"
-                                if (fpsSustainedRebuildReason != reason) {
-                                    log("CARUI-FPS: $reason rebuild desired=$desired plan=${plan.fps} " +
-                                        "thermal=$thermalStatus applied=$appliedThermalLevel")
-                                }
-                                fpsSustainedRebuildReason = reason
-                                fpsRelief = true
-                                fpsReliefReason = reason
-                                if (reason == "thermal_recovery") thermalRecovery.noteRelief(now)
-                            } else if (thermalCooledForRecovery && lowPower == fpsAppliedLowPower) {
-                                // 当前 plan 已满足恢复后的目标帧率，无需重建。
-                                thermalCooledForRecovery = false
+                            if (desired > plan.fps && thermalPlanLimitLogged != plan.fps) {
+                                thermalPlanLimitLogged = plan.fps
+                                log("CARUI-FPS: recovery_plan_limited desired=$desired plan=${plan.fps} " +
+                                    "thermal=$thermalStatus applied=$appliedThermalLevel; keep display without rebuild")
                             }
                         }
                     }
@@ -730,10 +758,10 @@ object CarUiCaster {
                     }
                 }
                 val deferHomeRepair = privateHomeUnavailable && sourcePage.map && originalService === userService && pending
-                if ((pending || stalled || retryFrame || fpsRelief || encoderFatal != null) &&
+                if ((pending || stalled || retryFrame || encoderFatal != null) &&
                     recovery == null && mainAlive && now >= retryAt &&
                     !MapController.switchingVideoSource && !deferHomeRepair) {
-                    val stalledSource = !pending && !fpsRelief
+                    val stalledSource = !pending
                     val encoderRecovery = encoderFatal != null && stalledSource
                     frameRecovery = stalledSource
                     recovery = async {
@@ -749,15 +777,7 @@ object CarUiCaster {
                                 log("recovery waiting for user service bind=$bind")
                                 return@async if (retryFrame) RecoveryResult.FAILED else RecoveryResult.SKIPPED
                             }
-                            val result = if (fpsRelief) {
-                                lifecycle.start(ticket, ::active, { stopForRecovery(keepAudio = true) }) {
-                                    if (!running || displayId != id) return@start null
-                                    log("recovery rebuilding source reason=fps_${fpsReliefReason ?: "thermal"} " +
-                                        "status=$thermalStatus profile=${thermalTuning.label} oldDisplayId=$id")
-                                    stopForRecovery(keepAudio = true, preserveDesktop = true)
-                                    startLocked(app, ticket, attempt, keepAudio = true, current = ::active)
-                                }
-                            } else if (stalledSource) {
+                            val result = if (stalledSource) {
                                 lifecycle.start(ticket, ::active, { stopForRecovery(keepAudio = true) }) {
                                     val latest = DexCarRepo.snapshots.value.pipeline
                                     val checkedAt = SystemClock.elapsedRealtime()
@@ -1039,6 +1059,16 @@ object CarUiCaster {
         }
     }
 
+    /** DeX 通道的热档前基础码率：720p 8Mbps（50fps+ 10Mbps），更高分辨率按像素×帧率缩放。 */
+    internal fun dexBaseBitrate(plan: io.github.q1029436821.dexcar.settings.VideoEncodingPlan): Int {
+        val pixels = plan.width.toLong() * plan.height
+        return if (pixels <= 1280L * 720L) {
+            if (plan.fps >= 50) 10_000_000 else 8_000_000
+        } else {
+            (pixels * plan.fps / 10).coerceIn(8_000_000L, 40_000_000L).toInt()
+        }
+    }
+
     private suspend fun startLocked(
         context: Context,
         ticket: Long,
@@ -1112,14 +1142,7 @@ object CarUiCaster {
         var chosenBitrate = 0
         for ((candidate, codec, mode, support) in requested.encoderAttempts(desiredCodec, VideoHardwareCapabilities::encoderSupport)) {
             if (!current()) return "会话已停止，取消编码启动"
-            val baseBitrate = if (dex) {
-                val pixels = candidate.width.toLong() * candidate.height
-                if (pixels <= 1280L * 720L) {
-                    if (candidate.fps >= 50) 10_000_000 else 8_000_000
-                } else {
-                    (pixels * candidate.fps / 10).coerceIn(8_000_000L, 40_000_000L).toInt()
-                }
-            } else candidate.bitrate
+            val baseBitrate = if (dex) dexBaseBitrate(candidate) else candidate.bitrate
             val encodeBitrate = if (dex) {
                 (baseBitrate * thermal.bitrateScale).toLong().coerceAtLeast(2_000_000L).toInt()
             } else baseBitrate
@@ -1264,8 +1287,10 @@ object CarUiCaster {
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         appliedThermalLevel = if (dex) thermal.level else 0
-        thermalCooledForRecovery = false
         streamBitrate = chosenBitrate
+        streamInitialBitrate = if (dex) dexBaseBitrate(plan) else chosenBitrate
+        thermalBitrateTarget = chosenBitrate
+        thermalPlanLimitLogged = -1
         val initialActiveFps = plan.fps.coerceIn(1, 120)
         streamFpsPolicy = if (dex) AdaptiveRefreshPolicy(
             maxFps = initialActiveFps,
@@ -1280,7 +1305,6 @@ object CarUiCaster {
         // 忽略，实际仍输出 ~28FPS，但每次静止/触摸切换都会 setParameters + setFrameRate，
         // 既省不了多少电又会在触摸瞬间触发一次编码器重配（卡顿/掉帧）。保持恒定 30FPS 更稳。
         fpsIdleDisabled = initialActiveFps <= 30
-        fpsSustainedRebuildReason = null
         fpsAppliedLowPower = lowPower
         fpsLastTarget = initialActiveFps
         fpsLastVerifyUpdateAt = 0L
@@ -2456,13 +2480,14 @@ object CarUiCaster {
         streamFpsPolicy = null
         fpsDynamicUnsupported = false
         fpsIdleDisabled = false
-        fpsSustainedRebuildReason = null
         fpsAppliedLowPower = false
         fpsLastTarget = 0
         fpsLastVerifyUpdateAt = 0L
         fpsLastVerifyTarget = 0
-        thermalCooledForRecovery = false
         streamBitrate = 0
+        streamInitialBitrate = 0
+        thermalBitrateTarget = 0
+        thermalPlanLimitLogged = -1
 
         // 先等续期协程真正结束，再释放锁：否则它可能刚通过代次检查、在 release 之后又 acquire 回来。
         val job = wakeRenewJob

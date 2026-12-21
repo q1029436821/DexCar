@@ -13,7 +13,9 @@ import io.github.q1029436821.dexcar.shizuku.ShizukuTools
  * 这里改为“屏幕保持 ON、亮度 0、超时拉满”：手机看起来是黑的，但系统仍处于
  * interactive，VirtualDisplay 继续 60fps 合成。退出 DeX / 停止投屏时恢复用户原设置。
  *
- * 注意：这不是安全锁屏，手机仍可被操作，离车请自己锁屏。
+ * 若用户按电源键真正进入安全锁屏，CarUiCaster 的 ProjectionLockKeepAlive 仍会在每次
+ * 熄屏时用 shell WAKEUP 把框架拉回 interactive（不绕过密码），ALWAYS_UNLOCKED 虚拟屏
+ * 继续渲染，亮度仍为 0；解锁后恢复原设置即可。
  */
 internal object DexScreen {
     private const val TAG = "DEX-SCREEN"
