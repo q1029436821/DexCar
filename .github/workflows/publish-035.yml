@@ -1,0 +1,53 @@
+name: publish-035
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/publish-035.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish release and sync source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK=/tmp/DexCar-0.3.0.35.apk
+          SRC=/tmp/dexcar-035-src.zip
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$APK" "https://aka.doubaocdn.com/s/OoTlEumFjB"
+          echo "fc9ec80706a44e1c9b6bbb276a8b50c5  $APK" | md5sum -c -
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$SRC" "https://aka.doubaocdn.com/s/7Q9hyJ32Sw"
+          echo "c6ee8afeb4351c6689eedb0f55e0ca3e  $SRC" | md5sum -c -
+          unzip -o "$SRC" -d .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git ls-remote --exit-code --tags origin refs/tags/v0.3.0.35 >/dev/null 2>&1; then
+            git tag v0.3.0.35
+            timeout 60 git push origin v0.3.0.35
+          fi
+          if gh release view v0.3.0.35 >/dev/null 2>&1; then
+            gh release upload v0.3.0.35 "$APK" --clobber
+          else
+            gh release create v0.3.0.35 "$APK" --title "DexCar 0.3.0.35" --notes "DexCar 0.3.0.35: self-heal stale system state after abnormal disconnect. If the previous process was force-stopped/crashed before cleanup, startup now idempotently restores platform_compat overrides (including legacy 265451093 entries), global settings, lock-screen brightness/timeout and releases the shell FULL_WAKE_LOCK when Shizuku is ready and no session is active. Map-preview MapCompat overrides are persisted before enabling and rolled back on next start. Prevents leftover orientation/freeform overrides from breaking phone home-screen gestures/layout and battery life after disconnecting."
+          fi
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.35 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+      - name: Remove one-time workflow
+        run: |
+          set -e
+          git rm .github/workflows/publish-035.yml || true
+          git commit -m "Remove one-time DexCar 0.3.0.35 publish workflow [skip ci]" || true
+          timeout 60 git push origin HEAD:main
