@@ -1,0 +1,54 @@
+name: publish-037
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/publish-037.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish release and sync source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK=/tmp/DexCar-0.3.0.37.apk
+          SRC=/tmp/dexcar-037-src.zip
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$APK" "https://aka.doubaocdn.com/s/sabE2ouGUs"
+          echo "2e84cd79d286185432a2e85da5ad6070  $APK" | md5sum -c -
+          curl -4 -fL --connect-timeout 15 --max-time 300 --retry 5 --retry-all-errors --retry-delay 3 -o "$SRC" "https://aka.doubaocdn.com/s/KSum8qqw2h"
+          echo "000981342fb35f236b5cf33a0cb2b6c2  $SRC" | md5sum -c -
+          unzip -o "$SRC" -d .
+          rm -f app/src/main/java/io/github/q1029436821/dexcar/carui/DexLockStatusBar.kt app/src/main/java/io/github/q1029436821/dexcar/carui/DexLockStatusBarPolicy.kt app/src/test/java/io/github/q1029436821/dexcar/carui/DexLockStatusBarPolicyTest.kt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync DexCar 0.3.0.37 source [skip ci]"
+            timeout 60 git push origin HEAD:main
+          fi
+          if ! git ls-remote --exit-code --tags origin refs/tags/v0.3.0.37 >/dev/null 2>&1; then
+            git tag v0.3.0.37
+            timeout 60 git push origin v0.3.0.37
+          fi
+          if gh release view v0.3.0.37 >/dev/null 2>&1; then
+            gh release upload v0.3.0.37 "$APK" --clobber
+          else
+            gh release create v0.3.0.37 "$APK" --title "DexCar 0.3.0.37" --notes "DexCar 0.3.0.37: (1) removed the lock-screen top status bar entirely; (2) made the bottom lock taskbar independent and persistent while phone is locked/screen-off (keeps three nav keys + running app icons clickable, 12s low-frequency refresh); (3) fixed multi-task/Recents panel being hidden behind fullscreen apps like Baidu Maps or music by moving its task to front and verifying the top task; (4) added charging & battery-temperature aware thermal guard (24fps/0.60 at 38.5C charging, stepping to 20/0.48, 18/0.36 and 15/0.25 at 40/42/44C, floor 1.5Mbps, non-destructive) and reduced idle shell polling (desktop check 1.5s->4s) to cut heat, overheating and charging current throttling."
+          fi
+      - name: Remove one-time workflow
+        run: |
+          set -e
+          git rm .github/workflows/publish-037.yml || true
+          git commit -m "Remove one-time DexCar 0.3.0.37 publish workflow [skip ci]" || true
+          timeout 60 git push origin HEAD:main
