@@ -18,9 +18,9 @@ jobs:
       - name: Download and verify artifacts
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -o /tmp/DexCar-0.3.0.38.apk "https://aka.doubaocdn.com/s/Uxis2hEtWl"
+          curl -4 -fL --connect-timeout 20 --max-time 240 --retry 3 --retry-delay 2 -o /tmp/DexCar-0.3.0.38.apk "https://aka.doubaocdn.com/s/Uxis2hEtWl"
           echo "ed5067f78183e8f7bb67323163171382  /tmp/DexCar-0.3.0.38.apk" | md5sum -c -
-          curl -fL --retry 3 -o /tmp/dexcar-038-src.zip "https://aka.doubaocdn.com/s/ON7SP54t4C"
+          curl -4 -fL --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 2 -o /tmp/dexcar-038-src.zip "https://aka.doubaocdn.com/s/ON7SP54t4C"
           echo "e6b650a9fb20feb036af3ebf62c7e1a9  /tmp/dexcar-038-src.zip" | md5sum -c -
           unzip -o /tmp/dexcar-038-src.zip -d .
           chmod +x gradlew || true
@@ -51,4 +51,4 @@ jobs:
           git rm .github/workflows/publish-038.yml
           git commit -m "ci: remove one-shot publish workflow [skip ci]"
           git push origin HEAD:main
-# trigger
+# ipv4
