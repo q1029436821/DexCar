@@ -242,6 +242,9 @@ object CarUiCaster {
         var wakeGraceUntil = 0L
         var lastWakeLogAt = 0L
         var nextBrightnessRestoreAt = 0L
+        var unlockedSinceUptime = 0L
+        var hiddenReapplyUntil = 0L
+        var nextHiddenReapplyAt = 0L
         var fpsCapWarnedTarget = -1
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
@@ -400,12 +403,29 @@ object CarUiCaster {
                 }
                 // 连接/正常使用时不再长期压最低亮度：只有锁屏保活把框架拉回 interactive 前才临时隐藏屏幕；
                 // 一旦真正解锁并开始使用手机，立即恢复用户原来的亮度/自动亮度/息屏时间。
+                // WAKEUP 后 keyguard 状态可能短暂滞后，只有 USER_PRESENT 或稳定解锁超过 800ms
+                // 才允许恢复亮度，避免刚锁屏/刚唤醒就把锁屏点亮。
+                val restoreNow = SystemClock.uptimeMillis()
+                val rawUnlocked = interactive == true && !keyguardShowing && keyguard?.isDeviceLocked != true
+                if (rawUnlocked) {
+                    if (unlockedSinceUptime == 0L) unlockedSinceUptime = restoreNow
+                } else {
+                    unlockedSinceUptime = 0L
+                }
+                val userPresentEvent = event?.first == Intent.ACTION_USER_PRESENT
+                val settledUnlocked = rawUnlocked && (userPresentEvent ||
+                    (restoreNow >= wakeGraceUntil && unlockedSinceUptime != 0L &&
+                        restoreNow - unlockedSinceUptime >= 800L))
                 if (DexScreenPolicy.shouldRestoreForUse(
                         interactive, keyguardShowing, keyguard?.isDeviceLocked, DexScreen.isHidden,
-                    ) && SystemClock.uptimeMillis() >= nextBrightnessRestoreAt) {
+                        settled = settledUnlocked,
+                    ) && restoreNow >= nextBrightnessRestoreAt) {
                     val restored = DexScreen.showForUnlocked()
                     nextBrightnessRestoreAt = SystemClock.uptimeMillis() + if (restored) 0L else 1_500L
                     if (restored) {
+                        unlockedSinceUptime = 0L
+                        hiddenReapplyUntil = 0L
+                        nextHiddenReapplyAt = 0L
                         log("event=lock_brightness_restore mode=unlocked")
                     }
                 }
@@ -436,6 +456,15 @@ object CarUiCaster {
                         wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
                         val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
                         lockKeepAlive.noteWake(now, cycle, screenOffEvent)
+                        if (DexScreen.isHidden) {
+                            // One UI 会在 WAKEUP 时把亮度恢复成点亮前的值，唤醒后立即并短时间重复压回 0。
+                            DexScreen.reapplyHidden()
+                            hiddenReapplyUntil = SystemClock.uptimeMillis() + 2_000L
+                            nextHiddenReapplyAt = SystemClock.uptimeMillis() + 250L
+                        } else {
+                            hiddenReapplyUntil = 0L
+                            nextHiddenReapplyAt = 0L
+                        }
                         if (wake?.code == 0 || now - lastWakeLogAt >= 5_000L) {
                             lastWakeLogAt = now
                             val reason = when {
@@ -448,6 +477,15 @@ object CarUiCaster {
                                 "secure=${keyguard?.isKeyguardSecure} hidden=${DexScreen.isHidden} " +
                                 "exit=${wake?.code} err=${wake?.err?.take(80)}")
                         }
+                    }
+                }
+                // WAKEUP 后把隐藏设置重新压一遍，覆盖系统唤醒时恢复的旧亮度；只持续 2 秒，避免持续拉起 shell。
+                val reapplyNow = SystemClock.uptimeMillis()
+                if (DexScreen.isHidden && reapplyNow >= nextHiddenReapplyAt && reapplyNow <= hiddenReapplyUntil) {
+                    val ok = DexScreen.reapplyHidden()
+                    nextHiddenReapplyAt = reapplyNow + 450L
+                    if (!ok) {
+                        log("event=lock_brightness_reapply ok=false hidden=${DexScreen.isHidden}")
                     }
                 }
                 // 锁屏态下 DeX 虚拟屏的 ALWAYS_UNLOCKED 标志保证它不被 Keyguard 覆盖；

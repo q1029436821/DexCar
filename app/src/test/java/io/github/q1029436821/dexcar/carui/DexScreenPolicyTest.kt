@@ -32,6 +32,14 @@ class DexScreenPolicyTest {
         )
     }
 
+    @Test fun settledUnlockRequirementBlocksWakeTransient() {
+        // WAKEUP 与 keyguard 状态更新之间存在短暂窗口；未稳定前不能恢复亮度。
+        assertFalse(DexScreenPolicy.shouldRestoreForUse(
+            interactive = true, keyguardShowing = false, deviceLocked = false, hidden = true,
+            settled = false,
+        ))
+    }
+
     @Test fun restoreOnlyWhenInteractiveAndReallyUnlocked() {
         assertTrue(DexScreenPolicy.shouldRestoreForUse(
             interactive = true, keyguardShowing = false, deviceLocked = false, hidden = true,

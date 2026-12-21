@@ -122,6 +122,22 @@ internal object DexScreen {
     }
 
     /**
+     * 锁屏隐藏状态下、WAKEUP 唤醒完成后再次压回 0 亮度。
+     * 某些 One UI 版本在熄屏期间写入的亮度不会立即生效，或会在 WAKEUP 时恢复点亮前的亮度，
+     * 因此唤醒后短时间重发一次隐藏设置，确保锁屏界面确实黑屏而不是长亮。
+     */
+    suspend fun reapplyHidden(): Boolean = lock.withLock {
+        if (!hidden) return@withLock true
+        if (!ShizukuTools.isReady) return@withLock false
+        val r = runCatching { ShizukuTools.exec(HIDE_COMMAND, 4_000) }.getOrNull()
+        val ok = r != null && r.code == 0
+        if (!ok) {
+            DexCarRepo.log("$TAG: 锁屏隐藏复写失败 exit=${r?.code} err=${r?.err?.take(60)}")
+        }
+        ok
+    }
+
+    /**
      * 解锁/需要使用手机时恢复用户原来的亮度、自动亮度与息屏时间。
      * 返回 false 表示仍有记录未还原，调用方可稍后重试。
      */
@@ -174,11 +190,16 @@ internal object DexScreenPolicy {
         if (screenOffEvent && hidden && keyguardShowing) BeforeWake.SHOW_FOR_UNLOCK
         else BeforeWake.HIDE_FOR_LOCK
 
-    /** 屏幕亮着且已真正解锁（不在锁屏、不是 device-locked）时，应恢复用户亮度。 */
+    /**
+     * 屏幕亮着且已真正解锁（不在锁屏、不是 device-locked）时，应恢复用户亮度。
+     * [settled] 要求解锁状态已经稳定（USER_PRESENT 或持续超过宽限期），
+     * 避免 WAKEUP 后 keyguard 尚未标记完成的一瞬间把隐藏中锁屏误判为已解锁。
+     */
     fun shouldRestoreForUse(
         interactive: Boolean?,
         keyguardShowing: Boolean,
         deviceLocked: Boolean?,
         hidden: Boolean,
-    ): Boolean = hidden && interactive == true && !keyguardShowing && deviceLocked != true
+        settled: Boolean = true,
+    ): Boolean = hidden && settled && interactive == true && !keyguardShowing && deviceLocked != true
 }
