@@ -1,0 +1,43 @@
+name: publish-030
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/publish-030.yml
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync source
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/src.zip "https://aka.doubaocdn.com/s/QurKp13K7c"
+          echo "11b3f6257146bd34fdb0041ad0d2c295  /tmp/src.zip" | md5sum -c -
+          unzip -o /tmp/src.zip -d .
+          rm -f .github/workflows/publish-030.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sync DexCar 0.3.0.30 source [skip ci]"
+          git push origin HEAD:main
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/DexCar-0.3.0.30.apk "https://aka.doubaocdn.com/s/NtESYlYubC"
+          echo "99c6e615f2d01eb77f53aa738739c3ee  /tmp/DexCar-0.3.0.30.apk" | md5sum -c -
+          cat > /tmp/notes.md <<'EOF'
+          ## DexCar 0.3.0.30
+
+          - 连接与正常使用期间不再长期压最低亮度/自动亮度/息屏超时，手机保持用户原设置。
+          - 仅在锁屏保活期间临时隐藏屏幕（0 亮度 + 最大超时），真正解锁后立即恢复原亮度。
+          - 隐藏锁屏下再次按电源键会先恢复原亮度再唤醒，正常显示锁屏界面方便指纹/PIN 解锁。
+          - 锁屏超时后自动重新进入隐藏保活；退出投屏同样恢复亮度设置。
+          EOF
+          gh release create v0.3.0.30 /tmp/DexCar-0.3.0.30.apk --title "DexCar 0.3.0.30" --notes-file /tmp/notes.md
