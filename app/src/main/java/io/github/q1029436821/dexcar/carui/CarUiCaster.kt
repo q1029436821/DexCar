@@ -458,11 +458,14 @@ object CarUiCaster {
                 // 仅锁屏隐藏期间把亮度压到 0，先隐藏再 WAKEUP，避免锁屏以正常亮度闪亮。
                 val screenOffEvent = event?.first == Intent.ACTION_SCREEN_OFF
                 val homeDisplayAwakeForWake = id <= 0 || homeDisplayState == Display.STATE_ON
+                val wakeGraceNow = SystemClock.uptimeMillis() < wakeGraceUntil
                 if (ShizukuTools.isReady &&
                     lockKeepAlive.shouldWake(now, MapController.screenCycle, screenOffEvent, running, mainAlive,
                         interactive, homeDisplayAwakeForWake)) {
                     val cycle = MapController.screenCycle
-                    val prepare = DexScreenPolicy.beforeWake(screenOffEvent, DexScreen.isHidden, keyguardShowing)
+                    val prepare = DexScreenPolicy.beforeWake(
+                        screenOffEvent, DexScreen.isHidden, keyguardShowing, interactive, wakeGraceNow,
+                    )
                     val ready = when (prepare) {
                         DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK -> DexScreen.hideForLock()
                         DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> DexScreen.showForUnlocked()
@@ -831,6 +834,9 @@ object CarUiCaster {
                                     tcpState = pipeline.tcpState ?: -1,
                                     currentBitrate = streamBitrate,
                                     measuredSentBps = (c.lastMeasuredKbps * 1_000.0).toLong(),
+                                    rttUs = pipeline.tcpRttUs,
+                                    deliveryBytesPerSec = pipeline.tcpDeliveryBytesPerSec,
+                                    queuedBytes = pipeline.tcpQueuedBytes,
                                 )
                             } else null
                             if (target != null && target < streamBitrate) {
@@ -839,9 +845,12 @@ object CarUiCaster {
                                 if (ok) {
                                     streamBitrate = target
                                     log("CARUI-ABR: bitrate=${previous / 1000}->${target / 1000}kbps " +
+                                        "trigger=${abrPolicy.lastTrigger} " +
                                         "delivery=${abrPolicy.lastDeliveryBps / 1000}kbps " +
                                         "sent=${c.lastMeasuredKbps.toInt()}kbps " +
                                         "ratio=${"%.2f".format(abrPolicy.lastRatio)} " +
+                                        "rttMs=${pipeline.tcpRttUs?.div(1000) ?: "na"} " +
+                                        "outqKB=${pipeline.tcpQueuedBytes?.div(1024) ?: "na"} " +
                                         "sampleAgeMs=${pipeline.tcpSampleAgeMs}")
                                 } else {
                                     abrPolicy.markUnsupported()

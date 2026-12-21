@@ -256,9 +256,23 @@ internal object DexScreenPolicy {
      *   先恢复原亮度再唤醒，避免黑屏上无法输入 PIN。
      * - 其余情况（首次按电源键锁屏、自动息屏）：先隐藏再唤醒。
      */
-    fun beforeWake(screenOffEvent: Boolean, hidden: Boolean, keyguardShowing: Boolean): BeforeWake =
-        if (screenOffEvent && hidden && keyguardShowing) BeforeWake.SHOW_FOR_UNLOCK
+    fun beforeWake(
+        screenOffEvent: Boolean,
+        hidden: Boolean,
+        keyguardShowing: Boolean,
+        interactive: Boolean? = null,
+        withinGrace: Boolean = false,
+    ): BeforeWake {
+        // 自己刚把屏幕 WAKEUP 后的唤醒宽限期内，排队到达的 SCREEN_OFF / 非 interactive
+        // 事件属于上一次熄屏的滞后广播，不能当成“用户再次按电源键解锁”，否则会把
+        // 刚隐藏的黑屏重新点亮并释放 FULL_WAKE_LOCK。
+        if (withinGrace || !hidden || !keyguardShowing) return BeforeWake.HIDE_FOR_LOCK
+        // 系统已经 interactive（例如 WAKEUP 已生效后才收到旧 SCREEN_OFF 广播）时同样
+        // 不是新的解锁请求；保持隐藏，等待真正的熄屏/解锁状态。
+        if (interactive == true) return BeforeWake.HIDE_FOR_LOCK
+        return if (screenOffEvent || interactive == false) BeforeWake.SHOW_FOR_UNLOCK
         else BeforeWake.HIDE_FOR_LOCK
+    }
 
     /**
      * 屏幕亮着且已真正解锁（不在锁屏、不是 device-locked）时，应恢复用户亮度。

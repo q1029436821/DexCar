@@ -34,6 +34,18 @@ class PipelineDiagnosticsTest {
         }
     }
 
+    @Test fun tcp_rtt_and_kernel_delivery_rate_are_parsed_for_congestion_abr() {
+        val p = PipelineDiagnostics.parse(
+            """{"generation":1,"video_tcp":{"acked_bytes":565920198,"outq_bytes":54924,"total_retrans":238,"age_ms":526,"state":1,"rtt_us":184306,"unacked_segments":40,"delivery_bytes_per_sec":627606}}"""
+        )!!
+        assertEquals(184_306L, p.tcpRttUs)
+        assertEquals(627_606L, p.tcpDeliveryBytesPerSec)
+        assertEquals(54_924L, p.tcpQueuedBytes)
+        val missing = PipelineDiagnostics.parse("""{"generation":1,"video_tcp":{}}""")!!
+        assertNull(missing.tcpRttUs)
+        assertNull(missing.tcpDeliveryBytesPerSec)
+    }
+
     @Test fun declared_screen_and_written_video_are_independent() {
         val pending = PipelineDiagnostics.parse("""{"generation":1,"display_size":[2400,1080]}""")!!
         assertEquals("2400×1080", pending.displaySize)

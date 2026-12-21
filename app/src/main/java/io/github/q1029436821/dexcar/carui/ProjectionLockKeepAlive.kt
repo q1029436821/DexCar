@@ -25,8 +25,11 @@ internal class ProjectionLockKeepAlive(
         displayAwake: Boolean,
     ): Boolean {
         if (!running || !mainAlive) return false
-        if (screenOffEvent && screenCycle != lastScreenCycle) return true
+        // 已经亮屏且虚拟屏醒着：即使又收到一条 SCREEN_OFF 广播（常见于我们自己
+        // WAKEUP 后滞后到达的旧广播），也不能再次发送 WAKEUP；否则会打断刚隐藏的
+        // 锁屏并造成每轮自动息屏都“黑屏→亮屏→再息屏”的循环。
         if (interactive == true && displayAwake) return false
+        if (screenOffEvent && screenCycle != lastScreenCycle) return true
         return lastWakeAt == Long.MIN_VALUE || now - lastWakeAt >= retryIntervalMs
     }
 

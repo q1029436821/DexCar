@@ -97,6 +97,69 @@ class VideoBitrateAdaptationPolicyTest {
     }
 
     @Test
+    fun `high tcp rtt drops bitrate even when ack delivery ratio looks healthy`() {
+        val policy = newPolicy()
+        // 前两次采样 RTT 只有 16ms，不动作
+        assertNull(policy.onSample(1_000, 500_000, 200, 100, 1, 6_000_000, 5_000_000,
+            rttUs = 16_000, deliveryBytesPerSec = 700_000, queuedBytes = 54_000))
+        // 20:53 日志同款：RTT 184ms，ACK 仍以 ~5Mbps 缓慢前进
+        assertNull(policy.onSample(2_000, 1_100_000, 200, 130, 1, 6_000_000, 5_000_000,
+            rttUs = 184_000, deliveryBytesPerSec = 627_000, queuedBytes = 54_000))
+        val target = policy.onSample(3_000, 1_700_000, 200, 160, 1, 6_000_000, 5_000_000,
+            rttUs = 184_000, deliveryBytesPerSec = 627_000, queuedBytes = 54_000)
+        assertNotNull(target)
+        // min(6M*0.65=3.9M, 627000*8*0.55=2.7588M)
+        assertEquals(2_758_800, target)
+        assertEquals("tcp_congestion", policy.lastTrigger)
+        assertEquals(5_016_000L, policy.lastDeliveryBps)
+    }
+
+    @Test
+    fun `sustained congestion steps down again after short cooldown until floor`() {
+        val policy = newPolicy()
+        assertNull(policy.onSample(1_000, 0, 200, 100, 1, 6_000_000, 5_000_000,
+            rttUs = 180_000, queuedBytes = 54_000))
+        val first = policy.onSample(2_000, 500_000, 200, 130, 1, 6_000_000, 5_000_000,
+            rttUs = 180_000, queuedBytes = 54_000)
+        assertNotNull(first)
+        assertEquals(3_900_000, first) // 无 delivery 时用 current*0.65
+        // 2.5s 冷却未到：不连续下调
+        assertNull(policy.onSample(3_000, 1_000_000, 200, 160, 1, first!!, 4_000_000,
+            rttUs = 200_000, queuedBytes = 80_000))
+        // 冷却 2.5s 结束且再次连续拥塞 → 继续按 0.65 下调到 2.535M
+        val second = policy.onSample(4_500, 1_500_000, 200, 190, 1, first, 4_000_000,
+            rttUs = 220_000, queuedBytes = 120_000)
+        assertNotNull(second)
+        assertTrue(second!! in 2_500_000..2_600_000)
+        // 再持续拥塞并满足冷却后降到配置下限 2M，不会无限下调
+        assertNull(policy.onSample(5_500, 2_000_000, 200, 220, 1, second, 3_500_000,
+            rttUs = 260_000, queuedBytes = 200_000))
+        val third = policy.onSample(7_000, 2_500_000, 200, 250, 1, second, 3_500_000,
+            rttUs = 260_000, queuedBytes = 200_000)
+        assertNotNull(third)
+        assertTrue(third!! in 2_000_000..2_050_000)
+        assertNull(policy.onSample(8_000, 3_000_000, 200, 280, 1, third, 3_000_000,
+            rttUs = 260_000, queuedBytes = 200_000))
+    }
+
+    @Test
+    fun `single rtt spike or stale congestion sample does not trigger fast stepdown`() {
+        val policy = newPolicy()
+        assertNull(policy.onSample(1_000, 0, 200, 100, 1, 6_000_000, 5_000_000,
+            rttUs = 300_000, deliveryBytesPerSec = 600_000))
+        // 下一次 RTT 恢复，连续计数清零
+        assertNull(policy.onSample(2_000, 500_000, 200, 130, 1, 6_000_000, 5_000_000,
+            rttUs = 30_000, deliveryBytesPerSec = 600_000))
+        assertNull(policy.onSample(3_000, 1_000_000, 200, 160, 1, 6_000_000, 5_000_000,
+            rttUs = 300_000, deliveryBytesPerSec = 600_000))
+        // 采样过期时不接受拥塞判断
+        assertNull(policy.onSample(4_000, 1_500_000, 2_500, 190, 1, 6_000_000, 5_000_000,
+            rttUs = 300_000, deliveryBytesPerSec = 600_000))
+        assertNull(policy.onSample(5_000, 2_000_000, 200, 220, 1, 6_000_000, 5_000_000,
+            rttUs = 300_000, deliveryBytesPerSec = 600_000))
+    }
+
+    @Test
     fun `never drops below configured floor`() {
         val policy = newPolicy()
         assertNull(policy.onSample(0, 0, 200, 0, 1, 2_200_000, 2_100_000))

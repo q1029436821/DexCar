@@ -36,7 +36,14 @@ class ProjectionLockKeepAliveTest {
         val keepAlive = ProjectionLockKeepAlive(retryIntervalMs = 10_000L)
         keepAlive.noteWake(100, 1, true)
         // 用户又按了一次电源键：新的熄屏周期不能被上一周期的节流挡住。
-        assertTrue(keepAlive.shouldWake(200, 2, true, true, true, true, true))
+        assertTrue(keepAlive.shouldWake(200, 2, true, true, true, false, true))
+    }
+
+    @Test fun staleScreenOffEventAfterSelfWakeIsIgnoredWhileInteractive() {
+        val keepAlive = ProjectionLockKeepAlive(retryIntervalMs = 10_000L)
+        keepAlive.noteWake(100, 1, true)
+        // 自己 WAKEUP 生效后，滞后到达的 SCREEN_OFF 广播带新周期但屏幕已亮：不能再发 WAKEUP。
+        assertFalse(keepAlive.shouldWake(150, 2, true, true, true, true, true))
     }
 
     @Test fun neverWakesWhenStoppedOrShizukuIsDown() {
