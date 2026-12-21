@@ -74,10 +74,15 @@ internal object GoogleNavigation {
         }
     }
 
-    fun snapshot(): NavigationCue? {
-        val observation = store.clusterRoute(SystemClock.elapsedRealtime())
-        return observation.cue?.copy(routeGeneration = observation.routeGeneration)
+    fun snapshot(): NavigationCue? = timedSnapshot()?.cue
+
+    fun timedSnapshot(now: Long = SystemClock.elapsedRealtime()): TimedNavigationCue? {
+        if (!DexCarRepo.googleHudNavigationAllowed) return null
+        val observation = store.clusterRoute(now)
+        val cue = observation.cue?.copy(routeGeneration = observation.routeGeneration) ?: return null
+        return store.timedSnapshot(now)?.copy(cue = cue)
     }
+
     fun listenerDisconnected() { HudSourceWrites.publish { store.disconnectListener() } }
     fun clear() { HudSourceWrites.publish { store.clear() } }
 }

@@ -1146,12 +1146,24 @@ object DexCarRepo {
         selfNavigationProvider == io.github.q1029436821.dexcar.carui.MapProvider.AMAP
     private val selfGoogleOutputsAvailable: Boolean get() =
         selfNavigationProvider == io.github.q1029436821.dexcar.carui.MapProvider.GOOGLE
-    internal val hudNavigationAllowed: Boolean get() = hudSessionEnabled && hasCurrentSession &&
-        sessionCarSource == SettingsStore.carSource &&
-        (sessionCarLifeMode || selfAmapOutputsAvailable || selfGoogleOutputsAvailable)
-    internal val googleHudNavigationAllowed: Boolean get() =
-        hudSessionEnabled && hasCurrentSession && sessionCarSource == SettingsStore.carSource &&
-            !sessionCarLifeMode && selfGoogleOutputsAvailable
+    private val selfBaiduOutputsAvailable: Boolean get() =
+        selfNavigationProvider == io.github.q1029436821.dexcar.carui.MapProvider.BAIDU
+    private val hudSessionAllowed: Boolean get() = hudSessionEnabled && hasCurrentSession &&
+        sessionCarSource == SettingsStore.carSource
+    /**
+     * 完整 DeX 模式：用户在车机上直接操作三星桌面，随时可能切换高德/百度/Google 地图。
+     * 不按手机侧默认地图门控 HUD，只要 CarPlay/iAP2 会话在运行就接收任一地图的导航提示。
+     */
+    internal val dexHudNavigationAllowed: Boolean get() = hudSessionAllowed &&
+        sessionCarSource == "dex" && !sessionCarLifeMode
+    internal val hudNavigationAllowed: Boolean get() = dexHudNavigationAllowed ||
+        (hudSessionAllowed && (sessionCarLifeMode || selfAmapOutputsAvailable || selfGoogleOutputsAvailable))
+    internal val googleHudNavigationAllowed: Boolean get() = dexHudNavigationAllowed ||
+        (hudSessionAllowed && !sessionCarLifeMode && selfGoogleOutputsAvailable)
+    internal val baiduHudNavigationAllowed: Boolean get() = dexHudNavigationAllowed ||
+        (hudSessionAllowed && !sessionCarLifeMode && selfBaiduOutputsAvailable)
+    internal val amapHudNotificationAllowed: Boolean get() = dexHudNavigationAllowed ||
+        (hudNavigationAllowed && !carWithHudNavigationAllowed && !googleHudNavigationAllowed)
     internal val carWithHudNavigationAllowed: Boolean get() = hudNavigationAllowed && sessionCarLifeMode
     internal val mapNavigationAllowed: Boolean get() = hasCurrentSession && !sessionCarLifeMode &&
         !SettingsStore.carLifeMode && selfAmapOutputsAvailable

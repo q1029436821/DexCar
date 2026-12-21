@@ -158,6 +158,7 @@ class MusicNotificationListener : NotificationListenerService() {
                 MusicBridge.onNotificationChanged(it.packageName)
             io.github.q1029436821.dexcar.navigation.AmapNavigation.posted(it)
             io.github.q1029436821.dexcar.navigation.GoogleNavigation.posted(this, it)
+            io.github.q1029436821.dexcar.navigation.BaiduNavigation.posted(it)
         }
     }
 
@@ -176,12 +177,14 @@ class MusicNotificationListener : NotificationListenerService() {
             MusicBridge.onNotificationChanged(it.packageName)
             io.github.q1029436821.dexcar.navigation.AmapNavigation.removed(it)
             io.github.q1029436821.dexcar.navigation.GoogleNavigation.removed(it)
+            io.github.q1029436821.dexcar.navigation.BaiduNavigation.removed(it)
         }
     }
 
     private fun replayNavigation() {
         runCatching { activeNotifications?.let(io.github.q1029436821.dexcar.navigation.AmapNavigation::activeSnapshot) }
         runCatching { activeNotifications?.let { io.github.q1029436821.dexcar.navigation.GoogleNavigation.activeSnapshot(this, it) } }
+        runCatching { activeNotifications?.let(io.github.q1029436821.dexcar.navigation.BaiduNavigation::activeSnapshot) }
         refreshDialerCall()
         refreshWechatCall()
     }
@@ -239,6 +242,7 @@ class MusicNotificationListener : NotificationListenerService() {
         publishDialerCall(null)
         io.github.q1029436821.dexcar.navigation.AmapNavigation.listenerDisconnected()
         io.github.q1029436821.dexcar.navigation.GoogleNavigation.listenerDisconnected()
+        io.github.q1029436821.dexcar.navigation.BaiduNavigation.listenerDisconnected()
     }
 
     companion object {

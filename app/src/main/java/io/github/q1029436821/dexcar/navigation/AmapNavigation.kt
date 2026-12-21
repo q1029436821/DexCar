@@ -24,8 +24,7 @@ internal object AmapNavigation {
 
     private fun update(notification: StatusBarNotification, generation: Long, fromActiveSnapshot: Boolean) {
         if (notification.packageName != "com.autonavi.minimap") return
-        if (!DexCarRepo.hudNavigationAllowed || DexCarRepo.carWithHudNavigationAllowed ||
-            DexCarRepo.googleHudNavigationAllowed) { clear(); return }
+        if (!DexCarRepo.amapHudNotificationAllowed) { clear(); return }
         val n = notification.notification
         if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
         val scope = n.group?.takeIf { it.isNotBlank() && n.category == Notification.CATEGORY_NAVIGATION }

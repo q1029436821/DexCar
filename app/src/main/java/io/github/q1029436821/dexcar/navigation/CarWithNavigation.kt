@@ -109,6 +109,17 @@ internal object NavigationSources {
         if (!DexCarRepo.hudNavigationAllowed) return null
         val simulation = if (io.github.q1029436821.dexcar.BuildConfig.DEBUG) preview.get() else null
         val live = when {
+            DexCarRepo.dexHudNavigationAllowed -> {
+                // 完整 DeX 桌面可随时切换地图：高德/百度/Google 的通知源各自带时间戳，取最新一条；
+                // 没有通知提示时再回退到高德车联 Link 的结构化路线数据。
+                val now = SystemClock.elapsedRealtime()
+                val latest = listOfNotNull(
+                    AmapNavigation.timedSnapshot(now),
+                    BaiduNavigation.timedSnapshot(now),
+                    GoogleNavigation.timedSnapshot(now),
+                ).maxByOrNull { it.updatedAt }
+                latest?.cue ?: AmapLinkNavigation.hudSnapshot(now, AmapNavigation.clusterRoute(now))
+            }
             DexCarRepo.carWithHudNavigationAllowed -> CarWithNavigation.snapshot(forHud = true)
             DexCarRepo.googleHudNavigationAllowed -> GoogleNavigation.snapshot()
             else -> {
@@ -128,9 +139,10 @@ internal object NavigationSources {
 
     fun ownedRouteGeneration(): Long? {
         if (!DexCarRepo.hudNavigationAllowed) return null
-        if (DexCarRepo.googleHudNavigationAllowed) return null
+        if (DexCarRepo.googleHudNavigationAllowed && !DexCarRepo.dexHudNavigationAllowed) return null
         val now = SystemClock.elapsedRealtime()
         if (DexCarRepo.carWithHudNavigationAllowed) return CarWithNavigation.ownedRouteGeneration()
+        // 通知型导航（高德/百度/Google 通知）没有 Link 路线代次，只继承高德车联 Link 的路线代次。
         return AmapLinkNavigation.ownedRouteGeneration(now, AmapNavigation.clusterRoute(now))
     }
 
@@ -138,6 +150,7 @@ internal object NavigationSources {
         if (io.github.q1029436821.dexcar.BuildConfig.DEBUG) HudSourceWrites.publish { preview.set(null) }
         AmapNavigation.clear()
         GoogleNavigation.clear()
+        BaiduNavigation.clear()
         AmapLinkNavigation.clear()
         CarWithNavigation.clear()
         AmapLinkProbe.stop()

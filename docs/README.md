@@ -17,6 +17,7 @@
 | [视频与触摸](VIDEO-STREAM-REVIEW.md) | 真实尺寸、资源及端点生命周期 |
 | [HUD、仪表与导航](NAVIGATION.md) | 导航源、路线报文和仪表地图 |
 | [音频](AUDIO.md) | 采集、路由、资源申请与无声证据 |
+| [CarPlay 原生车联分工](CARPLAY-NATIVE.md) | 完整 DeX 保留下的手机/车机职责、通道清单与边界 |
 | [方向盘与语音](INPUT-AND-VOICE.md) | HID、播放器派发与助手路由 |
 | [日志采集](CAPTURE.md) | ADB、蓝牙记录、时间范围及隐私 |
 | [iPhone HCI](IPHONE-HCI-CAPTURE.md) | 新车型第一次上车与二次上车的蓝牙抓取 |

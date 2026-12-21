@@ -58,6 +58,8 @@ object CarUiCaster {
     private const val DOWNGRADE_COOLDOWN_MS = 1_800L
     private const val FPS_VERIFY_DELAY_MS = 3_000L
     private const val WAKE_POWER_GRACE_MS = 3_000L
+    /** 首次等待车机主屏授权期间不降编码档，避免授权到达时多一次编码器重配置影响首帧。 */
+    private const val SCREEN_RELEASE_GRACE_MS = 8_000L
     private var width = 1920
     private var height = 720
     @Volatile var plan = io.github.q1029436821.dexcar.settings.VideoEncodingPlan.fit(2560, 744)
@@ -249,6 +251,8 @@ object CarUiCaster {
         var nextHiddenReapplyAt = 0L
         var lockTaskbarVisible = false
         var fpsCapWarnedTarget = -1
+        var resourceHiddenApplied = false
+        var screenGrantSeen = false
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
         val watchdog = CarUiFrameWatchdog()
@@ -362,6 +366,7 @@ object CarUiCaster {
                 "$lockState surfaceFrameAgeMs=${age ?: "unknown"}")
         }
         try {
+            val monitorStartedAt = SystemClock.elapsedRealtime()
             while (active()) {
                 recovery?.takeIf { it.isCompleted }?.let {
                     val result = it.await()
@@ -733,13 +738,27 @@ object CarUiCaster {
                         val effectiveThermal = if (appliedThermalTuning.level == appliedThermalLevel) {
                             appliedThermalTuning
                         } else StreamThermalPolicy.tuningFor(appliedThermalLevel)
-                        val activeCap = minOf(plan.fps, effectiveThermal.fpsCap ?: plan.fps,
+                        // 车机收回主屏资源时 Rust 已不写视频帧；编码器同步降档，避免不可见 DeX 持续满载。
+                        val screenOwned = CarReceiverUi.state.value.screenOwned
+                        if (screenOwned == true) screenGrantSeen = true
+                        val screenReleased = screenOwned == false && screenGrantSeen
+                        val screenNeverGranted = screenOwned == false && !screenGrantSeen &&
+                            now - monitorStartedAt >= SCREEN_RELEASE_GRACE_MS
+                        val screenHidden = screenReleased || screenNeverGranted
+                        if (screenHidden != resourceHiddenApplied) {
+                            resourceHiddenApplied = screenHidden
+                            log("CARUI-RESOURCE: screenOwned=${screenOwned != false} screenHidden=$screenHidden " +
+                                "encoderCap=${if (screenHidden) CarPlayVideoPolicy.SCREEN_RELEASED_FPS else plan.fps}")
+                        }
+                        val baseCap = minOf(plan.fps, effectiveThermal.fpsCap ?: plan.fps,
                             if (fpsAppliedLowPower) LOW_POWER_STREAM_FPS else plan.fps).coerceIn(1, 120)
+                        val activeCap = CarPlayVideoPolicy.encoderFpsCap(baseCap, screenOwned)
                         val previousCap = policy.maxFps
                         if (activeCap != previousCap) {
                             policy.updateMaxFps(SystemClock.uptimeMillis(), activeCap)
                             log("CARUI-FPS: active_cap=$activeCap previous=$previousCap thermal=$thermalStatus " +
-                                "profile=${effectiveThermal.label} lowPower=${fpsAppliedLowPower} plan=${plan.fps}")
+                                "profile=${effectiveThermal.label} lowPower=${fpsAppliedLowPower} plan=${plan.fps} " +
+                                "screenHidden=$screenHidden")
                         }
                         if (activeCap <= 30 && !fpsIdleDisabled) {
                             fpsIdleDisabled = true
