@@ -19,7 +19,27 @@ data class ThermalStreamTuning(
     fun applyFps(fps: Int): Int = fpsCap?.let { minOf(fps, it) } ?: fps
 }
 
+/**
+ * 充电/电池温度上下文。硬件 thermal status 往往要等 SoC 已经明显发热才升档，
+ * 而“边充边投屏”在 38~40°C 就会开始限制充电电流；提前降载比等硬件 critical 更有效。
+ */
+data class ThermalGuardContext(
+    val charging: Boolean = false,
+    val batteryTempC: Float? = null,
+)
+
 object StreamThermalPolicy {
+    /** 边充边用时电池温度达到该值即进入温控保护档（24fps / 0.60 码率）。 */
+    const val WARM_CHARGE_TEMP_C = 38.5f
+    const val GUARD_MODERATE_TEMP_C = 40.0f
+    const val GUARD_SEVERE_TEMP_C = 42.0f
+    const val GUARD_CRITICAL_TEMP_C = 44.0f
+
+    /** 充电温控档：比硬件 thermal 档更积极，优先保住充电电流、导航与音乐不中断。 */
+    private val GUARD_WARM = ThermalStreamTuning(1, 24, 0.60, "thermal_guard_warm")
+    private val GUARD_MODERATE = ThermalStreamTuning(3, 20, 0.48, "thermal_guard_moderate")
+    private val GUARD_SEVERE = ThermalStreamTuning(4, 18, 0.36, "thermal_guard_severe")
+    private val GUARD_CRITICAL = ThermalStreamTuning(5, 15, 0.25, "thermal_guard_critical")
     /** DeX 活跃态上限：车机、编码器、虚拟屏与 Rust 引擎统一按同一目标配置。 */
     const val DEX_ACTIVE_MAX_FPS = 30
     /** 低功耗模式的活跃上限；必须严格低于普通 DeX 上限才有意义。 */
@@ -31,6 +51,27 @@ object StreamThermalPolicy {
         status == 3 -> ThermalStreamTuning(3, 24, 0.65, "severe")
         status == 2 -> ThermalStreamTuning(2, 30, 0.75, "moderate")
         else -> NORMAL
+    }
+
+    /**
+     * 结合硬件 thermal status、充电状态与电池温度的最终流控档位。
+     *
+     * - 未充电且电池不烫：与 [tuningFor] 完全一致，保持原有行为；
+     * - 充电中且温度 ≥ [WARM_CHARGE_TEMP_C]（或硬件已报 LIGHT 及以上）：提前降到 24fps/0.60；
+     * - 温度继续升高或硬件档位升级时逐级降到 20fps/0.48、18fps/0.36、15fps/0.25，
+     *   大幅减少编码器与 Wi-Fi 上行发热，让手机在充电时不再因过热停充。
+     */
+    fun tuningFor(status: Int, guard: ThermalGuardContext): ThermalStreamTuning {
+        val temp = guard.batteryTempC
+        val warmCharge = (guard.charging && (status >= 1 || (temp != null && temp >= WARM_CHARGE_TEMP_C))) ||
+            (temp != null && temp >= GUARD_MODERATE_TEMP_C)
+        if (!warmCharge) return tuningFor(status)
+        return when {
+            status >= 4 || (temp != null && temp >= GUARD_CRITICAL_TEMP_C) -> GUARD_CRITICAL
+            status == 3 || (temp != null && temp >= GUARD_SEVERE_TEMP_C) -> GUARD_SEVERE
+            status == 2 || (temp != null && temp >= GUARD_MODERATE_TEMP_C) -> GUARD_MODERATE
+            else -> GUARD_WARM
+        }
     }
 
     /**
@@ -47,11 +88,12 @@ object StreamThermalPolicy {
         declaredMaxFps: Int?,
         lowPower: Boolean,
         thermalStatus: Int,
+        guard: ThermalGuardContext = ThermalGuardContext(),
     ): Int {
         val receiverFps = effectiveDexFps(requestedRefresh, declaredMaxFps)
         val base = receiverFps.coerceAtMost(DEX_ACTIVE_MAX_FPS)
         val low = if (lowPower) minOf(base, DEX_LOW_POWER_MAX_FPS) else base
-        return tuningFor(thermalStatus).applyFps(low).coerceIn(1, DEX_ACTIVE_MAX_FPS)
+        return tuningFor(thermalStatus, guard).applyFps(low).coerceIn(1, DEX_ACTIVE_MAX_FPS)
     }
 
     fun effectiveDexFps(requestedRefresh: Int, declaredMaxFps: Int?): Int {

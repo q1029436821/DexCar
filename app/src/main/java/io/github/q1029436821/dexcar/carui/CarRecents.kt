@@ -196,6 +196,11 @@ internal object CarRecentsPanel {
         return !isOpen(target)
     }
 
+    /** 顶层任务是否就是本应用的多任务面板（用于检查/提升面板到全屏应用前方）。 */
+    fun isRecentsTop(task: DexWindowControl.DeckTask?): Boolean =
+        task != null && task.packageName == "io.github.q1029436821.dexcar" &&
+            task.activity?.contains("CarRecentsActivity", ignoreCase = true) == true
+
     /** 纯解析辅助：从过滤后的 activity dump 里找本应用 CarRecentsActivity 的任务 id。 */
     internal fun findOwnRecentsTaskId(dump: String, target: Int): Int {
         var display = -1

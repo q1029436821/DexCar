@@ -44,4 +44,21 @@ class ThermalRecoveryPolicyTest {
         assertNull(policy.observe(1_000L, 0, 2))
         assertNull(policy.observe(10_000L, 2, 2))
     }
+
+    @Test
+    fun `guard charge level recovers to warm guard when still charging`() {
+        val policy = ThermalRecoveryPolicy(holdMs = 60_000L, cooldownMs = 180_000L)
+        // 已生效 guard severe(4)，当前仍是充电温控 warm(1) -> 持续 60s 后回到 1
+        assertNull(policy.observe(1_000L, appliedLevel = 4, currentStatus = 0, currentLevel = 1))
+        assertNull(policy.observe(30_000L, appliedLevel = 4, currentStatus = 0, currentLevel = 1))
+        assertEquals(1, policy.observe(61_000L, appliedLevel = 4, currentStatus = 0, currentLevel = 1))
+    }
+
+    @Test
+    fun `guard level above moderate never triggers recovery`() {
+        val policy = ThermalRecoveryPolicy(holdMs = 1_000L, cooldownMs = 1_000L)
+        // guard moderate(3) 不是可恢复的低档
+        assertNull(policy.observe(1_000L, appliedLevel = 5, currentStatus = 0, currentLevel = 3))
+        assertNull(policy.observe(120_000L, appliedLevel = 5, currentStatus = 0, currentLevel = 3))
+    }
 }

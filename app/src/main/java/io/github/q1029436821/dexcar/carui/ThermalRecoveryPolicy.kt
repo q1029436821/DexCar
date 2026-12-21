@@ -20,14 +20,19 @@ internal class ThermalRecoveryPolicy(
      * @param currentStatus 系统当前 thermal status
      * @return 允许下调后的目标 level；不满足条件返回 null
      */
-    fun observe(now: Long, appliedLevel: Int, currentStatus: Int): Int? {
+    fun observe(
+        now: Long,
+        appliedLevel: Int,
+        currentStatus: Int,
+        currentLevel: Int = StreamThermalPolicy.tuningFor(currentStatus).level,
+    ): Int? {
         if (appliedLevel <= 0) {
             coolSince = -1L
             return null
         }
-        val tuning = StreamThermalPolicy.tuningFor(currentStatus)
-        // 只有真正“凉下来”（<= MODERATE）才开始计时；热档回升则重新计时。
-        if (tuning.level >= appliedLevel || tuning.level > RECOVERY_MAX_LEVEL) {
+        // 运行期可以传入已结合充电/电池温度算出的当前档位（热档与充电温控共用一套滞回）。
+        // 只有真正“凉下来”（<= MODERATE 且低于已生效档位）才开始计时；热档回升则重新计时。
+        if (currentLevel >= appliedLevel || currentLevel > RECOVERY_MAX_LEVEL) {
             coolSince = -1L
             return null
         }
@@ -39,7 +44,7 @@ internal class ThermalRecoveryPolicy(
         if (now - lastReliefAt < cooldownMs) return null
         coolSince = -1L
         lastReliefAt = now
-        return tuning.level
+        return currentLevel
     }
 
     /** 记录一次由热恢复触发的恢复时间，用于冷却窗口。 */

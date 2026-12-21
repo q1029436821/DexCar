@@ -133,4 +133,20 @@ class CarRecentsTest {
             DexWindowControl.reorderStartCommand(9, "com.baidu.BaiduMap/.MapsActivity"),
         )
     }
+
+    @Test
+    fun `recents top detection distinguishes own panel from fullscreen app and home`() {
+        val dumpWithPanel = """
+            Display #137 (activities from top to bottom):
+              * Task{a2 #901 type=standard A=10437:io.github.q1029436821.dexcar U=0 visible=true mode=fullscreen}
+                topResumedActivity=ActivityRecord{2 u0 io.github.q1029436821.dexcar/io.github.q1029436821.dexcar.carui.CarRecentsActivity t901}
+              * Task{a1 #900 type=standard A=10395:com.baidu.BaiduMap U=0 visible=true mode=fullscreen}
+                topResumedActivity=ActivityRecord{1 u0 com.baidu.BaiduMap/com.baidu.baidumaps.MapsActivity t900}
+        """.trimIndent()
+        val panelTop = DexWindowControl.parseTopTaskFromActivities(dumpWithPanel, 137)
+        assertTrue(CarRecentsPanel.isRecentsTop(panelTop))
+        val mapTop = DexWindowControl.parseTopTaskFromActivities(dump, 137)
+        assertFalse(CarRecentsPanel.isRecentsTop(mapTop))
+        assertFalse(CarRecentsPanel.isRecentsTop(null))
+    }
 }

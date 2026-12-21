@@ -89,6 +89,7 @@ object CarUiCaster {
     /** 本会话实测的三星 DeX 任务栏高度（px），供底部任务栏触摸区判定。 */
     @Volatile private var dexTaskbarHeight = 0
     @Volatile private var appliedThermalLevel = 0
+    @Volatile private var appliedThermalTuning: ThermalStreamTuning = StreamThermalPolicy.NORMAL
     @Volatile private var streamFpsPolicy: AdaptiveRefreshPolicy? = null
     @Volatile private var fpsDynamicUnsupported = false
     @Volatile private var fpsIdleDisabled = false
@@ -236,6 +237,7 @@ object CarUiCaster {
         var event: Pair<String, Long>? = "monitor_start" to SystemClock.elapsedRealtime()
         var previous = ""
         var previousThermalStatus = -1
+        var previousThermalProfile = ""
         var pending = false
         var retryAt = 0L
         val lockKeepAlive = ProjectionLockKeepAlive()
@@ -245,7 +247,7 @@ object CarUiCaster {
         var unlockedSinceUptime = 0L
         var hiddenReapplyUntil = 0L
         var nextHiddenReapplyAt = 0L
-        var lockStatusBarVisible = false
+        var lockTaskbarVisible = false
         var fpsCapWarnedTarget = -1
         var recovery: Deferred<RecoveryResult>? = null
         var frameRecovery = false
@@ -417,26 +419,27 @@ object CarUiCaster {
                 val settledUnlocked = rawUnlocked && (userPresentEvent ||
                     (restoreNow >= wakeGraceUntil && unlockedSinceUptime != 0L &&
                         restoreNow - unlockedSinceUptime >= 800L))
-                // 锁屏保活时三星 DeX 会隐藏原生顶部状态栏，这里在虚拟屏上补一条只读状态栏；
-                // 解锁稳定后收起，交还原生状态栏。它不参与输入焦点，也不影响安全锁屏。
-                val lockStatusBarWant = DexLockStatusBarPolicy.nextVisible(
-                    currentlyVisible = lockStatusBarVisible,
+                // 锁屏时三星会隐藏原生 DeX 底部任务栏：用 DexCar 自己的底部任务栏补齐
+                // 三键导航与运行应用图标。顶部只读状态栏已按用户要求移除，不再显示；
+                // 任务栏可见性与解锁状态独立计算：熄屏/锁屏/设备锁定立即显示，解锁稳定后才收起。
+                val lockTaskbarWant = DexLockTaskbarPolicy.nextVisible(
+                    currentlyVisible = lockTaskbarVisible,
                     projectionActive = running && id > 0,
                     displayId = id,
                     keyguardShowing = keyguardShowing,
                     deviceLocked = keyguard?.isDeviceLocked == true,
+                    interactive = interactive,
                     settledUnlocked = settledUnlocked,
                 )
-                if (lockStatusBarWant != lockStatusBarVisible) {
-                    lockStatusBarVisible = lockStatusBarWant
-                    log("event=lock_status_bar visible=$lockStatusBarWant displayId=$id " +
-                        "keyguard=$keyguardShowing locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked")
+                if (lockTaskbarWant != lockTaskbarVisible) {
+                    lockTaskbarVisible = lockTaskbarWant
+                    log("event=lock_taskbar visible=$lockTaskbarWant displayId=$id " +
+                        "interactive=$interactive keyguard=$keyguardShowing " +
+                        "locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked")
+                    DexLockTaskbar.requestRefresh()
                 }
-                DexLockStatusBar.sync(app, id, lockStatusBarVisible)
-                // 锁屏时原生 DeX 底部任务栏也会被隐藏：同一可见性下补一条可交互的底部任务栏，
-                // 高度用会话实测的任务栏像素高度，解锁稳定后随顶部状态栏一起收起。
                 DexLockTaskbar.sync(
-                    app, id, lockStatusBarVisible,
+                    app, id, lockTaskbarVisible,
                     dexTaskbarHeight.takeIf { it > 0 } ?: 56,
                 )
                 if (DexScreenPolicy.shouldRestoreForUse(
@@ -689,29 +692,47 @@ object CarUiCaster {
                 // 这样 InputSurface 和虚拟屏绑定也能一起重建，而不是继续等一个永远不会再出帧的编码器。
                 val encoderFatal = if (running && recovery == null) caster?.fatalEncoderError else null
                 val thermalStatus = power?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
-                val thermalTuning = StreamThermalPolicy.tuningFor(thermalStatus)
-                if (thermalStatus != previousThermalStatus) {
+                val guard = BatteryThermalState.read(app)
+                val thermalTuning = StreamThermalPolicy.tuningFor(thermalStatus, guard)
+                if (thermalStatus != previousThermalStatus || thermalTuning.label != previousThermalProfile) {
                     log("event=thermal status=$thermalStatus profile=${thermalTuning.label} " +
+                        "charging=${guard.charging} batteryTempC=${guard.batteryTempC} " +
                         "appliedLevel=$appliedThermalLevel fpsCap=${thermalTuning.fpsCap ?: "none"}")
                     previousThermalStatus = thermalStatus
+                    previousThermalProfile = thermalTuning.label
                 }
-                val thermalLevelIncreased = thermalTuning.level > appliedThermalLevel
+                val thermalLevelIncreased = thermalTuning.level > appliedThermalLevel ||
+                    (thermalTuning.level == appliedThermalLevel && thermalTuning != appliedThermalTuning)
                 val lowPower = dexActive && running && SettingsStore.lowPowerVideo
                 val lowPowerChanged = dexActive && running && lowPower != fpsAppliedLowPower
                 if (dexActive && running && id > 0 && recovery == null && !MapController.switchingVideoSource) {
                     val c = caster
                     val policy = streamFpsPolicy
                     if (c != null && policy != null) {
-                        if (thermalLevelIncreased) appliedThermalLevel = thermalTuning.level
-                        val cooledLevel = thermalRecovery.observe(now, appliedThermalLevel, thermalStatus)
+                        if (thermalLevelIncreased) {
+                            if (thermalTuning.level > appliedThermalLevel) {
+                                log("CARUI-FPS: thermal_raised applied=$appliedThermalLevel->${thermalTuning.level} " +
+                                    "status=$thermalStatus profile=${thermalTuning.label} charging=${guard.charging} " +
+                                    "batteryTempC=${guard.batteryTempC}")
+                            }
+                            appliedThermalLevel = thermalTuning.level
+                            appliedThermalTuning = thermalTuning
+                        }
+                        val cooledLevel = thermalRecovery.observe(
+                            now, appliedThermalLevel, thermalStatus, currentLevel = thermalTuning.level,
+                        )
                         if (cooledLevel != null && cooledLevel < appliedThermalLevel) {
                             val previousLevel = appliedThermalLevel
                             appliedThermalLevel = cooledLevel
+                            appliedThermalTuning = thermalTuning
                             log("CARUI-FPS: thermal_cooled applied=$previousLevel->$cooledLevel " +
-                                "status=$thermalStatus profile=${StreamThermalPolicy.tuningFor(cooledLevel).label}")
+                                "status=$thermalStatus profile=${thermalTuning.label} charging=${guard.charging} " +
+                                "batteryTempC=${guard.batteryTempC}")
                         }
                         if (lowPowerChanged) fpsAppliedLowPower = lowPower
-                        val effectiveThermal = StreamThermalPolicy.tuningFor(appliedThermalLevel)
+                        val effectiveThermal = if (appliedThermalTuning.level == appliedThermalLevel) {
+                            appliedThermalTuning
+                        } else StreamThermalPolicy.tuningFor(appliedThermalLevel)
                         val activeCap = minOf(plan.fps, effectiveThermal.fpsCap ?: plan.fps,
                             if (fpsAppliedLowPower) LOW_POWER_STREAM_FPS else plan.fps).coerceIn(1, 120)
                         val previousCap = policy.maxFps
@@ -774,7 +795,7 @@ object CarUiCaster {
                         }
                         // 热档只做非破坏性的码率下调；回落时只在 ABR 没有进一步下调的情况下恢复。
                         val thermalTarget = ((dexBaseBitrate(plan) * effectiveThermal.bitrateScale).toLong())
-                            .coerceAtLeast(2_000_000L).toInt()
+                            .coerceAtLeast(1_500_000L).toInt()
                         if (thermalTarget != thermalBitrateTarget) {
                             val previous = thermalBitrateTarget
                             thermalBitrateTarget = thermalTarget
@@ -789,7 +810,8 @@ object CarUiCaster {
                                 if (ok) {
                                     streamBitrate = targetBitrate
                                     log("CARUI-FPS: thermal bitrate=${oldBitrate / 1000}->${targetBitrate / 1000}kbps " +
-                                        "profile=${effectiveThermal.label}")
+                                        "profile=${effectiveThermal.label} charging=${guard.charging} " +
+                                        "batteryTempC=${guard.batteryTempC}")
                                 } else {
                                     log("CARUI-FPS: thermal bitrate update rejected target=${targetBitrate / 1000}kbps; " +
                                         "keep ${oldBitrate / 1000}kbps")
@@ -803,7 +825,8 @@ object CarUiCaster {
                                 SettingsStore.dexRefresh,
                                 SettingsStore.receiverMaxFps,
                                 lowPower = false,
-                                thermalStatus = appliedThermalLevel,
+                                thermalStatus = if (effectiveThermal.level <= 4) thermalStatus else 4,
+                                guard = guard,
                             )
                             if (desired > plan.fps && thermalPlanLimitLogged != plan.fps) {
                                 thermalPlanLimitLogged = plan.fps
@@ -990,7 +1013,9 @@ object CarUiCaster {
                 continue
             }
             val recentlyTouched = now - lastDexTouchAt < 4_000L
-            nextTaskCheck = now + if (recentlyTouched) 350L else 1_500L
+            // 空闲时不再 1.5s 跑一次过滤 dumpsys（实测单次 300~700ms）：导航/听歌时 4s 一次足够
+            // 发现应用切换/桌面状态，触摸后仍保持 350ms 快速跟随，显著降低常驻 CPU 与发热。
+            nextTaskCheck = now + if (recentlyTouched) 350L else 4_000L
             if (now >= nextWallpaperCheck) {
                 nextWallpaperCheck = now + 1500L
                 val sig = DexWallpaperCompositor.wallpaperSignature(context)
@@ -1194,12 +1219,13 @@ object CarUiCaster {
         val baseDexFps = StreamThermalPolicy.effectiveDexFps(dexRefresh, declaredMaxFps)
         val thermalStatus = context.getSystemService(PowerManager::class.java)?.currentThermalStatus
             ?: PowerManager.THERMAL_STATUS_NONE
-        val thermal = StreamThermalPolicy.tuningFor(thermalStatus)
+        val guard = BatteryThermalState.read(context)
+        val thermal = StreamThermalPolicy.tuningFor(thermalStatus, guard)
         val lowPower = dex && SettingsStore.lowPowerVideo
         // 统一帧率：DeX 活跃态 30FPS 上限（再受车机声明/热档/低功耗约束），
         // 虚拟屏 refresh、编码器 plan.fps 与 Rust 配置使用同一个 dexFps。
         val dexFps = if (dex) {
-            StreamThermalPolicy.dexActiveFps(dexRefresh, declaredMaxFps, lowPower, thermalStatus)
+            StreamThermalPolicy.dexActiveFps(dexRefresh, declaredMaxFps, lowPower, thermalStatus, guard)
         } else baseDexFps
         val engineRequestedFps = if (dex) dexFps else configuredFps
         val refreshHz = if (dex) dexFps else 60
@@ -1248,7 +1274,7 @@ object CarUiCaster {
             if (!current()) return "会话已停止，取消编码启动"
             val baseBitrate = if (dex) dexBaseBitrate(candidate) else candidate.bitrate
             val encodeBitrate = if (dex) {
-                (baseBitrate * thermal.bitrateScale).toLong().coerceAtLeast(2_000_000L).toInt()
+                (baseBitrate * thermal.bitrateScale).toLong().coerceAtLeast(1_500_000L).toInt()
             } else baseBitrate
             chosenBitrate = encodeBitrate
             if (mode == io.github.q1029436821.dexcar.settings.VideoEncoderMode.SOFTWARE_ONLY) {
@@ -1277,7 +1303,7 @@ object CarUiCaster {
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
-        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=$engineRequestedFps declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} base_dex_fps=$baseDexFps thermal=$thermalStatus profile=${thermal.label} encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
+        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=$engineRequestedFps declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} base_dex_fps=$baseDexFps thermal=$thermalStatus profile=${thermal.label} charging=${guard.charging} batteryTempC=${guard.batteryTempC} encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
             caster = null
@@ -1391,6 +1417,7 @@ object CarUiCaster {
 
         videoEncoding = VideoEncodingSelection(requested, plan, c.encoderMode, configuredFps, realtimeGuaranteed)
         appliedThermalLevel = if (dex) thermal.level else 0
+        appliedThermalTuning = if (dex) thermal else StreamThermalPolicy.NORMAL
         streamBitrate = chosenBitrate
         streamInitialBitrate = if (dex) dexBaseBitrate(plan) else chosenBitrate
         thermalBitrateTarget = chosenBitrate
@@ -1990,7 +2017,65 @@ object CarUiCaster {
                 DexCarRepo.log(
                     "DEX: recents panel launch display=$target ok=$ok detail=${launch.take(260)}",
                 )
+                if (ok) promoteRecentsPanel(target)
                 return ok
+            }
+
+            /**
+             * 把刚启动的多任务面板任务提升到全屏应用前方。
+             *
+             * 实测在百度地图/音乐全屏任务之上直接 `am start --display N --windowingMode 1`
+             * 只会创建任务但不会改变任务栈顺序：日志里面板已 onCreate、任务列表也加载完成，
+             * 但 top 仍是 com.baidu.BaiduMap/MapsActivity，用户在车机上完全看不到面板。
+             * 这里复用切换应用时验证过的 `am task move-to-front`（必要时再 `am task focus`），
+             * 每次操作后回读顶层任务，确保面板真正可见后才算完成。
+             */
+            private suspend fun promoteRecentsPanel(target: Int): Boolean {
+                val startedAt = SystemClock.uptimeMillis()
+                var taskId = -1
+                var top: DexWindowControl.DeckTask? = null
+                for (poll in 0 until 4) {
+                    kotlinx.coroutines.delay(if (poll == 0) 80 else 70)
+                    val dump = runCatching {
+                        ShizukuTools.exec(DexWindowControl.TASK_DUMP_COMMAND, 3_000).out
+                    }.getOrDefault("")
+                    taskId = CarRecentsPanel.findOwnRecentsTaskId(dump, target)
+                    top = DexWindowControl.parseTopTaskFromActivities(dump, target)
+                    if (taskId > 0) break
+                }
+                if (taskId <= 0) {
+                    DexCarRepo.log(
+                        "DEX: recents panel promote display=$target task=missing " +
+                            "top=${topLabel(top)} costMs=${SystemClock.uptimeMillis() - startedAt}",
+                    )
+                    return false
+                }
+                var via = "already_top"
+                var command = ""
+                if (!CarRecentsPanel.isRecentsTop(top)) {
+                    via = "move_to_front"
+                    command = "am task move-to-front $taskId"
+                    val moved = runCatching { ShizukuTools.exec(command, 3_500) }.getOrNull()
+                    kotlinx.coroutines.delay(140)
+                    top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                    if (!CarRecentsPanel.isRecentsTop(top)) {
+                        via = "move_to_front+focus"
+                        command = "am task focus $taskId"
+                        val focused = runCatching { ShizukuTools.exec(command, 3_500) }.getOrNull()
+                        DexCarRepo.log(
+                            "DEX: recents panel promote retry display=$target task=$taskId " +
+                                "moveExit=${moved?.code} focusExit=${focused?.code}",
+                        )
+                        kotlinx.coroutines.delay(160)
+                        top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                    }
+                }
+                val front = CarRecentsPanel.isRecentsTop(top)
+                DexCarRepo.log(
+                    "DEX: recents panel promote display=$target task=$taskId via=$via ok=$front " +
+                        "top=${topLabel(top)} costMs=${SystemClock.uptimeMillis() - startedAt}",
+                )
+                return front
             }
 
             /**
@@ -2588,7 +2673,6 @@ object CarUiCaster {
         preserveDesktop: Boolean = false,
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
-        DexLockStatusBar.hide()
         DexLockTaskbar.hide()
         if (!running && displayId < 0 && caster == null && !dexActive) return
         if (dexActive && !preserveDesktop) {
@@ -2631,6 +2715,7 @@ object CarUiCaster {
         running = false
         videoEncoding = null
         appliedThermalLevel = 0
+        appliedThermalTuning = StreamThermalPolicy.NORMAL
         streamFpsPolicy = null
         fpsDynamicUnsupported = false
         fpsIdleDisabled = false

@@ -53,15 +53,17 @@ internal data class DexLockTaskbarItem(
  * 手机锁屏保活期间，在 DeX 虚拟屏底部补一条任务栏（三键导航 + 运行中应用图标）。
  *
  * 三星在锁屏保活时会把 DeX 原生任务栏一起隐藏；车机是封闭接收端，无法在车机侧叠加 UI，
- * 因此与顶部 [DexLockStatusBar] 一样画在手机虚拟屏里、随视频流一起编码。
+ * 因此画在手机虚拟屏里、随视频流一起编码（0.3.0.37 起不再补顶部状态栏）。
  * - 只读展示 + 由宿主 [CarUiCaster] 的 `taskbarTap` 分发点击，窗口本身 NOT_TOUCHABLE，
  *   不抢焦点、不影响安全锁屏，也不修改系统任务栏。
- * - 解锁稳定后立即收起，交还原生 DeX 任务栏。
+ * - 只要手机处于锁屏/息屏/设备锁定就显示，解锁稳定后才收起交还原生 DeX 任务栏。
  * - 高度严格使用会话实测的 `dexTaskbarHeight`（px），不能用 56dp 估算，避免遮挡应用内容。
+ * - 锁屏常驻期间不再每 2 秒跑一次重型 dumpsys（实测每次 300~700ms，是锁屏发热来源之一）：
+ *   改为 12 秒低频轮询 + 点击/锁屏状态变化时主动刷新。
  */
 internal object DexLockTaskbar {
     private const val RETRY_DELAY_MS = 1_500L
-    private const val REFRESH_PERIOD_MS = 2_000L
+    private const val REFRESH_PERIOD_MS = 12_000L
 
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -90,7 +92,7 @@ internal object DexLockTaskbar {
     fun isActiveFor(displayId: Int): Boolean = displayId > 0 && desiredDisplayId == displayId
 
     /**
-     * 与顶部状态栏共用锁屏可见性；高度变化（重建会话/分辨率切换）时也会重新挂载。
+     * 锁屏补位任务栏可见性由 [DexLockTaskbarPolicy] 独立计算；高度变化（重建会话/分辨率切换）时也会重新挂载。
      */
     fun sync(app: Context, displayId: Int, visible: Boolean, heightPx: Int) {
         val want = if (visible && displayId > 0) displayId else -1
@@ -326,6 +328,7 @@ internal object DexLockTaskbar {
             w.addFlags(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
