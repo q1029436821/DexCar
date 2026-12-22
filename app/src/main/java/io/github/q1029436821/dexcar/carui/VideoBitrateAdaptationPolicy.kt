@@ -1,11 +1,13 @@
 package io.github.q1029436821.dexcar.carui
 
 /**
- * DeX 视频码率的运行时自适应（只降不升，降低后交给下一窗口继续观察）。
+ * DeX 视频码率的运行时自适应（拥塞时下调，链路恢复稳定后逐步回升）。
  *
  * 日志实测 8Mbps@30fps 超过 Wi-Fi 有效吞吐时会反复丢帧恢复；这里用编码器实际输出码率
  * 与 TCP ACK 字节增量比较，连续 [consecutiveLow] 个窗口交付低于发送的 [lowRatio] 才下调，
- * 避免单个采样抖动或关键帧尖峰误触发。
+ * 避免单个采样抖动或关键帧尖峰误触发。启动阶段帧数少、ACK 统计滞后，先用 [warmupMs]
+ * 跳过冷启动误判；连续 [recoveryStableMs] 交付健康且无拥塞时按 [recoveryStepFactor]
+ * 回升（不超过 [maxBitrate] 与实测交付余量），避免一次瞬时抖动永久停在低码率导致画面发糊。
  *
  * 另外日志实测车机热点在 5GHz 下会把手机 TX 链路降到 6~13Mbps：此时 TCP ACK 仍能
  * 缓慢前进（ACK 字节比不低），但 RTT 从 ~16ms 涨到 180~280ms、发送队列堆积，视频
@@ -28,10 +30,18 @@ internal class VideoBitrateAdaptationPolicy(
     private val congestionCooldownMs: Long = DEFAULT_CONGESTION_COOLDOWN_MS,
     private val congestionStepFactor: Double = DEFAULT_CONGESTION_STEP_FACTOR,
     private val congestionHeadroom: Double = DEFAULT_CONGESTION_HEADROOM,
+    private val warmupMs: Long = 0L,
+    private val recoveryStableMs: Long = DEFAULT_RECOVERY_STABLE_MS,
+    private val recoveryStepFactor: Double = DEFAULT_RECOVERY_STEP_FACTOR,
+    private val recoveryHeadroom: Double = DEFAULT_RECOVERY_HEADROOM,
+    private val recoveryMinRatio: Double = DEFAULT_RECOVERY_MIN_RATIO,
 ) {
     private var baselineAt = -1L
     private var baselineAcked = -1L
     private var baselineWritten = -1L
+    private var firstSampleAt = -1L
+    private var healthySince = -1L
+    private var maxBitrate = 0
     private var lowStreak = 0
     private var lastAdjustAt = Long.MIN_VALUE / 4
     private var congestionStreak = 0
@@ -49,6 +59,9 @@ internal class VideoBitrateAdaptationPolicy(
         baselineAt = -1L
         baselineAcked = -1L
         baselineWritten = -1L
+        firstSampleAt = -1L
+        healthySince = -1L
+        maxBitrate = 0
         lowStreak = 0
         lastAdjustAt = Long.MIN_VALUE / 4
         congestionStreak = 0
@@ -66,6 +79,7 @@ internal class VideoBitrateAdaptationPolicy(
      * [currentBitrate] 是当前配置码率，[measuredSentBps] 是编码器最近一秒实测输出码率。
      * [rttUs] 来自 TCP_INFO rtt_us，[deliveryBytesPerSec] 来自 TCP_INFO delivery_rate（字节/秒），
      * [queuedBytes] 来自 TIOCOUTQ。后三项为可选，缺省时只走原有的交付比路径。
+     * [maxBitrate] 是恢复时允许回到的配置上限（通常为热控封顶后的初始码率）。
      */
     fun onSample(
         now: Long,
@@ -78,11 +92,22 @@ internal class VideoBitrateAdaptationPolicy(
         rttUs: Long? = null,
         deliveryBytesPerSec: Long? = null,
         queuedBytes: Long? = null,
+        maxBitrate: Int = currentBitrate,
     ): Int? {
-        if (unsupported || currentBitrate <= minBitrate) return null
+        if (unsupported) return null
+        if (firstSampleAt < 0L) firstSampleAt = now
+        if (now - firstSampleAt < warmupMs) {
+            congestionStreak = 0
+            healthySince = -1L
+            lowStreak = 0
+            ackedBytes?.let { resetBaseline(now, it, writtenFrames) }
+            return null
+        }
+        this.maxBitrate = maxBitrate.coerceAtLeast(currentBitrate)
         val acked = ackedBytes ?: return null
         if (tcpState != 1 || sampleAgeMs == null || sampleAgeMs > MAX_SAMPLE_AGE_MS) {
             congestionStreak = 0
+            healthySince = -1L
             resetBaseline(now, acked, writtenFrames)
             return null
         }
@@ -93,7 +118,12 @@ internal class VideoBitrateAdaptationPolicy(
         if (measuredSentBps > 0L && writtenFrames >= MIN_FRAMES_PER_WINDOW) {
             val congested = (rttUs != null && rttUs >= congestionRttUs) ||
                 (queuedBytes != null && queuedBytes >= congestionQueuedBytes)
-            if (congested) congestionStreak++ else congestionStreak = 0
+            if (congested) {
+                congestionStreak++
+                healthySince = -1L
+            } else {
+                congestionStreak = 0
+            }
             if (congestionStreak >= congestionStreakNeeded &&
                 now - lastCongestionAdjustAt >= congestionCooldownMs) {
                 val deliveryBits = deliveryBytesPerSec?.takeIf { it > 0L }?.let { it * 8L }
@@ -132,17 +162,52 @@ internal class VideoBitrateAdaptationPolicy(
         resetBaseline(now, acked, writtenFrames)
         if (elapsed > windowMs * MAX_WINDOW_STALE_FACTOR || writtenDelta < MIN_FRAMES_PER_WINDOW) {
             lowStreak = 0
+            healthySince = -1L
             return null
         }
         if (measuredSentBps <= 0L) {
             lowStreak = 0
+            healthySince = -1L
             return null
         }
         val deliveryBps = ackedDelta * 8_000L / elapsed
         val ratio = deliveryBps.toDouble() / measuredSentBps
         lastDeliveryBps = deliveryBps
         lastRatio = ratio
-        if (ratio < lowRatio) lowStreak++ else lowStreak = 0
+        if (ratio < lowRatio) {
+            lowStreak++
+            healthySince = -1L
+        } else {
+            lowStreak = 0
+        }
+        // 链路稳定且没有 RTT / 队列拥塞时，逐步把码率恢复到热控允许的上限；否则一次瞬时低交付
+        // 会把码率永久留在 2Mbps，画面流畅但文字发糊。恢复目标同时受实测交付吞吐约束，避免马上再次降档。
+        val congestionNow = (rttUs != null && rttUs >= congestionRttUs) ||
+            (queuedBytes != null && queuedBytes >= congestionQueuedBytes)
+        val stableLink = lowStreak == 0 && ratio >= recoveryMinRatio && !congestionNow &&
+            (rttUs == null || rttUs < congestionRttUs / 2) &&
+            (queuedBytes == null || queuedBytes < congestionQueuedBytes / 2)
+        if (stableLink) {
+            if (healthySince < 0L) healthySince = now
+            if (currentBitrate < this.maxBitrate &&
+                now - healthySince >= recoveryStableMs &&
+                now - lastAdjustAt >= cooldownMs &&
+                deliveryBps > currentBitrate * 1.15) {
+                val proposed = maxOf(
+                    (currentBitrate * recoveryStepFactor).toLong(),
+                    kotlin.math.round(deliveryBps * recoveryHeadroom).toLong(),
+                )
+                val target = proposed.coerceAtMost(this.maxBitrate.toLong()).toInt()
+                if (target >= currentBitrate + MIN_STEP_BPS) {
+                    healthySince = -1L
+                    lastAdjustAt = now
+                    lastTrigger = TRIGGER_RECOVERY
+                    return target
+                }
+            }
+        } else {
+            healthySince = -1L
+        }
         if (lowStreak < consecutiveLow) return null
         if (now - lastAdjustAt < cooldownMs) return null
         val proposed = minOf((currentBitrate * stepFactor).toLong(), (deliveryBps * headroom).toLong())
@@ -179,6 +244,11 @@ internal class VideoBitrateAdaptationPolicy(
         const val DEFAULT_CONGESTION_HEADROOM = 0.55
         const val TRIGGER_LOW_DELIVERY = "delivery_low"
         const val TRIGGER_CONGESTION = "tcp_congestion"
+        const val TRIGGER_RECOVERY = "delivery_healthy"
+        const val DEFAULT_RECOVERY_STABLE_MS = 6_000L
+        const val DEFAULT_RECOVERY_STEP_FACTOR = 1.25
+        const val DEFAULT_RECOVERY_HEADROOM = 0.70
+        const val DEFAULT_RECOVERY_MIN_RATIO = 0.95
         private const val MAX_SAMPLE_AGE_MS = 2_000L
         private const val MIN_FRAMES_PER_WINDOW = 10L
         private const val MAX_WINDOW_STALE_FACTOR = 3L

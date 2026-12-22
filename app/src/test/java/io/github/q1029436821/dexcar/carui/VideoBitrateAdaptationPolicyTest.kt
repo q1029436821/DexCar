@@ -169,4 +169,65 @@ class VideoBitrateAdaptationPolicyTest {
         assertNull(policy.onSample(7_500, 300_000, 200, 150, 1, 2_000_000, 2_000_000))
         assertNull(policy.onSample(10_000, 400_000, 200, 200, 1, 2_000_000, 2_000_000))
     }
+    private fun newRecoveryPolicy() = VideoBitrateAdaptationPolicy(
+        windowMs = 2_500L,
+        consecutiveLow = 2,
+        lowRatio = 0.80,
+        cooldownMs = 8_000L,
+        stepFactor = 0.85,
+        headroom = 0.92,
+        minBitrate = 2_000_000,
+        warmupMs = 0L,
+        recoveryStableMs = 5_000L,
+        recoveryStepFactor = 1.35,
+        recoveryHeadroom = 0.70,
+        recoveryMinRatio = 0.95,
+    )
+
+    @Test
+    fun `warmup ignores cold-start low deliveries before adapting`() {
+        val policy = VideoBitrateAdaptationPolicy(
+            windowMs = 2_500L, consecutiveLow = 2, lowRatio = 0.80, cooldownMs = 8_000L,
+            stepFactor = 0.85, headroom = 0.92, minBitrate = 2_000_000, warmupMs = 8_000L,
+        )
+        assertNull(policy.onSample(0, 0, 200, 0, 1, 8_000_000, 6_000_000))
+        assertNull(policy.onSample(2_500, 500_000, 200, 50, 1, 8_000_000, 6_000_000))
+        assertNull(policy.onSample(5_000, 1_000_000, 200, 100, 1, 8_000_000, 6_000_000))
+        assertNull(policy.onSample(7_500, 1_500_000, 200, 150, 1, 8_000_000, 6_000_000))
+        // 宽限期结束后重新累计完整窗口：第 1 个低窗口不降，第 2 个才降。
+        assertNull(policy.onSample(10_000, 2_000_000, 200, 200, 1, 8_000_000, 6_000_000))
+        assertNotNull(policy.onSample(12_500, 2_500_000, 200, 250, 1, 8_000_000, 6_000_000))
+    }
+
+    @Test
+    fun `stable healthy delivery recovers bitrate up to configured ceiling`() {
+        val policy = newRecoveryPolicy()
+        // 先真实降到下限 2M（基线 + 2 个低窗口）。
+        assertNull(policy.onSample(0, 0, 200, 0, 1, 8_000_000, 6_000_000))
+        assertNull(policy.onSample(2_500, 500_000, 200, 50, 1, 8_000_000, 6_000_000))
+        val down = policy.onSample(5_000, 1_000_000, 200, 100, 1, 8_000_000, 6_000_000)
+        assertEquals(2_000_000, down)
+        // 到达下限后链路恢复：交付 1.8MB/2.5s = 5.76Mbps，健康状态累计 5s。
+        assertNull(policy.onSample(7_500, 3_800_000, 200, 150, 1, 2_000_000, 6_000_000, maxBitrate = 8_000_000))
+        assertNull(policy.onSample(10_000, 5_600_000, 200, 200, 1, 2_000_000, 6_000_000, maxBitrate = 8_000_000))
+        // 仍在 8s 下调冷却期内，不立即反弹。
+        assertNull(policy.onSample(12_500, 7_400_000, 200, 250, 1, 2_000_000, 6_000_000, maxBitrate = 8_000_000))
+        val up = policy.onSample(15_000, 9_200_000, 200, 300, 1, 2_000_000, 6_000_000, maxBitrate = 8_000_000)
+        assertNotNull(up)
+        // max(2M*1.35=2.7M, 5.76M*0.70=4.032M)
+        assertEquals(4_032_000, up)
+        assertEquals(VideoBitrateAdaptationPolicy.TRIGGER_RECOVERY, policy.lastTrigger)
+    }
+
+    @Test
+    fun `recovery never exceeds ceiling or target when link is only barely healthy`() {
+        val policy = newRecoveryPolicy()
+        assertNull(policy.onSample(0, 0, 200, 0, 1, 2_000_000, 2_000_000, maxBitrate = 2_500_000))
+        assertNull(policy.onSample(2_500, 800_000, 200, 50, 1, 2_000_000, 2_000_000, maxBitrate = 2_500_000))
+        assertNull(policy.onSample(5_000, 1_600_000, 200, 100, 1, 2_000_000, 2_000_000, maxBitrate = 2_500_000))
+        val up = policy.onSample(7_500, 2_400_000, 200, 150, 1, 2_000_000, 2_000_000, maxBitrate = 2_500_000)
+        assertNotNull(up)
+        assertTrue(up!! <= 2_500_000)
+    }
+
 }

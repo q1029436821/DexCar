@@ -332,10 +332,17 @@ object CarUiCaster {
         var previousKeyguard = false
         val thermalRecovery = ThermalRecoveryPolicy()
         val abrPolicy = VideoBitrateAdaptationPolicy(
-            minBitrate = if (plan.width.toLong() * plan.height <= 1280L * 720L) 2_000_000 else 3_500_000,
+            // 720p30 低于 3.5Mbps 时 H.264 文字/导航细节明显发糊；1080p 提高到 5Mbps 下限。
+            // 冷启动前几秒 DeX 桌面仍在加载，帧数少且 ACK 统计滞后，连续 3 个低窗口才降档，
+            // 链路恢复健康后再逐步回升到热控上限，避免一次瞬时抖动把整段会话锁死在低码率。
+            consecutiveLow = 3,
+            warmupMs = 8_000L,
+            recoveryStableMs = 7_500L,
+            recoveryStepFactor = 1.35,
+            recoveryHeadroom = 0.70,
+            minBitrate = if (plan.width.toLong() * plan.height <= 1280L * 720L) 3_500_000 else 5_000_000,
         )
         var abrCaster: SpikeCaster? = null
-        var keyguardDismissCycle = -1L
         var keyguardHintCycle = -1L
         var previousUnlocked: Boolean? = null
         var lastLockState: String? = null
@@ -471,8 +478,21 @@ object CarUiCaster {
                     lockKeepAlive.shouldWake(now, MapController.screenCycle, screenOffEvent, running, mainAlive,
                         interactive, homeDisplayAwakeForWake)) {
                     val cycle = MapController.screenCycle
+                    // 只有系统休眠原因明确是“电源键”才允许重新显示锁屏；自动息屏/超时/Doze
+                    // 仍保持黑屏隐藏并静默 WAKEUP，不能因为车机触摸重置了息屏计时器就把手机点亮。
+                    val powerKeySleep = if (DexScreen.isHidden && keyguardShowing && !wakeGraceNow &&
+                        interactive == false) {
+                        val sleepDump = runCatching {
+                            ShizukuTools.exec(
+                                "timeout 1 dumpsys power | grep -iE 'SleepReason|sleep_reason'",
+                                1_800,
+                            )
+                        }.getOrNull()
+                        sleepDump?.ok == true && DexScreenPolicy.explicitPowerKeySleep(sleepDump.out)
+                    } else false
                     val prepare = DexScreenPolicy.beforeWake(
                         screenOffEvent, DexScreen.isHidden, keyguardShowing, interactive, wakeGraceNow,
+                        powerKeySleep,
                     )
                     val ready = when (prepare) {
                         DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK -> DexScreen.hideForLock()
@@ -502,7 +522,7 @@ object CarUiCaster {
                         if (wake?.code == 0 || now - lastWakeLogAt >= 5_000L) {
                             lastWakeLogAt = now
                             val reason = when {
-                                prepare == DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> "unlock_request"
+                                prepare == DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> "power_key"
                                 screenOffEvent -> "screen_off"
                                 else -> "inactive"
                             }
@@ -523,20 +543,15 @@ object CarUiCaster {
                         log("event=lock_brightness_reapply ok=false hidden=${DexScreen.isHidden}")
                     }
                 }
-                // 锁屏态下 DeX 虚拟屏的 ALWAYS_UNLOCKED 标志保证它不被 Keyguard 覆盖；
-                // 非安全锁屏自动收起，安全锁屏绝不绕过用户锁屏，只记录一次诊断。
+                // 锁屏态下 DeX 虚拟屏的 ALWAYS_UNLOCKED 标志保证它不被 Keyguard 覆盖。
+                // 绝不自动调用 wm dismiss-keyguard：即使手机只设了滑动锁屏，自动收起也会把手机
+                // 解锁、恢复亮度并收起车机补位任务栏；车机操作和息屏超时都不应改变用户锁屏状态。
                 if (keyguardShowing && interactive == true && running && id > 0 && recovery == null) {
                     val cycle = MapController.screenCycle
-                    if (keyguard?.isKeyguardSecure == true) {
-                        if (keyguardHintCycle != cycle) {
-                            keyguardHintCycle = cycle
-                            log("CARUI-FPS: keyguard_secure active; keep virtual display alive without dismissing keyguard cycle=$cycle")
-                        }
-                    } else if (mainAlive && keyguardDismissCycle != cycle) {
-                        keyguardDismissCycle = cycle
-                        val dismissed = runCatching { ShizukuTools.exec("wm dismiss-keyguard", 3_000) }.getOrNull()
-                        log("event=keyguard_dismiss insecure cycle=$cycle exit=${dismissed?.code} " +
-                            "err=${dismissed?.err?.take(80)}")
+                    if (keyguardHintCycle != cycle) {
+                        keyguardHintCycle = cycle
+                        log("CARUI-FPS: keyguard active; keep virtual display alive without dismissing keyguard " +
+                            "cycle=$cycle secure=${keyguard?.isKeyguardSecure}")
                     }
                 }
                 val activityState = "$lockState $homeState"
@@ -879,9 +894,13 @@ object CarUiCaster {
                                     rttUs = pipeline.tcpRttUs,
                                     deliveryBytesPerSec = pipeline.tcpDeliveryBytesPerSec,
                                     queuedBytes = pipeline.tcpQueuedBytes,
+                                    maxBitrate = minOf(
+                                        streamInitialBitrate,
+                                        thermalBitrateTarget.takeIf { it > 0 } ?: streamInitialBitrate,
+                                    ),
                                 )
                             } else null
-                            if (target != null && target < streamBitrate) {
+                            if (target != null && target != streamBitrate) {
                                 val previous = streamBitrate
                                 val ok = c.updateBitrate(target)
                                 if (ok) {
@@ -1739,6 +1758,23 @@ object CarUiCaster {
                 return "${task.packageName}/$act"
             }
 
+            /**
+             * 回读并二次确认桌面真正在前。
+             * 三星多任务切换有转场动画，单次 dump 可能恰好读到旧的 launcher 任务或过渡态，
+             * 旧实现把这种“一瞬间 home=true”当成成功，随后音乐/地图又回到前台，用户以为主页键失效。
+             */
+            private suspend fun confirmHome(target: Int, initialWaitMs: Long = 140L): Pair<DexWindowControl.DeckTask?, Boolean> {
+                kotlinx.coroutines.delay(initialWaitMs)
+                var last = currentTop(target)
+                if (!DexWindowControl.isLauncherHome(last)) return last to false
+                kotlinx.coroutines.delay(180)
+                val second = currentTop(target)
+                if (DexWindowControl.isLauncherHome(second)) return second to true
+                kotlinx.coroutines.delay(140)
+                last = currentTop(target)
+                return last to DexWindowControl.isLauncherHome(last)
+            }
+
             private suspend fun overlayState(target: Int): ProjectedActivityDiagnostics.OverlayState =
                 runCatching { DexWindowControl.overlayState(target) }
                     .getOrElse {
@@ -1993,11 +2029,16 @@ object CarUiCaster {
                     "--display $target --user 0"
                 return try {
                     val r = ShizukuTools.exec(cmd, 6_000)
+                    // am 对 “Activity not started, intent delivered to currently running top-most instance”
+                    // 仍返回 exit=0：这只说明拉起了旧任务，并不会把桌面切到最前，不能算成功。
+                    val text = (r.out + "\n" + r.err).lowercase()
+                    val refused = "activity not started" in text || "delivered to currently running" in text
+                    val accepted = r.ok && !refused
                     DexCarRepo.log(
-                        "DEX: taskbar nav=home display=$target via=am exit=${r.code} " +
+                        "DEX: taskbar nav=home display=$target via=am exit=${r.code} accepted=$accepted " +
                             "out=${r.out.take(160)} err=${r.err.take(160)}",
                     )
-                    r.ok
+                    accepted
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
@@ -2036,8 +2077,12 @@ object CarUiCaster {
                 DexCarRepo.log(
                     "DEX: recents panel launch display=$target ok=$ok detail=${launch.take(260)}",
                 )
-                if (ok) promoteRecentsPanel(target)
-                return ok
+                if (!ok) return false
+                val promoted = promoteRecentsPanel(target)
+                if (!promoted) {
+                    DexCarRepo.log("DEX: recents panel not promoted display=$target; leave for retry")
+                }
+                return promoted
             }
 
             /**
@@ -2053,8 +2098,14 @@ object CarUiCaster {
                 val startedAt = SystemClock.uptimeMillis()
                 var taskId = -1
                 var top: DexWindowControl.DeckTask? = null
-                for (poll in 0 until 4) {
-                    kotlinx.coroutines.delay(if (poll == 0) 80 else 70)
+                // 冷启动 Compose 面板在真机上约 1.2~1.6s 才 onCreate，之前只轮询 4×70ms，
+                // 每次都得到 task=missing 并放弃，面板最终画在音乐/地图全屏任务后面看不到。
+                // 持续等到面板任务真正出现（最多 4s），出现后立刻 move-to-front / focus。
+                val deadline = startedAt + 4_000L
+                var attempt = 0
+                while (SystemClock.uptimeMillis() < deadline) {
+                    kotlinx.coroutines.delay(if (attempt == 0) 80 else 110)
+                    attempt++
                     val dump = runCatching {
                         ShizukuTools.exec(DexWindowControl.TASK_DUMP_COMMAND, 3_000).out
                     }.getOrDefault("")
@@ -2065,34 +2116,41 @@ object CarUiCaster {
                 if (taskId <= 0) {
                     DexCarRepo.log(
                         "DEX: recents panel promote display=$target task=missing " +
-                            "top=${topLabel(top)} costMs=${SystemClock.uptimeMillis() - startedAt}",
+                            "top=${topLabel(top)} attempts=$attempt costMs=${SystemClock.uptimeMillis() - startedAt}",
                     )
                     return false
                 }
                 var via = "already_top"
-                var command = ""
                 if (!CarRecentsPanel.isRecentsTop(top)) {
                     via = "move_to_front"
-                    command = "am task move-to-front $taskId"
-                    val moved = runCatching { ShizukuTools.exec(command, 3_500) }.getOrNull()
-                    kotlinx.coroutines.delay(140)
-                    top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                    val moved = runCatching {
+                        ShizukuTools.exec("am task move-to-front $taskId", 3_500)
+                    }.getOrNull()
+                    for (poll in 0 until 3) {
+                        kotlinx.coroutines.delay(150)
+                        top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                        if (CarRecentsPanel.isRecentsTop(top)) break
+                    }
                     if (!CarRecentsPanel.isRecentsTop(top)) {
                         via = "move_to_front+focus"
-                        command = "am task focus $taskId"
-                        val focused = runCatching { ShizukuTools.exec(command, 3_500) }.getOrNull()
+                        val focused = runCatching {
+                            ShizukuTools.exec("am task focus $taskId", 3_500)
+                        }.getOrNull()
                         DexCarRepo.log(
                             "DEX: recents panel promote retry display=$target task=$taskId " +
                                 "moveExit=${moved?.code} focusExit=${focused?.code}",
                         )
-                        kotlinx.coroutines.delay(160)
-                        top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                        for (poll in 0 until 3) {
+                            kotlinx.coroutines.delay(150)
+                            top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
+                            if (CarRecentsPanel.isRecentsTop(top)) break
+                        }
                     }
                 }
                 val front = CarRecentsPanel.isRecentsTop(top)
                 DexCarRepo.log(
                     "DEX: recents panel promote display=$target task=$taskId via=$via ok=$front " +
-                        "top=${topLabel(top)} costMs=${SystemClock.uptimeMillis() - startedAt}",
+                        "top=${topLabel(top)} attempts=$attempt costMs=${SystemClock.uptimeMillis() - startedAt}",
                 )
                 return front
             }
@@ -2256,9 +2314,8 @@ object CarUiCaster {
                                     }
                                     if (DexDisplayState.notificationShadeVisible) dismissShade(target)
                                 }
-                                if (!lockBarActive) kotlinx.coroutines.delay(220)
-                                var top = currentTop(target)
-                                var home = DexWindowControl.isLauncherHome(top)
+                                var top: DexWindowControl.DeckTask? = null
+                                var home = false
                                 var via = if (lockBarActive) "lock_skip_native" else "native_click"
                                 var consoleResult: String? = null
                                 var inputExit: Int? = null
@@ -2267,29 +2324,60 @@ object CarUiCaster {
                                 var homeTaskId: Int = -1
                                 var homeFocus: String? = null
                                 var removedTop: Int = -1
+                                if (!lockBarActive) {
+                                    val checked = confirmHome(target, 220L)
+                                    top = checked.first
+                                    home = checked.second
+                                }
+                                // 锁屏补位任务栏激活时原生任务栏已被三星隐藏，consoleKey/input HOME
+                                // 可能被路由到手机主屏或直接落空。优先直接聚焦副屏 launcher Home 任务。
+                                if (!home && lockBarActive) {
+                                    homeTaskId = runCatching { DexWindowControl.launcherHomeTaskId(target) }
+                                        .getOrDefault(-1)
+                                    if (homeTaskId > 0) {
+                                        val fr = runCatching {
+                                            ShizukuTools.exec("am task focus $homeTaskId", 4_000)
+                                        }.getOrNull()
+                                        homeFocus = "focus(exit=${fr?.code})"
+                                        val checked = confirmHome(target, 120L)
+                                        top = checked.first
+                                        home = checked.second
+                                        via = "focus_home_task"
+                                        if (!home) {
+                                            val mr = runCatching {
+                                                ShizukuTools.exec("am task move-to-front $homeTaskId", 4_000)
+                                            }.getOrNull()
+                                            homeFocus += "/move(exit=${mr?.code})"
+                                            val checkedMove = confirmHome(target, 100L)
+                                            top = checkedMove.first
+                                            home = checkedMove.second
+                                            via = "move_home_task"
+                                        }
+                                    }
+                                }
                                 if (!home) {
                                     consoleResult = runCatching {
                                         SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_HOME, 0)
                                     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
-                                    kotlinx.coroutines.delay(260)
-                                    top = currentTop(target)
-                                    home = DexWindowControl.isLauncherHome(top)
+                                    val checked = confirmHome(target, 150L)
+                                    top = checked.first
+                                    home = checked.second
                                     via = "console_home"
                                 }
                                 if (!home) {
                                     inputExit = runCatching {
                                         ShizukuTools.exec("input -d $target keyevent KEYCODE_HOME", 4_000).code
                                     }.getOrNull()
-                                    kotlinx.coroutines.delay(260)
-                                    top = currentTop(target)
-                                    home = DexWindowControl.isLauncherHome(top)
+                                    val checked = confirmHome(target, 150L)
+                                    top = checked.first
+                                    home = checked.second
                                     via = "input_home"
                                 }
                                 if (!home) {
                                     launched = launchTaskbarHome(target)
-                                    kotlinx.coroutines.delay(240)
-                                    top = currentTop(target)
-                                    home = DexWindowControl.isLauncherHome(top)
+                                    val checked = confirmHome(target, 150L)
+                                    top = checked.first
+                                    home = checked.second
                                     via = "am"
                                 }
                                 if (!home) {
@@ -2304,33 +2392,38 @@ object CarUiCaster {
                                             5_000,
                                         )
                                     }.getOrNull()
-                                    amFlags = r?.ok == true
-                                    kotlinx.coroutines.delay(240)
-                                    top = currentTop(target)
-                                    home = DexWindowControl.isLauncherHome(top)
+                                    val text = ((r?.out ?: "") + "\n" + (r?.err ?: "")).lowercase()
+                                    val refused = "activity not started" in text || "delivered to currently running" in text
+                                    amFlags = r?.ok == true && !refused
+                                    val checked = confirmHome(target, 150L)
+                                    top = checked.first
+                                    home = checked.second
                                     via = "am_flags"
                                 }
                                 if (!home) {
                                     // 兜底 B：直接聚焦副屏 launcher Home 任务（不依赖 HOME 键路由到哪块屏）。
-                                    homeTaskId = runCatching { DexWindowControl.launcherHomeTaskId(target) }
-                                        .getOrDefault(-1)
+                                    if (homeTaskId <= 0) {
+                                        homeTaskId = runCatching { DexWindowControl.launcherHomeTaskId(target) }
+                                            .getOrDefault(-1)
+                                    }
                                     if (homeTaskId > 0) {
                                         val fr = runCatching {
                                             ShizukuTools.exec("am task focus $homeTaskId", 4_000)
                                         }.getOrNull()
-                                        homeFocus = "focus(exit=${fr?.code} out=${fr?.out?.trim()?.take(40)})"
-                                        kotlinx.coroutines.delay(220)
-                                        top = currentTop(target)
-                                        home = DexWindowControl.isLauncherHome(top)
+                                        homeFocus = (homeFocus?.plus("/") ?: "") +
+                                            "focus(exit=${fr?.code} out=${fr?.out?.trim()?.take(40)})"
+                                        val checked = confirmHome(target, 120L)
+                                        top = checked.first
+                                        home = checked.second
                                         via = "focus_home_task"
                                         if (!home) {
                                             val mr = runCatching {
                                                 ShizukuTools.exec("am task move-to-front $homeTaskId", 4_000)
                                             }.getOrNull()
                                             homeFocus += "/move(exit=${mr?.code})"
-                                            kotlinx.coroutines.delay(200)
-                                            top = currentTop(target)
-                                            home = DexWindowControl.isLauncherHome(top)
+                                            val checkedMove = confirmHome(target, 100L)
+                                            top = checkedMove.first
+                                            home = checkedMove.second
                                             via = "move_home_task"
                                         }
                                     }
@@ -2344,9 +2437,9 @@ object CarUiCaster {
                                             ShizukuTools.exec("am stack remove $topId", 5_000)
                                         }.getOrNull()
                                         removedTop = if (rr != null && rr.code == 0) topId else -1
-                                        kotlinx.coroutines.delay(260)
-                                        top = currentTop(target)
-                                        home = DexWindowControl.isLauncherHome(top)
+                                        val checked = confirmHome(target, 160L)
+                                        top = checked.first
+                                        home = checked.second
                                         via = "remove_top_task"
                                     }
                                 }
@@ -2520,6 +2613,13 @@ object CarUiCaster {
                 dexDisplay = target
                 lastDexTouchAt = SystemClock.uptimeMillis()
             }
+            val lockBarActive = DexLockTaskbar.isActiveFor(target)
+            val navAt = dexTaskbarNavAt(frame.x)
+            val inBarY = inTaskbar(frame.y)
+            val shadeVisible = DexDisplayState.notificationShadeVisible
+            // 通知/媒体面板打开时，底栏右侧是面板内容（媒体控件等），必须原样下发原生触摸；
+            // 之前这里仍把它当 DeX 桌面转成 mouseClick，媒体暂停键被鼠标注入误触成下一首。
+            val shadeBottomContent = shadeVisible && inBarY && navAt == null && !lockBarActive
             val event = DexTouchStateMachine.Event(
                 action = frame.masked,
                 pointerCount = frame.pointerCount,
@@ -2529,19 +2629,21 @@ object CarUiCaster {
                 // OVERLAY 原生 DeX 上，通知面板（Pot）与 Task Switcher 都是 launcher 的系统窗口，
                 // 与桌面一样只可靠响应鼠标：单击翻译成 mouseClick（坐标与桌面完全一致），
                 // 拖动仍由状态机在超过阈值后补发原生 DOWN 继续走触摸。
-                desktopVisible = !CarRecentsPanel.isOpen(target) && (DexDisplayState.desktopVisible ||
-                    (dexOverlayNative && (DexDisplayState.taskSwitcherVisible ||
-                        DexDisplayState.notificationShadeVisible))),
+                // 例外：通知面板底栏媒体区是面板内容，必须走原生触摸，不能转鼠标点击。
+                desktopVisible = !CarRecentsPanel.isOpen(target) && !shadeBottomContent &&
+                    (DexDisplayState.desktopVisible ||
+                        (dexOverlayNative && (DexDisplayState.taskSwitcherVisible ||
+                            shadeVisible))),
                 // 通知/媒体面板打开时，底部非导航区域属于面板内容（媒体控件等），必须走原生触摸；
                 // 左下角 BACK/HOME/RECENTS 三键仍由宿主接管，保证面板打开时也能返回/回桌面/切多任务。
                 // 锁屏补位任务栏激活时整条底栏都归补位栏（含图标区），即使状态残留为“面板打开”
                 // 或原生任务栏已被三星隐藏，也必须走宿主分发，不能把图标点击透传到栏后应用。
                 inTaskbar = shouldRouteBottomBar(
-                    inBarY = inTaskbar(frame.y),
-                    lockTaskbarActive = DexLockTaskbar.isActiveFor(target),
+                    inBarY = inBarY,
+                    lockTaskbarActive = lockBarActive,
                     dexOverlayNative = dexOverlayNative,
-                    shadeVisible = DexDisplayState.notificationShadeVisible,
-                    navColumn = dexTaskbarNavAt(frame.x) != null,
+                    shadeVisible = shadeVisible,
+                    navColumn = navAt != null,
                 ),
                 overlayContains = false,
             )

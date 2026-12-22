@@ -23,8 +23,10 @@ internal fun dexTaskbarNavAt(x: Int): DexTaskbarNav? = when (x) {
  *
  * - y 必须在底栏带内；
  * - 锁屏补位任务栏激活时整条底栏（三键 + 右侧图标）都由宿主接管，不依赖原生任务栏状态；
- * - 原生 DeX 覆盖层下始终按任务栏处理；
- * - 通知/媒体面板打开时只有左下三键归宿主，右侧保留给面板内容。
+ * - 通知/媒体面板打开时只有左下三键归宿主，右侧必须留给面板内容走原生触摸：
+ *   之前 `dexOverlayNative` 把整条底栏都截成任务栏鼠标点击，导致媒体控制被当鼠标事件，
+ *   点暂停会跳到下一首。
+ * - 面板关闭时底栏整条都按任务栏处理。
  */
 internal fun shouldRouteBottomBar(
     inBarY: Boolean,
@@ -32,7 +34,7 @@ internal fun shouldRouteBottomBar(
     dexOverlayNative: Boolean,
     shadeVisible: Boolean,
     navColumn: Boolean,
-): Boolean = inBarY && (lockTaskbarActive || dexOverlayNative || !shadeVisible || navColumn)
+): Boolean = inBarY && (lockTaskbarActive || !shadeVisible || navColumn)
 
 /**
  * DeX 投屏的触摸状态机（纯逻辑，不依赖 Android / Shizuku，可直接跑 JVM 单元测试）。

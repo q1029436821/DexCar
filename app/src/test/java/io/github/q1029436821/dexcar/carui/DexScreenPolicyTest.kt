@@ -18,28 +18,37 @@ class DexScreenPolicyTest {
     }
 
     @Test fun secondPowerPressOnHiddenSecureLockShowsLockScreenForUnlock() {
-        // 已隐藏的锁屏再次熄屏：用户按电源键希望看到锁屏并解锁，应先恢复原亮度再唤醒。
+        // 已隐藏的锁屏再次熄屏，且系统休眠原因明确是电源键：恢复原亮度唤醒锁屏。
         assertEquals(
             DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK,
-            DexScreenPolicy.beforeWake(screenOffEvent = true, hidden = true, keyguardShowing = true),
+            DexScreenPolicy.beforeWake(
+                screenOffEvent = true, hidden = true, keyguardShowing = true,
+                powerKeySleep = true,
+            ),
         )
     }
 
-    @Test fun inactiveRetryStillHidesWhenAlreadyHidden() {
+    @Test fun timeoutOrTouchDrivenInactiveKeepsScreenHidden() {
+        // 自动息屏/超时/Doze 没带电源键原因，即使 SCREEN_OFF 或 interactive=false 也必须保持隐藏。
         assertEquals(
             DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
-            DexScreenPolicy.beforeWake(screenOffEvent = false, hidden = true, keyguardShowing = true),
+            DexScreenPolicy.beforeWake(screenOffEvent = true, hidden = true, keyguardShowing = true),
+        )
+        assertEquals(
+            DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
+            DexScreenPolicy.beforeWake(
+                screenOffEvent = false, hidden = true, keyguardShowing = true,
+                interactive = false, withinGrace = false,
+            ),
         )
     }
 
     @Test fun staleScreenOffAfterSelfWakeKeepsScreenHidden() {
-        // 实测日志：首次熄屏 hideForLock 后紧接着发出 WAKEUP，旧 SCREEN_OFF 广播才到达，
-        // 此时系统已经 interactive=true；不能把它当成第二次按电源键而恢复亮度/释放 WakeLock。
         assertEquals(
             DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
             DexScreenPolicy.beforeWake(
                 screenOffEvent = true, hidden = true, keyguardShowing = true,
-                interactive = true, withinGrace = false,
+                interactive = true, withinGrace = false, powerKeySleep = true,
             ),
         )
     }
@@ -49,25 +58,21 @@ class DexScreenPolicyTest {
             DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK,
             DexScreenPolicy.beforeWake(
                 screenOffEvent = true, hidden = true, keyguardShowing = true,
-                interactive = false, withinGrace = true,
+                interactive = false, withinGrace = true, powerKeySleep = true,
             ),
         )
     }
 
-    @Test fun inactiveStateWithoutScreenOffBroadcastRequestsUnlockAfterGrace() {
-        // state_changed(interactive=false) 可能先于 SCREEN_OFF 广播被监控看到；宽限期结束后
-        // 已隐藏的锁屏变成非 interactive，只能是用户再次按电源键，应恢复亮度再唤醒。
-        assertEquals(
-            DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK,
-            DexScreenPolicy.beforeWake(
-                screenOffEvent = false, hidden = true, keyguardShowing = true,
-                interactive = false, withinGrace = false,
-            ),
-        )
+    @Test fun explicitPowerKeyReasonRecognizedFromPowerDump() {
+        assertTrue(DexScreenPolicy.explicitPowerKeySleep("mLastSleepReason=Power button\n"))
+        assertTrue(DexScreenPolicy.explicitPowerKeySleep("mLastSleepReason=POWER_BUTTON (1)\n"))
+        assertFalse(DexScreenPolicy.explicitPowerKeySleep("mLastSleepReason=Timeout\n"))
+        assertFalse(DexScreenPolicy.explicitPowerKeySleep("mLastSleepReason=Application\n"))
+        assertFalse(DexScreenPolicy.explicitPowerKeySleep("mWakefulness=Awake\n"))
+        assertFalse(DexScreenPolicy.explicitPowerKeySleep(""))
     }
 
     @Test fun settledUnlockRequirementBlocksWakeTransient() {
-        // WAKEUP 与 keyguard 状态更新之间存在短暂窗口；未稳定前不能恢复亮度。
         assertFalse(DexScreenPolicy.shouldRestoreForUse(
             interactive = true, keyguardShowing = false, deviceLocked = false, hidden = true,
             settled = false,
@@ -78,11 +83,9 @@ class DexScreenPolicyTest {
         assertTrue(DexScreenPolicy.shouldRestoreForUse(
             interactive = true, keyguardShowing = false, deviceLocked = false, hidden = true,
         ))
-        // 熄屏事件到达瞬间 keyguard 可能还没更新，interactive=false 时绝不能当作已解锁。
         assertFalse(DexScreenPolicy.shouldRestoreForUse(
             interactive = false, keyguardShowing = false, deviceLocked = false, hidden = true,
         ))
-        // 锁屏界面仍显示时保持隐藏，避免未解锁就闪亮锁屏。
         assertFalse(DexScreenPolicy.shouldRestoreForUse(
             interactive = true, keyguardShowing = true, deviceLocked = true, hidden = true,
         ))

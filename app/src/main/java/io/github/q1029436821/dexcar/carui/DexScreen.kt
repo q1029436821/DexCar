@@ -252,9 +252,13 @@ internal object DexScreenPolicy {
 
     /**
      * 熄屏保活即将唤醒框架前，决定隐藏还是显示锁屏：
-     * - 已处于隐藏锁屏、keyguard 仍在，且再次收到熄屏事件：用户再次按电源键/亮屏想解锁，
-     *   先恢复原亮度再唤醒，避免黑屏上无法输入 PIN。
-     * - 其余情况（首次按电源键锁屏、自动息屏）：先隐藏再唤醒。
+     * - 已处于隐藏锁屏且明确是用户按电源键熄屏/亮屏（[powerKeySleep] 为 true）时，
+     *   才先恢复原亮度再唤醒，避免黑屏上无法输入 PIN；
+     * - 其余情况（首次按电源键锁屏、自动息屏、超时、Doze、车机触摸引起的状态抖动）：
+     *   一律先隐藏再唤醒，避免手机在车机操作期间突然亮屏。
+     *
+     * 旧实现把 `interactive=false` / 任意 `SCREEN_OFF` 都当成“再次按电源键”，但系统自动息屏
+     * 也会产生同样状态，导致锁屏保活每次超时都把手机点亮，随后解锁让车机任务栏被收起。
      */
     fun beforeWake(
         screenOffEvent: Boolean,
@@ -262,6 +266,7 @@ internal object DexScreenPolicy {
         keyguardShowing: Boolean,
         interactive: Boolean? = null,
         withinGrace: Boolean = false,
+        powerKeySleep: Boolean = false,
     ): BeforeWake {
         // 自己刚把屏幕 WAKEUP 后的唤醒宽限期内，排队到达的 SCREEN_OFF / 非 interactive
         // 事件属于上一次熄屏的滞后广播，不能当成“用户再次按电源键解锁”，否则会把
@@ -270,8 +275,23 @@ internal object DexScreenPolicy {
         // 系统已经 interactive（例如 WAKEUP 已生效后才收到旧 SCREEN_OFF 广播）时同样
         // 不是新的解锁请求；保持隐藏，等待真正的熄屏/解锁状态。
         if (interactive == true) return BeforeWake.HIDE_FOR_LOCK
-        return if (screenOffEvent || interactive == false) BeforeWake.SHOW_FOR_UNLOCK
-        else BeforeWake.HIDE_FOR_LOCK
+        return if (powerKeySleep) BeforeWake.SHOW_FOR_UNLOCK else BeforeWake.HIDE_FOR_LOCK
+    }
+
+    /**
+     * 从 `dumpsys power` 的休眠原因里识别“用户明确按电源键”。
+     * 只有正向识别到电源键才允许显示锁屏；输出缺失/超时/超时息屏/应用熄屏都按否处理，
+     * 宁可保持隐藏也不能让自动息屏把手机点亮。
+     */
+    fun explicitPowerKeySleep(powerDump: String): Boolean {
+        if (powerDump.isBlank()) return false
+        return powerDump.lineSequence()
+            .filter { it.contains("SleepReason", ignoreCase = true) || it.contains("sleep_reason", ignoreCase = true) }
+            .map { it.substringAfter('=', it).lowercase() }
+            .any { value ->
+                "power button" in value || "power_button" in value ||
+                    "power key" in value || "power_key" in value || "powerkey" in value
+            }
     }
 
     /**

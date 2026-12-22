@@ -88,12 +88,22 @@ class DexLockTaskbarLayoutTest {
                 navColumn = true,
             ),
         )
-        assertTrue(
+        // 原生覆盖层下也一样：面板打开时右侧媒体区不能被任务栏截走，否则暂停会被当鼠标点成下一首。
+        assertFalse(
             shouldRouteBottomBar(
                 inBarY = true,
                 lockTaskbarActive = false,
                 dexOverlayNative = true,
                 shadeVisible = true,
+                navColumn = false,
+            ),
+        )
+        assertTrue(
+            shouldRouteBottomBar(
+                inBarY = true,
+                lockTaskbarActive = false,
+                dexOverlayNative = true,
+                shadeVisible = false,
                 navColumn = false,
             ),
         )

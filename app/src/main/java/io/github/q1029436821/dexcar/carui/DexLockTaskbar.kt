@@ -223,6 +223,7 @@ internal object DexLockTaskbar {
         while (refreshRequests.tryReceive().isSuccess) Unit
         refreshJob = io.launch {
             var firstLoad = true
+            var emptyAttempts = 0
             while (isActive) {
                 val startedAt = SystemClock.uptimeMillis()
                 val tasks = try {
@@ -254,13 +255,19 @@ internal object DexLockTaskbar {
                     true
                 }
                 if (firstLoad && refreshed) {
-                    firstLoad = false
-                    DexCarRepo.log(
-                        "CARUI: lock_taskbar loaded display=$displayId items=${items.size} " +
-                            "active=${active ?: "none"} costMs=$costMs",
-                    )
+                    emptyAttempts++
+                    // 锁屏瞬间任务列表可能还没稳定（首读经常 items=0），若立刻转入 12 秒周期，
+                    // 用户会看到一条只有三键、没有应用图标的“空任务栏”。空列表时 600ms 快速重试。
+                    if (items.isNotEmpty() || emptyAttempts >= 4) {
+                        firstLoad = false
+                        DexCarRepo.log(
+                            "CARUI: lock_taskbar loaded display=$displayId items=${items.size} " +
+                                "active=${active ?: "none"} costMs=$costMs attempts=$emptyAttempts",
+                        )
+                    }
                 }
-                withTimeoutOrNull(REFRESH_PERIOD_MS) { refreshRequests.receive() }
+                val waitMs = if (firstLoad && items.isEmpty()) 600L else REFRESH_PERIOD_MS
+                withTimeoutOrNull(waitMs) { refreshRequests.receive() }
             }
         }
     }
