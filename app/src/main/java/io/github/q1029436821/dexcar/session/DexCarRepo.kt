@@ -640,6 +640,9 @@ object DexCarRepo {
     /** 当前车机档案（设置里可切换；每次连接重新读取）。 */
     @Volatile private var sessionProfile: HeadUnitProfile? = null
     internal fun isBmwId85CallSession(): Boolean = sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.BMW_ID85.id
+    internal fun isDexCallSession(): Boolean =
+        sessionLive.get() && sessionProfile?.id == HeadUnitProfiles.M11PRO.id &&
+            sessionCarSource == "dex" && sessionSelfCallAudio
     private val headUnitProfile: HeadUnitProfile
         get() = sessionProfile ?: HeadUnitProfiles.current().withConnectionSettings()
 
@@ -1599,6 +1602,10 @@ object DexCarRepo {
         sessionSelfCallAudio = CarLifeSourcePolicy.allowsSelfCallAudio(sessionCarSource, SettingsStore.selfCallAudio, ShizukuTools.isReady)
         sessionCallAudioEnabled = sessionSelfCallAudio ||
             CarLifeSourcePolicy.allowsCallAudio(sessionCarSource, SettingsStore.systemCarLifeCallAudio, ShizukuTools.isReady)
+        if (sessionSelfCallAudio) {
+            log("CALL: self call audio enabled source=$sessionCarSource profile=${profile.id}")
+            scope.launch { ensureCallPermissions(context) }
+        }
         hudSessionEnabled = true
         io.github.q1029436821.dexcar.navigation.NavigationSources.clear()
         sessionIdentity = null
@@ -9487,6 +9494,46 @@ object DexCarRepo {
             }
         })
         log("SYSTEM-CARLIFE: attempt=$attempt 车联入口请求 $status")
+    }
+
+    /**
+     * 完整 DeX 的车机通话需要读电话状态、拨号/接听、联系人/通话记录，以及系统通话管理权限。
+     * Shizuku 已在本机会话中授权时顺手补齐；任一权限被系统拒绝都不影响投屏与媒体音频。
+     */
+    private suspend fun ensureCallPermissions(context: Context) {
+        val pkg = context.packageName
+        val permissions = listOf(
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.CALL_PHONE,
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_CALL_LOG,
+        )
+        for (permission in permissions) {
+            if (ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED) continue
+            val result = runCatching {
+                ShizukuTools.exec(
+                    "pm grant ${io.github.q1029436821.dexcar.shizuku.shellQuote(pkg)} $permission",
+                    4_000,
+                )
+            }.getOrNull()
+            val granted = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            log("CALL-PERM: $permission granted=$granted code=${result?.code} err=${result?.err?.trim()?.take(120).orEmpty()}")
+        }
+        if (!io.github.q1029436821.dexcar.iap2.Iap2InCallService.hasManageOngoingCallsPermission(context)) {
+            val result = runCatching {
+                ShizukuTools.exec(
+                    "appops set ${io.github.q1029436821.dexcar.shizuku.shellQuote(pkg)} MANAGE_ONGOING_CALLS allow",
+                    4_000,
+                )
+            }.getOrNull()
+            kotlinx.coroutines.delay(120)
+            val allowed = io.github.q1029436821.dexcar.iap2.Iap2InCallService
+                .hasManageOngoingCallsPermission(context)
+            log("CALL-PERM: MANAGE_ONGOING_CALLS allowed=$allowed code=${result?.code} err=${result?.err?.trim()?.take(120).orEmpty()}")
+        }
+        val access = io.github.q1029436821.dexcar.iap2.Iap2InCallService.access(context)
+        log("CALL-PERM: state phone=${access.phoneState} call=${access.callPhone} manage=${access.manageOngoingCalls} companion=${CarCompanionWake.isAssociated(context)}")
     }
 
     internal suspend fun launchCarWith(

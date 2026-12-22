@@ -103,7 +103,7 @@ internal class Iap2CallStateSource(private val fastInitialSample: Boolean = fals
                     val telecomCalls = companionContext?.let { Iap2InCallService.snapshot() }
                     active.mayReadTelecomCalls = companionContext != null &&
                         Iap2InCallService.hasPhoneStatePermission(companionContext) &&
-                        (telecomCalls == null || Iap2InCallService.hasManageOngoingCallsPermission(companionContext))
+                        (telecomCalls != null || Iap2InCallService.hasManageOngoingCallsPermission(companionContext))
                     val calls = telecomCalls.takeIf { active.mayReadTelecomCalls }
                     val state = if (calls != null) {
                         calls.firstOrNull()?.state ?: Iap2CallState.DISCONNECTED

@@ -135,6 +135,7 @@ fun SettingsScreen(
         ) {
             CarSection(startup, linkConnected) { showPicker = true }
             DisplaySection(linkConnected)
+            CallSection(linkConnected)
             AppearanceSection()
             UpdateSection()
             LogSection { showLogs = true }
@@ -269,6 +270,31 @@ private fun DisplaySection(connected: Boolean) {
         )
         Text(
             "默认关闭。开启后连接 DeX 时自动以全屏打开所选地图；可正常全屏使用、返回或关闭，关闭地图回到桌面后不会再次自动拉起。若未安装所选地图会自动跳过。",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
+    }
+}
+
+@Composable
+private fun CallSection(connected: Boolean) {
+    val revision = SettingsRevision.value
+    var enabled by remember(revision) { mutableStateOf(SettingsStore.selfCallAudio) }
+    SectionLabel("通话")
+    GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+        SwitchLine(
+            title = "车机通话（蜂窝 + 微信）",
+            checked = enabled,
+            enabled = !connected,
+            onCheckedChange = {
+                enabled = it
+                SettingsStore.selfCallAudio = it
+                SettingsRevision.bump()
+            },
+        )
+        Text(
+            "使用 CarPlay 通话界面与车机麦克风/扬声器接听电话，并把微信语音/视频通话声音改道到车机。" +
+                "需要 Shizuku 已授权；改动在下次连接生效。若车机蓝牙 HFP 仍在线，系统可能优先走蓝牙电话。",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )

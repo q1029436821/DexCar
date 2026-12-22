@@ -33,7 +33,7 @@ internal object CarLifeSourcePolicy {
         source == "carwith" || source == "system_carlife" && systemCallAudio && shizukuReady
 
     fun allowsSelfCallAudio(source: String, enabled: Boolean, shizukuReady: Boolean) =
-        enabled && shizukuReady && source == "car_ui"
+        enabled && shizukuReady && (source == "car_ui" || source == "dex")
 
     fun shouldReopen(source: String, startup: Boolean) =
         source == "carwith" || source == "system_carlife" && startup

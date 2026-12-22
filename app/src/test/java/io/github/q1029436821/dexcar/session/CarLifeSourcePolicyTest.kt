@@ -88,6 +88,12 @@ class CarLifeSourcePolicyTest {
         assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("system_carlife", true, shizukuReady = true))
     }
 
+    @Test fun fullDexSessionCanUseSelfCallAudioWhenOptedInAndShizukuIsReady() {
+        assertTrue(CarLifeSourcePolicy.allowsSelfCallAudio("dex", true, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("dex", false, shizukuReady = true))
+        assertFalse(CarLifeSourcePolicy.allowsSelfCallAudio("dex", true, shizukuReady = false))
+    }
+
     private val first="10:11:12:13:14:15"
     private val second="20:21:22:23:24:25"
     @Test fun onlyCarLifeSourcesUseTheGatewayAndSupplyLinkTrips() {

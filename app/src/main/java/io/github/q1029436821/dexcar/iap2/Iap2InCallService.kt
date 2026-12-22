@@ -251,9 +251,14 @@ class Iap2InCallService : InCallService() {
                 fun mayApply() = millis() - received < 1_000 && active === service && reports.value == expected && current()
                 try {
                     runCatching {
-                        if (mayApply() && access(context).allows(command) && mayApply()) {
-                            if (command is Iap2CallCommand.Dial) dial(context, command.number, ::mayApply)
-                            else service?.perform(command, ::mayApply)
+                        if (mayApply()) {
+                            if (command is Iap2CallCommand.Dial) {
+                                if (access(context).allows(command) && mayApply()) dial(context, command.number, ::mayApply)
+                            } else {
+                                // Telecom only binds this service after granting call access. The bound Call
+                                // objects remain authoritative even if the app-op readback lags behind.
+                                service?.perform(command, ::mayApply)
+                            }
                         }
                     }
                 } finally {
@@ -278,7 +283,7 @@ class Iap2InCallService : InCallService() {
             }
             if (!handler.post {
                 fun mayPlay() = active === service && service.dtmfCallScope === callScope &&
-                    access(context).canManage && current() && callScope.accepts(startedAtMillis, millis())
+                    current() && callScope.accepts(startedAtMillis, millis())
                 try {
                     runCatching { if (mayPlay()) service.playDtmf(command, targetId, ::mayPlay) }
                 } finally {

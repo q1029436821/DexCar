@@ -336,7 +336,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                                                        offer: IWechatAudioOffer): Array<ParcelFileDescriptor>? {
         val context = appContext ?: return null
         if (android.os.Binder.getCallingUid() != context.applicationInfo.uid || !acceptsCallAudio() ||
-            Build.VERSION.SDK_INT < 37 || Process.myUid() != 2000 || wechatUid < 10000) return null
+            Build.VERSION.SDK_INT < 31 || Process.myUid() != 2000 || wechatUid < 10000) return null
         val identity = android.os.Binder.clearCallingIdentity()
         return try {
             if (context.packageManager.getApplicationInfo("com.tencent.mm", 0).uid != wechatUid) return null

@@ -145,9 +145,11 @@ object WifiIap2Bridge {
         // Reserve one slot for the ordered screen SETUP signal.
         val input = ArrayBlockingQueue<Input>(65)
         @Volatile var closed = false
-        private val callControlEnabled = profileId == "bmw_id85" && DexCarRepo.isBmwId85CallSession()
+        private val callControlEnabled = profileId == "mrkoo_m11pro" && DexCarRepo.isDexCallSession() ||
+            profileId == "bmw_id85" && DexCarRepo.isBmwId85CallSession()
         private val sampleClassicProfiles = profileId == "bmw_id85" && deviceUuidProfileId == "bmw_id85"
-        private val bmwNavigationReplay = callControlEnabled || profileId == "bmw_id6" || profileId == "bmw_id9"
+        private val bmwNavigationReplay = profileId == "bmw_id85" && DexCarRepo.isBmwId85CallSession() ||
+            profileId == "bmw_id6" || profileId == "bmw_id9"
         val verifiedMfiKey get() = protocol.verifiedMfiKey
         private val protocol = WifiIap2Protocol(deviceId, { DexCarRepo.log("WIFI-IAP#$id: $it") },
             navigationEnabled = { DexCarRepo.hudNavigationAllowed },

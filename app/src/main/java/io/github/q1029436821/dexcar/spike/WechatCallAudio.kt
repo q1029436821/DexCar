@@ -71,55 +71,73 @@ internal class WechatCallAudio(
         }, "dexcar-wechat").start()
     }
 
-    // Scope both policies to WeChat. Explicit builders supply the shell attribution on Android 17.
+    // Scope both policies to WeChat. Android 17 adds explicit Builder overloads; older releases use
+    // the original one-argument AudioPolicy endpoints with the shell-attributed AudioManager.
     private fun endpoint(input: Boolean, cleanup: PlaybackCaptureCleanup): Any {
-        if (Build.VERSION.SDK_INT < 37) error("WeChat redirection requires Android 17")
+        if (Build.VERSION.SDK_INT < 31) error("WeChat redirection requires Android 12+")
         fun cls(name: String) = Class.forName("android.media.audiopolicy.$name")
-        val rule = cls("AudioMixingRule")
-        val rb = cls("AudioMixingRule\$Builder")
-        val mix = cls("AudioMix")
-        val mb = cls("AudioMix\$Builder")
-        val policy = cls("AudioPolicy")
-        val pb = cls("AudioPolicy\$Builder")
+        val ruleClass = cls("AudioMixingRule")
+        val ruleBuilderClass = cls("AudioMixingRule\$Builder")
+        val mixClass = cls("AudioMix")
+        val mixBuilderClass = cls("AudioMix\$Builder")
+        val policyClass = cls("AudioPolicy")
+        val policyBuilderClass = cls("AudioPolicy\$Builder")
         val int = Int::class.javaPrimitiveType
-        val builder = rb.getConstructor().newInstance()
-        val add = rb.getMethod("addMixRule", int, Any::class.java)
+        val ruleBuilder = ruleBuilderClass.getConstructor().newInstance()
+        val add = ruleBuilderClass.getMethod("addMixRule", int, Any::class.java)
         val attr = AudioAttributes.Builder()
         AudioAttributes.Builder::class.java.getMethod("setForCallRedirection").invoke(attr)
         if (input) {
             AudioAttributes.Builder::class.java.getMethod("setCapturePreset", int)
                 .invoke(attr, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-            add.invoke(builder, rule.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null), attr.build())
+            add.invoke(ruleBuilder, ruleClass.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null), attr.build())
         } else {
-            val byUsage = rule.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
-            add.invoke(builder, byUsage, attr.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build())
-            add.invoke(builder, byUsage, attr.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING).build())
+            val byUsage = ruleClass.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null)
+            add.invoke(ruleBuilder, byUsage, attr.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build())
+            add.invoke(ruleBuilder, byUsage, attr.setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING).build())
         }
-        add.invoke(builder, rule.getField("RULE_MATCH_UID").getInt(null), uid)
+        add.invoke(ruleBuilder, ruleClass.getField("RULE_MATCH_UID").getInt(null), uid)
         val format = AudioFormat.Builder().setSampleRate(24000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-        val mixBuilder = mb.getConstructor(rule).newInstance(rb.getMethod("build").invoke(builder))
-        mb.getMethod("setRouteFlags", int).invoke(mixBuilder, mix.getField("ROUTE_FLAG_LOOP_BACK").getInt(null))
-        mb.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
-        val endpoint = mb.getMethod("build").invoke(mixBuilder)
-        val policies = pb.getConstructor(Context::class.java).newInstance(shell)
-        pb.getMethod("addMix", mix).invoke(policies, endpoint)
-        val registration = pb.getMethod("build").invoke(policies)
-        check(AudioManager::class.java.getMethod("registerAudioPolicy", policy).invoke(audio, registration) == 0)
-        cleanup.own { AudioManager::class.java.getMethod("unregisterAudioPolicy", policy).invoke(audio, registration) }
-        return if (input) {
-            val track = policy.getMethod("createAudioTrackSource", mix, AudioTrack.Builder::class.java)
-                .invoke(registration, endpoint, AudioTrack.Builder().setContext(shell)) as AudioTrack
+        val mixBuilder = mixBuilderClass.getConstructor(ruleClass).newInstance(ruleBuilderClass.getMethod("build").invoke(ruleBuilder))
+        mixBuilderClass.getMethod("setRouteFlags", int).invoke(mixBuilder, mixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null))
+        mixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, format)
+        val mixObject = mixBuilderClass.getMethod("build").invoke(mixBuilder)
+        val policyBuilder = policyBuilderClass.getConstructor(Context::class.java).newInstance(shell)
+        policyBuilderClass.getMethod("addMix", mixClass).invoke(policyBuilder, mixObject)
+        val registration = policyBuilderClass.getMethod("build").invoke(policyBuilder)
+        check(AudioManager::class.java.getMethod("registerAudioPolicy", policyClass).invoke(audio, registration) == 0)
+        cleanup.own { AudioManager::class.java.getMethod("unregisterAudioPolicy", policyClass).invoke(audio, registration) }
+        val createName = if (input) "createAudioTrackSource" else "createAudioRecordSink"
+        val endpoint = if (input) {
+            val builderClass = AudioTrack.Builder::class.java
+            runCatching {
+                val builder = AudioTrack.Builder()
+                runCatching { builderClass.getMethod("setContext", Context::class.java).invoke(builder, shell) }
+                policyClass.getMethod(createName, mixClass, builderClass).invoke(registration, mixObject, builder)
+            }.getOrElse {
+                policyClass.getMethod(createName, mixClass).invoke(registration, mixObject)
+            }
+        } else {
+            val builderClass = AudioRecord.Builder::class.java
+            runCatching {
+                val builder = AudioRecord.Builder()
+                runCatching { builderClass.getMethod("setContext", Context::class.java).invoke(builder, shell) }
+                policyClass.getMethod(createName, mixClass, builderClass).invoke(registration, mixObject, builder)
+            }.getOrElse {
+                policyClass.getMethod(createName, mixClass).invoke(registration, mixObject)
+            }
+        }
+        if (input) {
+            val track = endpoint as AudioTrack
             cleanup.own { track.release() }
             track.play()
-            track
-        } else {
-            val record = policy.getMethod("createAudioRecordSink", mix, AudioRecord.Builder::class.java)
-                .invoke(registration, endpoint, AudioRecord.Builder().setContext(shell)) as AudioRecord
-            cleanup.own { record.release() }
-            record.startRecording()
-            record
+            return track
         }
+        val record = endpoint as AudioRecord
+        cleanup.own { record.release() }
+        record.startRecording()
+        return record
     }
 
     private fun ready(rec: AudioRecord, tr: AudioTrack): Boolean {

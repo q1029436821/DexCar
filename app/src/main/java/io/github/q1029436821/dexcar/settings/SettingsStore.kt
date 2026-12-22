@@ -564,9 +564,9 @@ object SettingsStore {
         get() = p().getBoolean("system_carlife_call_audio", false)
         set(value) = p().edit().putBoolean("system_carlife_call_audio", value).apply()
 
-    // Retain the stored opt-in from versions that offered this only on BMW ID8.5.
+    // Default-on for full DeX CarPlay sessions; upgrades that previously wrote false keep their choice.
     var selfCallAudio: Boolean
-        get() = p().getBoolean("bmw_id85_self_call_audio", false)
+        get() = p().getBoolean("bmw_id85_self_call_audio", true)
         set(value) = p().edit().putBoolean("bmw_id85_self_call_audio", value).apply()
 
     // The retired self-rendered speech experiment also gates incoming native callbacks.
