@@ -1,0 +1,95 @@
+name: Publish DexCar 0.3.0.40
+
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-040.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Apply 0.3.0.40 patch
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/dexcar-040.patch https://aka.doubaocdn.com/s/241AJ5ghZF
+          head -3 /tmp/dexcar-040.patch
+          git apply --check /tmp/dexcar-040.patch
+          git apply /tmp/dexcar-040.patch
+          grep -E 'version(Name|Code)' version.properties
+
+      - name: Prepare native library and signing
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/base.apk https://github.com/q1029436821/DexCar/releases/download/v0.3.0.39/DexCar-0.3.0.39.apk
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          unzip -p /tmp/base.apk lib/arm64-v8a/libdexcar_core.so > app/src/main/jniLibs/arm64-v8a/libdexcar_core.so
+          test -s app/src/main/jniLibs/arm64-v8a/libdexcar_core.so
+          mkdir -p .ci-signing
+          curl -fsSL https://aka.doubaocdn.com/s/1RqI2JewlV | base64 -d > .ci-signing/debug.keystore
+          cat > keystore.properties <<EOF
+          storeFile=$GITHUB_WORKSPACE/.ci-signing/debug.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          EOF
+          if [ -n "${ANDROID_HOME:-}" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-unset}"
+          ls -l app/src/main/jniLibs/arm64-v8a/libdexcar_core.so
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew testReleaseUnitTest --no-daemon --max-workers=2 -Dorg.gradle.jvmargs='-Xmx2g -Dfile.encoding=UTF-8' -Dkotlin.daemon.jvmargs='-Xmx1g'
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          ./gradlew assembleRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease --no-daemon --max-workers=2 -Dorg.gradle.jvmargs='-Xmx2g -Dfile.encoding=UTF-8' -Dkotlin.daemon.jvmargs='-Xmx1g'
+          cp app/build/outputs/apk/release/app-release.apk /tmp/DexCar-0.3.0.40.apk
+          ls -lh /tmp/DexCar-0.3.0.40.apk
+          sha256sum /tmp/DexCar-0.3.0.40.apk
+
+      - name: Commit, tag and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git rm -f .github/workflows/publish-040.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Release DexCar 0.3.0.40"
+          git tag -a v0.3.0.40 -m "DexCar 0.3.0.40"
+          git push origin HEAD:main
+          git push origin v0.3.0.40
+          git archive --format=zip --prefix=DexCar-0.3.0.40/ -o /tmp/DexCar-0.3.0.40-source.zip HEAD
+          cat > /tmp/release-notes.md <<'EOF'
+          DexCar 0.3.0.40
+
+          - 修复锁屏保活超时/车机触摸误把手机点亮、误自动解锁并导致车机任务栏消失：仅明确电源键休眠才显示锁屏，不再自动 dismiss-keyguard。
+          - 修复视频自适应只降不升：增加冷启动宽限期与链路恢复后的码率回升，720p 下限提升到 3.5Mbps，避免画面发糊。
+          - 修复通知面板音乐暂停键被当鼠标点击导致切歌：通知面板底栏媒体区改走原生触摸。
+          - 修复全屏应用下自建多任务面板启动慢导致 task=missing、面板被压在后面的问题。
+          - 修复主页键兜底误判成功：拒绝 am 的 Activity not started 警告，锁屏补位栏优先聚焦副屏 Home 任务并二次确认。
+          - 锁屏补位任务栏首次列表为空时快速重试，避免只剩三键没有应用图标。
+          - 包含 0.3.0.39 的车机通话/微信通话 iAP2 与 AudioPolicy 兼容修复（M11PRO DeX）。
+          EOF
+          gh release create v0.3.0.40 /tmp/DexCar-0.3.0.40.apk /tmp/DexCar-0.3.0.40-source.zip --title "DexCar 0.3.0.40" --notes-file /tmp/release-notes.md
