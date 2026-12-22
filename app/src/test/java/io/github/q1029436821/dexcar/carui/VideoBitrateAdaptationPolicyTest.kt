@@ -220,6 +220,33 @@ class VideoBitrateAdaptationPolicyTest {
     }
 
     @Test
+    fun `high delivery ratio suppresses false-positive rtt or moderate queue congestion`() {
+        val policy = newPolicy()
+        // 16:11:22 log case: delivery=20915kbps >> sent=3692kbps, rtt=173ms, outq=40KB
+        assertNull(policy.onSample(1_000, 500_000, 200, 100, 1, 4_050_000, 3_692_000,
+            rttUs = 173_000, deliveryBytesPerSec = 2_614_375, queuedBytes = 40_960))
+        assertNull(policy.onSample(2_000, 1_000_000, 200, 130, 1, 4_050_000, 3_692_000,
+            rttUs = 173_000, deliveryBytesPerSec = 2_614_375, queuedBytes = 40_960))
+        // 15:55:43 log case: delivery=13721kbps >> sent=2634kbps, rtt=13ms, outq=413KB
+        assertNull(policy.onSample(3_000, 1_500_000, 200, 160, 1, 6_500_000, 2_634_000,
+            rttUs = 13_000, deliveryBytesPerSec = 1_715_125, queuedBytes = 422_912))
+        assertNull(policy.onSample(4_000, 2_000_000, 200, 190, 1, 6_500_000, 2_634_000,
+            rttUs = 13_000, deliveryBytesPerSec = 1_715_125, queuedBytes = 422_912))
+    }
+
+    @Test
+    fun `severe queue with high rtt still triggers congestion even when delivery looks high`() {
+        val policy = newPolicy()
+        // 16:14:46 log case: delivery=4861kbps, sent=3444kbps, rtt=279ms, outq=333KB (> 2 * 160KB)
+        assertNull(policy.onSample(1_000, 500_000, 200, 100, 1, 3_553_000, 3_444_000,
+            rttUs = 279_000, deliveryBytesPerSec = 607_625, queuedBytes = 340_992))
+        val target = policy.onSample(2_000, 1_000_000, 200, 130, 1, 3_553_000, 3_444_000,
+            rttUs = 279_000, deliveryBytesPerSec = 607_625, queuedBytes = 340_992)
+        assertNotNull(target)
+        assertEquals(VideoBitrateAdaptationPolicy.TRIGGER_CONGESTION, policy.lastTrigger)
+    }
+
+    @Test
     fun `recovery never exceeds ceiling or target when link is only barely healthy`() {
         val policy = newRecoveryPolicy()
         assertNull(policy.onSample(0, 0, 200, 0, 1, 2_000_000, 2_000_000, maxBitrate = 2_500_000))

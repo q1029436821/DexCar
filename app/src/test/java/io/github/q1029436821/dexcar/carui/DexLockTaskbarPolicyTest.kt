@@ -77,4 +77,46 @@ class DexLockTaskbarPolicyTest {
             ))
         }
     }
+
+    @Test fun desktopWithVisibleNativeNavBarHidesLockTaskbarWhileLocked() {
+        assertFalse(DexLockTaskbarPolicy.nextVisible(
+            currentlyVisible = true,
+            projectionActive = true,
+            displayId = 6,
+            keyguardShowing = true,
+            deviceLocked = true,
+            interactive = true,
+            settledUnlocked = false,
+            desktopVisible = true,
+            nativeNavBarVisible = true,
+        ))
+    }
+
+    @Test fun desktopWithoutVisibleNativeNavBarKeepsLockTaskbarAsFallback() {
+        assertTrue(DexLockTaskbarPolicy.nextVisible(
+            currentlyVisible = false,
+            projectionActive = true,
+            displayId = 6,
+            keyguardShowing = true,
+            deviceLocked = true,
+            interactive = true,
+            settledUnlocked = false,
+            desktopVisible = true,
+            nativeNavBarVisible = false,
+        ))
+    }
+
+    @Test fun nonDesktopAppWithVisibleNativeNavBarKeepsLockTaskbarWhileLocked() {
+        assertTrue(DexLockTaskbarPolicy.nextVisible(
+            currentlyVisible = false,
+            projectionActive = true,
+            displayId = 6,
+            keyguardShowing = true,
+            deviceLocked = true,
+            interactive = true,
+            settledUnlocked = false,
+            desktopVisible = false,
+            nativeNavBarVisible = true,
+        ))
+    }
 }

@@ -268,4 +268,26 @@ class ProjectedActivityDiagnosticsTest {
         assertFalse(state.notificationShade)
         assertFalse(state.taskSwitcher)
     }
+
+    @Test fun detectsVisibleNativeNavigationBarPanelOnTargetDisplayOnly() {
+        val windows = """
+            Window #0 Window{aaa u0 DexCarLockTaskbar}:
+              mDisplayId=6
+              mOwnerUid=10300 package=io.github.q1029436821.dexcar
+              mAttrs={(0,664)(fillx56) ty=PRESENTATION}
+              isVisible=true
+            Window #1 Window{bbb u0 Taskbar}:
+              mDisplayId=6
+              mOwnerUid=10100 package=com.sec.android.app.launcher
+              mAttrs={(0,664)(fillx56) ty=NAVIGATION_BAR_PANEL}
+              isVisible=true
+            Window #2 Window{ccc u0 Taskbar}:
+              mDisplayId=9
+              mOwnerUid=10100 package=com.sec.android.app.launcher
+              mAttrs={(0,664)(fillx56) ty=NAVIGATION_BAR_PANEL}
+              isVisible=false
+        """.trimIndent()
+        assertTrue(ProjectedActivityDiagnostics.hasVisibleNativeNavigationBar(windows, 6))
+        assertFalse(ProjectedActivityDiagnostics.hasVisibleNativeNavigationBar(windows, 9))
+    }
 }

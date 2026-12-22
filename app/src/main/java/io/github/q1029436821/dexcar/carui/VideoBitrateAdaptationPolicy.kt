@@ -117,8 +117,17 @@ internal class VideoBitrateAdaptationPolicy(
         // 持续收包而看起来正常，但 RTT 已明显膨胀时 Wi-Fi 上行队列已被视频塞满，必须
         // 先降视频码率，避免随后音频 UDP 发送缓冲溢出。
         if (measuredSentBps > 0L && writtenFrames >= MIN_FRAMES_PER_WINDOW) {
-            val congested = (rttUs != null && rttUs >= congestionRttUs) ||
-                (queuedBytes != null && queuedBytes >= congestionQueuedBytes)
+            val deliveryBits = deliveryBytesPerSec?.takeIf { it > 0L }?.let { it * 8L }
+            val highRtt = rttUs != null && rttUs >= congestionRttUs
+            val highQueue = queuedBytes != null && queuedBytes >= congestionQueuedBytes
+            val severeQueueWithHighRtt = highRtt && queuedBytes != null && queuedBytes >= (congestionQueuedBytes * 3L) / 2L
+            val deliveryClearlyHealthy = deliveryBits != null &&
+                deliveryBits >= (measuredSentBps * DELIVERY_HEALTHY_RATIO).toLong()
+            val congested = if (deliveryClearlyHealthy) {
+                severeQueueWithHighRtt
+            } else {
+                highRtt || highQueue
+            }
             if (congested) {
                 congestionStreak++
                 healthySince = -1L
@@ -127,7 +136,6 @@ internal class VideoBitrateAdaptationPolicy(
             }
             if (congestionStreak >= congestionStreakNeeded &&
                 now - lastCongestionAdjustAt >= congestionCooldownMs) {
-                val deliveryBits = deliveryBytesPerSec?.takeIf { it > 0L }?.let { it * 8L }
                 val proposed = minOf(
                     (currentBitrate * congestionStepFactor).toLong(),
                     deliveryBits?.let { (it * congestionHeadroom).toLong() } ?: Long.MAX_VALUE,
@@ -254,5 +262,6 @@ internal class VideoBitrateAdaptationPolicy(
         private const val MIN_FRAMES_PER_WINDOW = 10L
         private const val MAX_WINDOW_STALE_FACTOR = 3L
         private const val MIN_STEP_BPS = 250_000L
+        private const val DELIVERY_HEALTHY_RATIO = 1.20
     }
 }

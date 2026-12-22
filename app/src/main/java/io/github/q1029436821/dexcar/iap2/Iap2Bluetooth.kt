@@ -335,6 +335,7 @@ class Iap2Bluetooth internal constructor(
 
     @Volatile
     private var lastFailureLogAt = 0L
+    @Volatile private var nextOutboundRetryDelayMs = RETRY_DELAY_MILLIS
 
     /** 「档案不要求断配置文件」只打一行日志。 */
     @Volatile
@@ -512,12 +513,13 @@ class Iap2Bluetooth internal constructor(
                 val previous = lastErrorAt[stage]
                 if (previous == null || now - previous >= 30_000) {
                     val operation = if (stage == RecoveringListener.FailureStage.REGISTER) "SDP 注册失败" else "RFCOMM accept 失败"
+                    val delayHint = if (!adapter.isEnabled) "15s" else "1s"
                     log("BT: $operation bluetooth_id=$bluetoothId generation=$myGeneration " +
-                        "uuid=$IPHONE_IAP2_UUID error=${error.message}；保留会话任务，1s 后重新注册")
+                        "uuid=$IPHONE_IAP2_UUID error=${error.message}；保留会话任务，${delayHint} 后重新注册")
                     lastErrorAt[stage] = now
                 }
             },
-            awaitRetry = { sleepQuietly(1_000) },
+            awaitRetry = { sleepQuietly(if (!adapter.isEnabled) 15_000L else 1_000L) },
         )
         lateinit var worker: AcceptWorker
         val acceptThread = Thread({ try { acceptLoop(worker) } finally { newListener.close() } }, "iap2-bt-accept").apply {
@@ -1067,6 +1069,7 @@ class Iap2Bluetooth internal constructor(
         val myGeneration = worker.generation
         val adapter = adapterOrNull() ?: return
         var inboundGraceDone = false
+        var consecutiveDialFailures = 0
         while (running && generation.get() == myGeneration) {
             // 会话期间静默：两条 RFCOMM 会互相踩（见 sessionOwner 注释）
             val ticket = sessions.ticket()
@@ -1158,6 +1161,9 @@ class Iap2Bluetooth internal constructor(
                 val restart = if (profile.id == HeadUnitProfiles.LANTONDA_T113_ID)
                     io.github.q1029436821.dexcar.session.DexCarRepo.t113Reconnect.outbound(device.address) else null
                 if (restart?.waitingInbound == true) continue
+                // 预先计算本次失败后的退避间隔，确保 tryConnect 失败日志打印的秒数与实际等待一致。
+                val pendingFailures = (consecutiveDialFailures + 1).coerceAtMost(5)
+                nextOutboundRetryDelayMs = (RETRY_DELAY_MILLIS shl (pendingFailures - 1)).coerceAtMost(30_000L)
                 val socket = tryConnect(device, ticket, worker, selection, restart)
                 if (socket != null) {
                     connected = socket
@@ -1165,9 +1171,18 @@ class Iap2Bluetooth internal constructor(
                     break
                 }
             }
-            if (connected != null) runSession(connected, "BT-C", ticket, socketWorker = worker,
-                outboundSelection = selection, reconnect = reconnect)
-            if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
+            if (connected != null) {
+                consecutiveDialFailures = 0
+                nextOutboundRetryDelayMs = RETRY_DELAY_MILLIS
+                runSession(connected, "BT-C", ticket, socketWorker = worker,
+                    outboundSelection = selection, reconnect = reconnect)
+                if (!worker.awaitOutboundRetry(RETRY_DELAY_MILLIS)) return
+            } else {
+                consecutiveDialFailures = (consecutiveDialFailures + 1).coerceAtMost(5)
+                val backoffMs = (RETRY_DELAY_MILLIS shl (consecutiveDialFailures - 1)).coerceAtMost(30_000L)
+                nextOutboundRetryDelayMs = backoffMs
+                if (!worker.awaitOutboundRetry(backoffMs)) return
+            }
         }
     }
 
@@ -1357,7 +1372,7 @@ class Iap2Bluetooth internal constructor(
         if (!sessions.allowsOutbound(ticket) || now - lastFailureLogAt <= FAILURE_LOG_THROTTLE_MILLIS) return
         lastFailureLogAt = now
         val peer = safeName(device) ?: device.address
-        log("BT-C: $peer RFCOMM stage=$stage ${bluetoothError(error)}；${RETRY_DELAY_MILLIS / 1000}s 后重试")
+        log("BT-C: $peer RFCOMM stage=$stage ${bluetoothError(error)}；${nextOutboundRetryDelayMs / 1000}s 后重试")
     }
 
     // ---- 会话 ----

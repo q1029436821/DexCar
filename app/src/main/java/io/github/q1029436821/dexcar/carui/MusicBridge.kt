@@ -27,7 +27,6 @@ import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.runBlocking
 
 internal class ReceiverPauseTarget<P, K>(val player: P, val token: K, val generation: Long, val switchRevision: Long) {
     fun activeIn(sessions: List<P>, tokenOf: (P) -> K): P? = sessions.firstOrNull { tokenOf(it) == token }

@@ -124,6 +124,11 @@ internal object CarRecentsPanel {
     @Volatile
     private var switchingAway: Boolean = false
 
+    /** 显式关闭代数：每次真正关闭面板（close / onClosed）时递增，避免 promote 协程在冷启动未 onOpened 时误判。 */
+    @Volatile
+    var closeGeneration: Long = 0L
+        private set
+
     fun noteBeforeOpen(wasDesktop: Boolean) {
         desktopBeforeOpen = wasDesktop
         switchingAway = false
@@ -152,6 +157,7 @@ internal object CarRecentsPanel {
         var restoreDesktop = false
         if (current === activity) {
             restoreDesktop = desktopBeforeOpen && !switchingAway
+            closeGeneration++
             ref = null
             displayId = -1
             switchingAway = false
@@ -168,6 +174,7 @@ internal object CarRecentsPanel {
     /** 请求收起面板（非阻塞）。 */
     fun close(target: Int): Boolean {
         if (!isOpen(target)) return false
+        closeGeneration++
         val activity = ref?.get() ?: return false
         activity.runOnUiThread {
             if (!activity.isFinishing && !activity.isDestroyed) activity.finishAndRemoveTask()

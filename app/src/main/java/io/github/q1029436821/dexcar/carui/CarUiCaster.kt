@@ -127,7 +127,12 @@ object CarUiCaster {
         val output: MapPreview.ProjectionOutput?, val screenCycle: Long,
     )
     private data class MapWindow(val output: MapPreview.ProjectionOutput, val screenCycle: Long, val sample: MapLockRecovery.Sample)
-    private data class HomeWindow(val displayId: Int, val screenCycle: Long, val keyguard: Boolean)
+    private data class HomeWindow(
+        val displayId: Int,
+        val screenCycle: Long,
+        val keyguard: Boolean,
+        val nativeNavBarVisible: Boolean = false,
+    )
     internal class EncoderFallbackExhausted(cause: Exception?) : IllegalStateException("所有主屏编码档都无法启动", cause)
 
     /** 触摸属于用户主动交互：空闲降帧会话立即临时升帧。 */
@@ -278,8 +283,17 @@ object CarUiCaster {
                 if (!currentDisplay()) continue
                 val map = sample.map?.takeIf { it === MapPreview.diagnosticDisplay() }
                 if (windows.ok && sample.screenCycle == MapController.screenCycle) {
-                    val home = ProjectedActivityDiagnostics.visibleWindow(windows.out, sample.displayId)
-                    homeWindow.set(HomeWindow(sample.displayId, sample.screenCycle, home?.isKeyguard == true))
+                    val visibleOnHome = ProjectedActivityDiagnostics.visibleWindows(windows.out, sample.displayId)
+                    val home = visibleOnHome.firstOrNull()
+                    val nativeNavBarVisible = visibleOnHome.any { it.isNativeNavigationBarPanel }
+                    homeWindow.set(
+                        HomeWindow(
+                            displayId = sample.displayId,
+                            screenCycle = sample.screenCycle,
+                            keyguard = home?.isKeyguard == true,
+                            nativeNavBarVisible = nativeNavBarVisible,
+                        ),
+                    )
                     val output = sample.output
                     if (map != null && output != null && output === MapPreview.currentProjectionOutput()) {
                         val window = ProjectedActivityDiagnostics.visibleWindow(windows.out, map.id)
@@ -421,6 +435,14 @@ object CarUiCaster {
                 // 锁屏时三星会隐藏原生 DeX 底部任务栏：用 DexCar 自己的底部任务栏补齐
                 // 三键导航与运行应用图标。顶部只读状态栏已按用户要求移除，不再显示；
                 // 任务栏可见性与解锁状态独立计算：熄屏/锁屏/设备锁定立即显示，解锁稳定后才收起。
+                val observedHome = homeWindow.get()
+                val nativeNavBarVisible = observedHome != null &&
+                    observedHome.displayId == id &&
+                    observedHome.screenCycle == MapController.screenCycle &&
+                    observedHome.nativeNavBarVisible
+                val desktopVisible = dexActive &&
+                    !CarRecentsPanel.isOpen(id) &&
+                    DexDisplayState.desktopVisible
                 val lockTaskbarWant = DexLockTaskbarPolicy.nextVisible(
                     currentlyVisible = lockTaskbarVisible,
                     projectionActive = running && id > 0,
@@ -429,12 +451,15 @@ object CarUiCaster {
                     deviceLocked = keyguard?.isDeviceLocked == true,
                     interactive = interactive,
                     settledUnlocked = settledUnlocked,
+                    desktopVisible = desktopVisible,
+                    nativeNavBarVisible = nativeNavBarVisible,
                 )
                 if (lockTaskbarWant != lockTaskbarVisible) {
                     lockTaskbarVisible = lockTaskbarWant
                     log("event=lock_taskbar visible=$lockTaskbarWant displayId=$id " +
                         "interactive=$interactive keyguard=$keyguardShowing " +
-                        "locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked")
+                        "locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked " +
+                        "desktopVisible=$desktopVisible nativeNavBarVisible=$nativeNavBarVisible")
                     DexLockTaskbar.requestRefresh()
                 }
                 DexLockTaskbar.sync(
@@ -1601,9 +1626,12 @@ object CarUiCaster {
                 // 一次手势的 DOWN/MOVE/UP 必须共用同一个 downTime，否则系统会把手势拆开。
                 val event = frame.obtain(downTime, now)
                 return try {
-                    val result = SpikeShell.touchEvent(target, event)
-                    if (result != "OK") DexCarRepo.log("DEX: touch display=$target $result")
-                    result == "OK"
+                    // DOWN/MOVE/UP/CANCEL 全部走同一单线程 FIFO 异步队列：
+                    // 1) 主线程不再每帧等待跨进程注入完成，快速滑动/连续点击更跟手；
+                    // 2) 全部帧同队列保序，避免同步 DOWN 越过排队中的上一手势 UP。
+                    val queued = SpikeShell.touchEventAsync(target, event)
+                    if (!queued) DexCarRepo.log("DEX: touch display=$target async unavailable")
+                    queued
                 } finally {
                     event.recycle()
                 }
@@ -1953,6 +1981,7 @@ object CarUiCaster {
                 // 必须在 am start 之前快照：Activity 可能比 shell 命令返回更早显示，watch 轮询
                 // 会先把 desktopVisible 置 false，事后读取会把“从桌面打开”误记成“从应用打开”。
                 val wasDesktop = DexDisplayState.desktopVisible
+                val closeGen = CarRecentsPanel.closeGeneration
                 val launch = runCatching {
                     SpikeDisplay.amStartComponentOnDisplay(target, component, clearTask = false)
                 }.getOrElse { "exception:${it.javaClass.simpleName}:${it.message}" }
@@ -1969,7 +1998,7 @@ object CarUiCaster {
                     "DEX: recents panel launch display=$target ok=$ok detail=${launch.take(260)}",
                 )
                 if (!ok) return false
-                val promoted = promoteRecentsPanel(target)
+                val promoted = promoteRecentsPanel(target, closeGen)
                 if (!promoted) {
                     DexCarRepo.log("DEX: recents panel not promoted display=$target; leave for retry")
                 }
@@ -1985,7 +2014,7 @@ object CarUiCaster {
              * 这里复用切换应用时验证过的 `am task move-to-front`（必要时再 `am task focus`），
              * 每次操作后回读顶层任务，确保面板真正可见后才算完成。
              */
-            private suspend fun promoteRecentsPanel(target: Int): Boolean {
+            private suspend fun promoteRecentsPanel(target: Int, expectedCloseGen: Long): Boolean {
                 val startedAt = SystemClock.uptimeMillis()
                 var taskId = -1
                 var top: DexWindowControl.DeckTask? = null
@@ -2013,26 +2042,41 @@ object CarUiCaster {
                 }
                 var via = "already_top"
                 if (!CarRecentsPanel.isRecentsTop(top)) {
-                    via = "move_to_front"
-                    val moved = runCatching {
-                        ShizukuTools.exec("am task move-to-front $taskId", 3_500)
+                    // Android 16 DeX 副屏上 am task move-to-front 固定返回 255、focus 不改栈顺序，
+                    // 优先走 FLAG_ACTIVITY_REORDER_TO_FRONT（-f 0x00020000），避免每次白等 1.5~2s。
+                    // 用显式 closeGeneration 代替 isOpen()，避免冷启动尚未回调 onOpened() 时误跳过。
+                    if (CarRecentsPanel.closeGeneration != expectedCloseGen) {
+                        DexCarRepo.log("DEX: recents panel promote reorder skipped display=$target reason=panel_closed")
+                        return false
+                    }
+                    via = "am_start_reorder"
+                    val component = "io.github.q1029436821.dexcar/" + CarRecentsActivity::class.java.name
+                    val reordered = runCatching {
+                        ShizukuTools.exec(DexWindowControl.reorderStartCommand(target, component), 3_500)
                     }.getOrNull()
-                    for (poll in 0 until 3) {
-                        kotlinx.coroutines.delay(150)
+                    DexCarRepo.log(
+                        "DEX: recents panel promote reorder display=$target task=$taskId " +
+                            "exit=${reordered?.code}",
+                    )
+                    for (poll in 0 until 4) {
+                        kotlinx.coroutines.delay(120)
                         top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
                         if (CarRecentsPanel.isRecentsTop(top)) break
                     }
                     if (!CarRecentsPanel.isRecentsTop(top)) {
-                        via = "move_to_front+focus"
+                        via = "am_start_reorder+move_to_front+focus"
+                        val moved = runCatching {
+                            ShizukuTools.exec("am task move-to-front $taskId", 3_500)
+                        }.getOrNull()
                         val focused = runCatching {
                             ShizukuTools.exec("am task focus $taskId", 3_500)
                         }.getOrNull()
                         DexCarRepo.log(
-                            "DEX: recents panel promote retry display=$target task=$taskId " +
+                            "DEX: recents panel promote fallback display=$target task=$taskId " +
                                 "moveExit=${moved?.code} focusExit=${focused?.code}",
                         )
                         for (poll in 0 until 3) {
-                            kotlinx.coroutines.delay(150)
+                            kotlinx.coroutines.delay(120)
                             top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
                             if (CarRecentsPanel.isRecentsTop(top)) break
                         }
@@ -2334,7 +2378,10 @@ object CarUiCaster {
                                         via = "remove_top_task"
                                     }
                                 }
-                                if (home) DexDisplayState.markRecentsClosed()
+                                // 已回读确认桌面在前：立即把触摸语义切回桌面/鼠标，不再等
+                                // reconcileTaskbar 的 200ms 延时 + 又一轮 dumpsys。否则用户点完
+                                // 主页马上点桌面图标，第一下仍按应用原生触摸下发会被 Launcher 忽略。
+                                if (home) DexDisplayState.setDesktopVisible(true)
                                 DexCarRepo.log(
                                     "DEX: taskbar nav=home display=$target at=$homeX,$homeY tap=$x,$y click=$click " +
                                         "costMs=$costMs via=$via home=$home console=$consoleResult " +
@@ -2545,6 +2592,7 @@ object CarUiCaster {
             // 退役标记与主线程的「右键最终校验 + 注入」共用同一把生命周期锁（dexTouch.markRetired）。
             dexTouch.markRetired {
                 retired = true
+                SpikeShell.cancelPendingTouches()
                 main.removeCallbacks(dexLongPress)
                 main.post { dexTouch.reset() }
                 main.post { gesture.cancel() }

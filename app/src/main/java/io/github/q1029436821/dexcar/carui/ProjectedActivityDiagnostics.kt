@@ -42,6 +42,10 @@ internal object ProjectedActivityDiagnostics {
         val isKeyguard: Boolean get() = owner == "com.android.systemui" &&
             (type == "KEYGUARD_DIALOG" || label == "KeyguardPresentation" || label == "Keyguard")
 
+        /** 三星原生 DeX 底部任务栏（owner=launcher, ty=NAVIGATION_BAR_PANEL）。 */
+        val isNativeNavigationBarPanel: Boolean
+            get() = launcherOwned && type == "NAVIGATION_BAR_PANEL"
+
         /** 三星 DeX 原生多任务中心：launcher 的 PanelWindow，窗口标题固定为 Task Switcher。 */
         val isTaskSwitcher: Boolean
             get() = title.contains("Task Switcher", ignoreCase = true) ||
@@ -133,6 +137,10 @@ internal object ProjectedActivityDiagnostics {
     /** 目标副屏上是否正展开通知栏/快捷设置面板（含锁屏外的普通通知面板）。 */
     fun hasVisibleNotificationShade(dump: String, displayId: Int): Boolean =
         visibleWindows(dump, displayId).any { it.isNotificationShade }
+
+    /** 目标副屏上是否确认可见三星原生 DeX 底部任务栏。 */
+    fun hasVisibleNativeNavigationBar(dump: String, displayId: Int): Boolean =
+        visibleWindows(dump, displayId).any { it.isNativeNavigationBarPanel }
 
     fun describe(dump: String, displayId: Int): String {
         val displayLines = dump.lineSequence()

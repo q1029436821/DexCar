@@ -7411,6 +7411,7 @@ object DexCarRepo {
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
                     MusicBridge.onCarConnected(callbackOwner, diagnosticId, sessionCarSource)
                     streaming = true
+                    iap2?.pauseOutboundForWifi()
                     val receiverName = knownReceiverName(
                         mac, SettingsStore.targetCarMac, SettingsStore.targetCarName,
                         io.github.q1029436821.dexcar.iap2.Iap2Peer.address, io.github.q1029436821.dexcar.iap2.Iap2Peer.name, mac?.let(::bondedNameOf),
@@ -7653,7 +7654,13 @@ object DexCarRepo {
 
         override fun onVoiceAssistant() {
             val attempt = connectionAttemptId
-            if (sessionLive.get()) io.github.q1029436821.dexcar.carui.CarVoiceAssistant.wake {
+            // 车机语音键（长按方向盘接听键 / CarPlay 语音键）到达时，手机通常已经锁屏。
+            // 助手界面必须显示在车机正在看的那块副屏：全屏地图在前时用地图副屏，否则用 DeX 副屏。
+            val targetDisplay = io.github.q1029436821.dexcar.carui.MapController.fullscreenDisplayId
+                .takeIf { it > 0 }
+                ?: io.github.q1029436821.dexcar.carui.CarUiCaster.currentDisplayId.takeIf { it > 0 }
+                ?: 0
+            if (sessionLive.get()) io.github.q1029436821.dexcar.carui.CarVoiceAssistant.wake(targetDisplay) {
                 sessionLive.get() && connectionAttemptId == attempt
             }
         }

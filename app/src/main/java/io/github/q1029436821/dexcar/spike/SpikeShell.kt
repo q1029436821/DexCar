@@ -64,6 +64,17 @@ object SpikeShell {
     private var service: ISpikeShell? = null
     @Volatile private var serviceBroker: IBinder? = null
 
+    /**
+     * DeX 原生触摸注入队列：主线程只负责状态机，DOWN 之后的 MOVE/UP/CANCEL 交给单线程 FIFO
+     * 异步跨 Binder 注入。这样拖拽/滑动时主线程不再每帧等待一次跨进程调用。
+     * touchGeneration 在会话退役/断连时递增，让还在队列里的旧手势帧直接作废。
+     */
+    private val touchGeneration = java.util.concurrent.atomic.AtomicLong()
+    private val touchQueue = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dexcar-touch").apply { isDaemon = true }
+    }
+    @Volatile private var lastAsyncTouchErrorAt = 0L
+
     private var binding: UserServiceBinding? = null
     private var serviceDeath: Pair<IBinder, IBinder.DeathRecipient>? = null
     private var outputJournalDelivery: OutputJournalDelivery? = null
@@ -227,6 +238,46 @@ object SpikeShell {
 
     fun touchEvent(displayId: Int, event: MotionEvent): String =
         call("touchEvent") { it.touchEvent(displayId, event) }
+
+    /**
+     * 异步原样注入一帧原生触摸（单线程顺序发送，保持同一手势的 MOVE/UP 顺序）。
+     * 调用方可以立即 recycle 传入的 [event]；这里会先复制一份给注入线程。
+     * 返回 false 表示当前没有可用的 shell 服务，事件未入队。
+     */
+    fun touchEventAsync(displayId: Int, event: MotionEvent): Boolean {
+        val binding = currentBinding() ?: return false
+        val generation = touchGeneration.get()
+        val sink = binding.service
+        val copy = MotionEvent.obtain(event)
+        try {
+            touchQueue.execute {
+                try {
+                    if (touchGeneration.get() != generation) return@execute
+                    val current = currentBinding()
+                    if (current == null || current.service.asBinder() !== sink.asBinder()) return@execute
+                    val result = runCatching { sink.touchEvent(displayId, copy) }.getOrNull()
+                    if (result != "OK") {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - lastAsyncTouchErrorAt >= 2_000L) {
+                            lastAsyncTouchErrorAt = now
+                            android.util.Log.w("DexCar", "touchEventAsync display=$displayId result=$result")
+                        }
+                    }
+                } finally {
+                    copy.recycle()
+                }
+            }
+        } catch (t: Throwable) {
+            copy.recycle()
+            return false
+        }
+        return true
+    }
+
+    /** 会话结束/重建时作废仍在队列里的旧触摸帧，避免松手后还把上一轮的 MOVE/UP 注进新会话。 */
+    fun cancelPendingTouches() {
+        touchGeneration.incrementAndGet()
+    }
 
     internal fun touchMapCard(displayId: Int, event: MotionEvent, admission: IMapCardTouchAdmission): String =
         call("touchMapCard") { it.touchMapCard(displayId, event, admission) }
@@ -590,6 +641,7 @@ object SpikeShell {
     }
 
     private fun disconnect() {
+        touchGeneration.incrementAndGet()
         synchronized(bindingState) {
             binding?.close()
             binding = null
