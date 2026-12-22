@@ -496,13 +496,9 @@ object SettingsStore {
      * 保证虚拟屏 refresh、MediaCodec 目标帧率与 Rust 引擎请求帧率一致。
      */
     val dexStreamFps: Int
-        get() {
-            val thermal = appContext?.getSystemService(android.os.PowerManager::class.java)
-                ?.currentThermalStatus ?: android.os.PowerManager.THERMAL_STATUS_NONE
-            return io.github.q1029436821.dexcar.carui.StreamThermalPolicy.dexActiveFps(
-                dexRefresh, receiverMaxFps, lowPowerVideo, thermal,
-            )
-        }
+        get() = io.github.q1029436821.dexcar.carui.DexStreamPolicy.dexActiveFps(
+            dexRefresh, receiverMaxFps, lowPowerVideo,
+        )
 
 
     internal var projectionTarget: ProjectionTarget

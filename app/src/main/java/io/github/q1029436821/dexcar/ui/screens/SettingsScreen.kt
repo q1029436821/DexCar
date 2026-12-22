@@ -234,7 +234,7 @@ private fun DisplaySection(connected: Boolean) {
         Text("DeX 刷新率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
         Text(
-            "稳定 30FPS（车机声明或发热上限更低时自动跟随）；30FPS 下保持恒定帧率，避免编码器频繁重配导致触摸掉帧",
+            "跟随车机声明的最高帧率输出（不再按温控强制降帧/降码率）；720P 码率固定 3~6.5Mbps 自适应，车机声明低于 30FPS 时保持恒定帧率",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )

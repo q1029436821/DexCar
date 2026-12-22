@@ -111,7 +111,7 @@ class AdaptiveRefreshPolicy(
 
     @Synchronized fun frameIntervalMs(now: Long): Long = (1000L / targetFps(now).coerceAtLeast(1)).coerceAtLeast(1L)
 
-    /** Thermal/low-power caps change the active ceiling without losing the input/content hold timers. */
+    /** Active caps (low-power / screen-resource changes) change the ceiling without losing input/content hold timers. */
     @Synchronized fun updateMaxFps(now: Long, limit: Int): RefreshTransition? {
         require(limit in 1..120) { "maxFps must be in 1..120" }
         val clamped = limit.coerceIn(1, ceilingFps)

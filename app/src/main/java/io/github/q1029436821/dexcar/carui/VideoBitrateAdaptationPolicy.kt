@@ -2,9 +2,10 @@ package io.github.q1029436821.dexcar.carui
 
 /**
  * DeX 视频码率的运行时自适应（拥塞时下调，链路恢复稳定后逐步回升）。
+ * 720P 推流固定在 [DexStreamPolicy.BITRATE_720P_MIN]~[DexStreamPolicy.BITRATE_720P_MAX]（3~6.5Mbps）：
+ * 初始/上限 6.5Mbps，网络拥塞最低降到 3Mbps，不会超过 6.5Mbps。
  *
- * 日志实测 8Mbps@30fps 超过 Wi-Fi 有效吞吐时会反复丢帧恢复；这里用编码器实际输出码率
- * 与 TCP ACK 字节增量比较，连续 [consecutiveLow] 个窗口交付低于发送的 [lowRatio] 才下调，
+ * 这里用编码器实际输出码率与 TCP ACK 字节增量比较，连续 [consecutiveLow] 个窗口交付低于发送的 [lowRatio] 才下调，
  * 避免单个采样抖动或关键帧尖峰误触发。启动阶段帧数少、ACK 统计滞后，先用 [warmupMs]
  * 跳过冷启动误判；连续 [recoveryStableMs] 交付健康且无拥塞时按 [recoveryStepFactor]
  * 回升（不超过 [maxBitrate] 与实测交付余量），避免一次瞬时抖动永久停在低码率导致画面发糊。
@@ -79,7 +80,7 @@ internal class VideoBitrateAdaptationPolicy(
      * [currentBitrate] 是当前配置码率，[measuredSentBps] 是编码器最近一秒实测输出码率。
      * [rttUs] 来自 TCP_INFO rtt_us，[deliveryBytesPerSec] 来自 TCP_INFO delivery_rate（字节/秒），
      * [queuedBytes] 来自 TIOCOUTQ。后三项为可选，缺省时只走原有的交付比路径。
-     * [maxBitrate] 是恢复时允许回到的配置上限（通常为热控封顶后的初始码率）。
+     * [maxBitrate] 是恢复时允许回到的配置上限（720P 为 6.5Mbps）。
      */
     fun onSample(
         now: Long,
@@ -180,8 +181,8 @@ internal class VideoBitrateAdaptationPolicy(
         } else {
             lowStreak = 0
         }
-        // 链路稳定且没有 RTT / 队列拥塞时，逐步把码率恢复到热控允许的上限；否则一次瞬时低交付
-        // 会把码率永久留在 2Mbps，画面流畅但文字发糊。恢复目标同时受实测交付吞吐约束，避免马上再次降档。
+        // 链路稳定且没有 RTT / 队列拥塞时，逐步把码率恢复到配置上限（720P 为 6.5Mbps）；否则一次瞬时低交付
+        // 会把码率永久留在低档，画面流畅但文字发糊。恢复目标同时受实测交付吞吐约束，避免马上再次降档。
         val congestionNow = (rttUs != null && rttUs >= congestionRttUs) ||
             (queuedBytes != null && queuedBytes >= congestionQueuedBytes)
         val stableLink = lowStreak == 0 && ratio >= recoveryMinRatio && !congestionNow &&

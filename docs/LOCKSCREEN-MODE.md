@@ -20,6 +20,7 @@
 
 - 0.3.0.37 多任务面板置顶：日志确认全屏百度地图/音乐上方点击多任务时面板 `CarRecentsActivity` 已创建并加载任务，但任务栈顶层仍是全屏应用，导致面板被压在后面不可见。现在启动面板后读取一次精简任务栈找到本面板 taskId，若顶层不是面板则 `am task move-to-front`（必要时 `am task focus`）并回读顶层校验，面板真正显示在全屏应用前方才返回成功。
 - 0.3.0.37 发热/充电优化：新增充电与电池温度感知的流控保护 `ThermalGuardContext`（读取 sticky 电池广播的充电状态与温度）。充电中 38.5°C 即提前进入 24fps/0.60 码率档，40°C 降到 20fps/0.48，42°C 降到 18fps/0.36，44°C 或硬件 critical 降到 15fps/0.25（码率下限下调到 1.5Mbps）；不充电但电池 ≥40°C 也触发。硬件 thermal 档位在充电时同样逐级加强。所有调整仍为非破坏性 `updateFrameRate`/`updateBitrate`，不重建虚拟屏、不中断导航和音乐。另外空闲桌面状态轮询从 1.5s 放宽到 4s（触摸后仍 350ms），锁屏补位任务栏轮询从 2s 放宽到 12s，减少常驻 shell/dumpsys 开销。
+- 0.3.0.41 移除软件温控：删除 `StreamThermalPolicy`、`BatteryThermalState`、`ThermalRecoveryPolicy` 与热档监听/充电温度降档逻辑，编码帧率按车机 `/info` 声明的最高帧率输出（`DexStreamPolicy`），码率只由链路 ABR 调整且上限为当前画布基础码率；720P 固定 3~6.5Mbps（初始/上限 6.5Mbps，最低 3Mbps）。
 
 - 0.3.0.38 按完整 DeX + CarPlay 原生侧通道分工补齐：
   - DeX 模式 HUD 不再受手机默认地图门控：高德/百度/Google 的持续导航通知分别解析，按更新时间取最新一条交给 iAP2；无通知时回退高德 Link 结构化路线。新增百度地图通知导航源（仅 HUD/iAP2，不改手机地图 UI），无法识别时不猜测转向/距离。
