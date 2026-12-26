@@ -54,6 +54,13 @@ class DexWallpaperCompositor private constructor(
     private var dexTexture = 0
     private var wallpaperTexture = 0
     @Volatile private var wallpaperReady = false
+    private var lockBarTexture = 0
+    @Volatile private var lockBarReady = false
+    @Volatile private var lockBarHeightPx = 0
+
+    /** 合成器输出画布尺寸（与虚拟屏/编码器一致）。 */
+    val viewportWidth: Int get() = width
+    val viewportHeight: Int get() = height
 
     private var surfaceTexture: SurfaceTexture? = null
     private var inputSurface: Surface? = null
@@ -90,12 +97,52 @@ class DexWallpaperCompositor private constructor(
         }
     }
 
+    /**
+     * 锁屏补位任务栏叠加层：传入整条任务栏位图（宽=输出宽，高=任务栏高），null 表示撤掉。
+     * 直接画在合成器输出最上层，随视频流编码，不依赖 WindowManager/锁屏策略。
+     */
+    fun setLockBarBitmap(bitmap: Bitmap?, heightPx: Int) {
+        handler.post {
+            if (eglSurface == null) {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                return@post
+            }
+            if (bitmap == null || heightPx <= 0) {
+                lockBarReady = false
+                lockBarHeightPx = 0
+            } else {
+                uploadLockBar(bitmap, heightPx)
+                lockBarHeightPx = heightPx
+                lockBarReady = true
+            }
+            render()
+        }
+    }
+
+    private fun uploadLockBar(bitmap: Bitmap, heightPx: Int) {
+        if (lockBarTexture == 0) {
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            lockBarTexture = textures[0]
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lockBarTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        if (!bitmap.isRecycled) bitmap.recycle()
+    }
+
     /** 桌面/应用切换时立即按新的 key 重绘；不能等下一帧 SurfaceTexture 回调，静止画面会一直残留壁纸。 */
     fun requestRender() {
         handler.post { render() }
     }
 
     fun release() {
+        if (active === this) active = null
+        lockBarReady = false
         val latch = CountDownLatch(1)
         handler.post {
             runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
@@ -179,6 +226,11 @@ class DexWallpaperCompositor private constructor(
         dexProgram = buildProgram(DEX_VS, DEX_FS)
         wallpaperProgram = buildProgram(WALLPAPER_VS, WALLPAPER_FS)
         if (dexProgram == 0 || wallpaperProgram == 0) return false
+        run {
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            lockBarTexture = textures[0]
+        }
 
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
@@ -236,6 +288,7 @@ class DexWallpaperCompositor private constructor(
             val key = if (wallpaperReady && DexDisplayState.desktopVisible) 1f else 0f
             if (key > 0f) drawWallpaper()
             drawDex(key)
+            if (lockBarReady) drawLockBar()
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         }.onFailure {
             DexCarRepo.log("DEX: 壁纸合成帧失败 ${it.javaClass.simpleName}: ${it.message}")
@@ -258,6 +311,34 @@ class DexWallpaperCompositor private constructor(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(pos)
         GLES20.glDisableVertexAttribArray(tex)
+    }
+
+    /** 锁屏补位任务栏：把整条任务栏位图贴在输出画面最底部（NDC y=-1 起，高度按 px 换算）。 */
+    private fun drawLockBar() {
+        val h = lockBarHeightPx.coerceIn(1, height)
+        val yTop = -1f + 2f * h.toFloat() / height.toFloat()
+        val quadData = floatArrayOf(-1f, -1f, 1f, -1f, -1f, yTop, 1f, yTop)
+        val quadBuf = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(quadData); position(0) }
+        GLES20.glUseProgram(wallpaperProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lockBarTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(wallpaperProgram, "sTexture"), 0)
+        val pos = GLES20.glGetAttribLocation(wallpaperProgram, "aPos")
+        val tex = GLES20.glGetAttribLocation(wallpaperProgram, "aTex")
+        quadBuf.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quadBuf)
+        GLES20.glEnableVertexAttribArray(pos)
+        uv.position(0)
+        GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 0, uv)
+        GLES20.glEnableVertexAttribArray(tex)
+        // 位图上传是预乘 alpha，用 ONE / ONE_MINUS_SRC_ALPHA 才能保留高亮/图标原色。
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDisableVertexAttribArray(pos)
+        GLES20.glDisableVertexAttribArray(tex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
 
     private fun drawDex(key: Float) {
@@ -371,12 +452,17 @@ void main() {
 }
 """
 
+        /** 当前会话正在使用的合成器；锁屏补位任务栏直接往这里贴位图，不建任何窗口。 */
+        @Volatile var active: DexWallpaperCompositor? = null
+            private set
+
         fun create(output: Surface, width: Int, height: Int): DexWallpaperCompositor? {
             val compositor = DexWallpaperCompositor(output, width, height)
             if (!compositor.start()) {
                 compositor.release()
                 return null
             }
+            active = compositor
             return compositor
         }
 

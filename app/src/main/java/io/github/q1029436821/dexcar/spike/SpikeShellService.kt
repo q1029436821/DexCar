@@ -98,6 +98,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
     private val callAudioBrokerLock = Any()
     private val callAudioBrokerDeath = IBinder.DeathRecipient { stopForServiceExit("shizuku_died") }
     @Volatile private var callAudioBroker: IBinder? = null
+    private val lockTaskbarLock = Any()
+    @Volatile private var lockTaskbar: ShellLockTaskbar? = null
+    private var lockTaskbarDisplayId = -1
+    private var lockTaskbarHeightPx = -1
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         // Shizuku invokes this reserved transaction when replacing or removing a UserService.
@@ -707,8 +711,97 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         }
     }
 
+    override fun showLockTaskbar(displayId: Int, heightPx: Int): String {
+        val context = appContext ?: return "ERR no_context"
+        val h = heightPx.coerceIn(36, 160)
+        synchronized(lockTaskbarLock) {
+            val existing = lockTaskbar
+            if (existing != null && lockTaskbarDisplayId == displayId && lockTaskbarHeightPx == h) {
+                return "OK display=$displayId height=$h reused"
+            }
+            existing?.dismiss()
+            val next = ShellLockTaskbar(context, displayId, h)
+            val result = next.show()
+            if (result.startsWith("OK")) {
+                lockTaskbar = next
+                lockTaskbarDisplayId = displayId
+                lockTaskbarHeightPx = h
+            } else {
+                next.dismiss()
+                lockTaskbar = null
+                lockTaskbarDisplayId = -1
+                lockTaskbarHeightPx = -1
+            }
+            Log.i(TAG, "showLockTaskbar display=$displayId height=$h result=$result")
+            return result
+        }
+    }
+
+    override fun updateLockTaskbar(
+        displayId: Int,
+        packages: Array<String>?,
+        labels: Array<String>?,
+        activePackage: String?,
+    ): String {
+        val bar = lockTaskbar
+        if (bar == null || lockTaskbarDisplayId != displayId) return "ERR not_shown"
+        bar.update(
+            packages ?: emptyArray(),
+            labels ?: emptyArray(),
+            activePackage,
+        )
+        return "OK"
+    }
+
+    override fun ensureOverlayPermission(packageName: String): String {
+        if (packageName.isBlank()) return "ERR empty package"
+        val commands = arrayOf(
+            arrayOf("appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow"),
+            arrayOf("cmd", "appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow"),
+        )
+        var last = "ERR appops"
+        for (cmd in commands) {
+            val result = runCatching {
+                val process = Runtime.getRuntime().exec(cmd)
+                val done = process.waitFor(4, TimeUnit.SECONDS)
+                if (!done) {
+                    process.destroy()
+                    "ERR appops timeout"
+                } else {
+                    val out = process.inputStream.bufferedReader().use { it.readText() }.trim()
+                    val err = process.errorStream.bufferedReader().use { it.readText() }.trim()
+                    if (process.exitValue() == 0) "OK appops allow"
+                    else "ERR appops exit=${process.exitValue()} ${(err.ifEmpty { out }).take(120)}"
+                }
+            }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+            if (result.startsWith("OK")) {
+                Log.i(TAG, "ensureOverlayPermission $packageName result=$result via=${cmd.joinToString(" ")}")
+                return result
+            }
+            last = result
+        }
+        Log.w(TAG, "ensureOverlayPermission $packageName failed: $last")
+        return last
+    }
+
+    override fun hideLockTaskbar(): String = synchronized(lockTaskbarLock) {
+        val bar = lockTaskbar
+        lockTaskbar = null
+        lockTaskbarDisplayId = -1
+        lockTaskbarHeightPx = -1
+        bar?.dismiss()
+        "OK"
+    }
+
+    override fun flashLockTaskbar(x: Int): String {
+        val bar = lockTaskbar ?: return "ERR not_shown"
+        bar.flash(x)
+        return "OK"
+    }
+
     override fun releaseDisplay(): String = synchronized(lock) {
         val had = displays.size
+        runCatching { hideLockTaskbar() }
         releaseDisplaysLocked()
         if (physicalScreenOff) {
             runCatching { setPhysicalScreenPower(true) }
@@ -766,6 +859,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             return@synchronized "ERR display=$displayId release=${e.javaClass.simpleName}"
         }
         displays.remove(displayId)
+        if (lockTaskbarDisplayId == displayId) runCatching { hideLockTaskbar() }
         if (overlayMirrors.remove(displayId) != null && overlayMirrors.isEmpty()) {
             clearOverlayDisplaySetting()
         }
@@ -1529,6 +1623,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             Log.i(TAG, "display owner retired released=$count screenRestored=${!physicalScreenOff}")
         }
         private fun releaseDisplaysLocked() {
+            runCatching { serviceInstance?.hideLockTaskbar() }
             val hadOverlay = overlayMirrors.isNotEmpty()
             displays.values.forEach { runCatching { it.release() } }
             displays.clear()

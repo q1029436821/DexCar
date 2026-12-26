@@ -11,6 +11,7 @@ import android.view.SurfaceView
 import android.widget.FrameLayout
 import android.widget.TextView
 import io.github.q1029436821.dexcar.carui.DexDisplay
+import io.github.q1029436821.dexcar.carui.DexLockTaskbar
 import io.github.q1029436821.dexcar.carui.DexWallpaperCompositor
 import io.github.q1029436821.dexcar.spike.SpikeShell
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +60,7 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
         )
         statusParams.topMargin = 40
         statusParams.rightMargin = 24
+        if (intent.getBooleanExtra("clean", false)) status.visibility = android.view.View.GONE
         root.addView(status, statusParams)
         setContentView(root)
         surfaceView.holder.addCallback(this)
@@ -81,15 +83,16 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
             setStatus("Shizuku 已连接，创建 ${probeWidth}×${probeHeight} @${probeDpi}dpi VirtualDisplay…\n$bind")
             var displaySurface = holder.surface
             if (intent.getBooleanExtra("comp", false)) {
-                val bitmap = wallpaperPath?.let { android.graphics.BitmapFactory.decodeFile(it) }
                 val comp = DexWallpaperCompositor.create(holder.surface, probeWidth, probeHeight)
-                if (comp != null && bitmap != null) {
-                    comp.setWallpaper(bitmap)
+                if (comp != null) {
+                    val bitmap = wallpaperPath?.let { android.graphics.BitmapFactory.decodeFile(it) }
+                        ?: DexWallpaperCompositor.loadWallpaper(this@DexProbeActivity)
+                    if (bitmap != null) comp.setWallpaper(bitmap)
                     compositor = comp
                     displaySurface = comp.surface
-                    Log.i("DexProbe", "compositor attached")
+                    Log.i("DexProbe", "compositor attached wallpaper=${bitmap != null}")
                 } else {
-                    Log.i("DexProbe", "compositor unavailable comp=${comp != null} bitmap=${bitmap != null}")
+                    Log.i("DexProbe", "compositor unavailable")
                 }
             }
             val created = if (intent.getBooleanExtra("overlay", false)) {
@@ -118,6 +121,12 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                     "如果这里出现 DeX 桌面，就说明 VirtualDisplay→DeX 路径成立。"
             )
             Log.i("DexProbe", "created=$created prepared=$prepared")
+            val bar = intent.getIntExtra("bar", 0)
+            if (bar > 0) {
+                DexLockTaskbar.sync(applicationContext, id, true, intent.getIntExtra("barh", 56))
+                DexLockTaskbar.requestRefresh()
+                Log.i("DexProbe", "lockTaskbar sync display=$id height=${intent.getIntExtra("barh", 56)}")
+            }
             val mcx = intent.getIntExtra("mcx", -1)
             val mcy = intent.getIntExtra("mcy", -1)
             if (mcx >= 0 && mcy >= 0) {
@@ -164,6 +173,15 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                 Log.i("DexProbe", "onNewIntent mouseClick display=$id at=$mcx,$mcy result=$result")
             }
         }
+        val bar = cmd.getIntExtra("bar", -1)
+        if (bar >= 0) {
+            if (bar > 0) {
+                DexLockTaskbar.sync(applicationContext, id, true, cmd.getIntExtra("barh", 56))
+                DexLockTaskbar.requestRefresh()
+            } else {
+                DexLockTaskbar.hide()
+            }
+        }
         val key = cmd.getIntExtra("key", -1)
         if (key >= 0) {
             scope.launch(Dispatchers.IO) {
@@ -178,6 +196,7 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
         scope.cancel()
         val id = displayId
         displayId = -1
+        runCatching { DexLockTaskbar.hide() }
         val comp = compositor
         compositor = null
         // 释放显示是 binder + 系统窗口服务调用，可能阻塞数秒；放到 IO 并统一收尾，

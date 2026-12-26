@@ -148,4 +148,14 @@ interface ISpikeShell {
     String restoreProjectionDisplayPower(IBinder owner, int displayId);
     /** Number of players exclusively on remote submix per media/navigation lane, -1 if mixed. */
     int[] divertedPlaybackCounts();
+
+    /**
+     * Shell 进程在指定副屏上显示/更新锁屏补位任务栏（三键+应用图标）。
+     * 窗口由建屏的 shell UID 添加，避免 App 进程向 shell 虚拟屏加 Presentation 被 WMS 拒绝。
+     */
+    String showLockTaskbar(int displayId, int heightPx);
+    String updateLockTaskbar(int displayId, in String[] packages, in String[] labels, String activePackage);
+    String hideLockTaskbar();
+    String flashLockTaskbar(int x);
+    String ensureOverlayPermission(String packageName);
 }

@@ -77,6 +77,15 @@ internal object DexScreen {
      * 亮度压到 0、息屏超时拉满。成功返回 true；失败时调用方不应唤醒屏幕，避免把
      * 锁屏以正常亮度点亮。
      */
+    /** 物理面板断电方案下只拿/放 FULL_WAKE_LOCK，不写亮度/息屏设置。 */
+    suspend fun ensureLockWake(reason: String): Boolean = lock.withLock {
+        ensureLockWakeLocked(reason)
+    }
+
+    suspend fun releaseLockWake(reason: String): Boolean = lock.withLock {
+        releaseLockWakeLocked(reason)
+    }
+
     suspend fun hideForLock(): Boolean = lock.withLock {
         if (hidden) return@withLock ensureLockWakeLocked("already_hidden")
         if (!ShizukuTools.isReady) {

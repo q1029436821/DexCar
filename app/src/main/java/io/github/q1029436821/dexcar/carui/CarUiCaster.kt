@@ -73,6 +73,8 @@ object CarUiCaster {
     private var caster: SpikeCaster? = null
     @Volatile private var displayId = -1
     private var shellHomeDisplayId = -1
+    /** 0.3.0.45 建屏直连编码器后壁纸合成层被漏接；这里把它垫回 DeX 画面下面。 */
+    @Volatile private var dexWallpaper: DexWallpaperCompositor? = null
     @Volatile private var privateHome: CarHomePresentation? = null
     private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
@@ -477,6 +479,7 @@ object CarUiCaster {
                             val ok = physicalPanelPolicy.onUserAwake() == PhysicalPanelPolicy.Action.POWER_ON &&
                                 SpikeShell.setPhysicalScreenPower(true)
                             physicalPanelPolicy.onPowerOnResult(ok, userVisible = true)
+                            if (ok) runCatching { DexScreen.releaseLockWake("user_unlock") }
                             log("event=physical_panel on reason=user_unlock ok=$ok " +
                                 "rawUnlocked=$rawUnlocked settledUnlocked=$settledUnlocked " +
                                 "panelUnlockedByUser=$panelUnlockedByUser state=${physicalPanelPolicy.state}")
@@ -496,6 +499,7 @@ object CarUiCaster {
                                 val ok = physicalPanelPolicy.onUserAwake() == PhysicalPanelPolicy.Action.POWER_ON &&
                                     SpikeShell.setPhysicalScreenPower(true)
                                 physicalPanelPolicy.onPowerOnResult(ok, userVisible = true)
+                                if (ok) runCatching { DexScreen.releaseLockWake("user_power") }
                                 panelWakeForUser = ok
                                 log("event=physical_panel on reason=user_power ok=$ok state=${physicalPanelPolicy.state}")
                             } else {
@@ -633,7 +637,12 @@ object CarUiCaster {
                     val panelOffActive = physicalPanelPolicy.state == PhysicalPanelPolicy.State.PROJECTION_OFF
                     val ready = when (prepare) {
                         DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK ->
-                            if (panelOffActive && !DexScreen.isHidden) true else DexScreen.hideForLock()
+                            if (panelOffActive && !DexScreen.isHidden) {
+                                // 物理面板已断电时不再写亮度设置，但必须持有 FULL_WAKE_LOCK：
+                                // 否则 WAKEUP 后约 5~6 秒系统会再次自动 Doze，形成
+                                // SCREEN_OFF→WAKEUP→SCREEN_OFF 死循环（每 6 秒一轮，既发热又卡）。
+                                runCatching { DexScreen.ensureLockWake("panel_off_keepalive") }.getOrDefault(false)
+                            } else DexScreen.hideForLock()
                         DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> DexScreen.showForUnlocked()
                     }
                     if (!ready) {
@@ -1105,6 +1114,9 @@ object CarUiCaster {
         var nextTaskCheck = 0L
         var lastTouchSeen = 0L
         var overlay = ProjectedActivityDiagnostics.OverlayState()
+        var lastWallpaperSig: String? = null
+        var lastWallpaperCheckAt = 0L
+        var lastWallpaperDesktop: Boolean? = null
         while (running && displayId == id) {
             val now = android.os.SystemClock.uptimeMillis()
             val touchStamp = lastDexTouchAt
@@ -1175,6 +1187,28 @@ object CarUiCaster {
                         "desktop=$desktop recents=$recents shade=$notificationShade switcher=$taskSwitcher " +
                         "fallback=${fastTask == null}",
                 )
+            }
+            // 桌面/应用切换时立即按新的 key 重绘壁纸合成层；静止画面不会再来帧回调。
+            val wallpaperComp = dexWallpaper
+            if (wallpaperComp != null) {
+                if (lastWallpaperDesktop != desktop) {
+                    lastWallpaperDesktop = desktop
+                    wallpaperComp.requestRender()
+                }
+                // 壁纸被用户在系统 DeX 桌面里改掉后，5 秒内同步一次（签名不变不重新解码）。
+                if (now - lastWallpaperCheckAt >= 5_000L) {
+                    lastWallpaperCheckAt = now
+                    val sig = runCatching { DexWallpaperCompositor.wallpaperSignature(context) }.getOrNull()
+                    if (sig != null && sig != lastWallpaperSig) {
+                        val first = lastWallpaperSig == null
+                        lastWallpaperSig = sig
+                        if (!first) {
+                            val wp = runCatching { DexWallpaperCompositor.loadWallpaper(context) }.getOrNull()
+                            wallpaperComp.setWallpaper(wp)
+                            DexCarRepo.log("DEX: 壁纸刷新 sig=$sig has=${wp != null}")
+                        }
+                    }
+                }
             }
             // 连接后自动打开所选地图（高德/百度）：以标准全屏拉起，只拉起一次；
             // 拉起后若地图已在前台（例如热重建保留任务）则直接记为完成，不再 resize/固定位置。
@@ -1419,8 +1453,25 @@ object CarUiCaster {
                 DexCarRepo.log("DEX: Global 预准备 ${globalPrep.replace('\n', ' ').take(240)}")
             }
             DexCarRepo.log("DEX: 建屏直连 Surface=encoderInput noGl=true size=${width}x${height}@${refreshHz}Hz valid=${surface.isValid}")
+            // 虚拟屏没有系统壁纸窗口，桌面背景是纯黑的；先垫一层壁纸合成器，
+            // VirtualDisplay 画进合成器的 SurfaceTexture，再由 GL 把壁纸铺在 DeX 黑底下面。
+            var displaySurface = surface
+            var wallpaperComp: DexWallpaperCompositor? = null
+            val comp = runCatching { DexWallpaperCompositor.create(surface, width, height) }
+                .onFailure { DexCarRepo.log("DEX: 壁纸合成创建异常 ${it.javaClass.simpleName}: ${it.message}") }
+                .getOrNull()
+            if (comp != null) {
+                val wp = runCatching { DexWallpaperCompositor.loadWallpaper(context) }.getOrNull()
+                if (wp != null) comp.setWallpaper(wp)
+                wallpaperComp = comp
+                dexWallpaper = comp
+                displaySurface = comp.surface
+                DexCarRepo.log("DEX: 壁纸合成已接入 wallpaper=${wp != null} surface=${displaySurface.isValid}")
+            } else {
+                DexCarRepo.log("DEX: 壁纸合成不可用，退回直连编码器")
+            }
             created = SpikeShell.createDisplay(
-                surface, width, height, DPI,
+                displaySurface, width, height, DPI,
                 SpikeShell.DEX_PUBLIC_FLAG, "dexcar-dex", refreshHz = refreshHz,
             )
             val virtualOk = created.startsWith("OK id=")
@@ -1429,7 +1480,7 @@ object CarUiCaster {
             if (!virtualOk) {
                 // 兼容旧 ROM / 自建虚拟屏仍被系统拒绝时的回退路径（会使用系统 OVERLAY 显示）。
                 created = SpikeShell.createOverlayMirrorDisplay(
-                    surface, width, height, DPI, "dexcar-dex", refreshHz,
+                    displaySurface, width, height, DPI, "dexcar-dex", refreshHz,
                 )
                 dexOverlayNative = created.startsWith("OK id=")
                 DexCarRepo.log("DEX: overlay mirror fallback result=$created")
@@ -1441,6 +1492,8 @@ object CarUiCaster {
                 // 停留在“外接屏强制桌面模式”，直到下一次成功连接的 restoreStale 才兜底。
                 runCatching { DexDisplay.restore() }
                     .onFailure { DexCarRepo.log("DEX: 建屏失败后恢复系统设置失败 ${it.message}") }
+                if (dexWallpaper === wallpaperComp) dexWallpaper = null
+                wallpaperComp?.let { releaseComp -> runCatching { releaseComp.release() } }
                 c.stop()
                 caster = null
                 return "shell 建屏失败: $created（bind=$bind）"
@@ -2462,17 +2515,29 @@ object CarUiCaster {
                                 )
                                 kotlinx.coroutines.delay(120)
                             }
-                            val launched = openCustomRecents(target)
-                            if (launched) {
-                                // Presentation 已同步完成 show 并接管状态，不再回读顶层任务；
-                                // 面板关闭时由 CarRecentsPanel.onPresentationDismissed 统一校准。
-                                return@launch
+                            // 不再使用自建 Presentation 多任务面板：Android 17 上 App 进程向
+                            // shell 虚拟屏加 Presentation 会被 WMS 拒绝，点了只会什么都不发生。
+                            // 直接打开三星原生 Task Switcher：解锁时点原生任务栏 Recents 按钮；
+                            // 锁屏补位栏激活时原生任务栏被隐藏，改用 display 级 APP_SWITCH 键。
+                            val opened = if (lockBarActive) {
+                                runCatching {
+                                    SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_APP_SWITCH, 0)
+                                }.getOrDefault("ERR")
+                            } else {
+                                val recentsY = (height - taskbarPx() / 2)
+                                    .coerceIn(0, (height - 1).coerceAtLeast(0))
+                                runCatching { SpikeShell.mouseClick(target, 53, recentsY) }.getOrDefault("ERR")
                             }
-                            DexDisplayState.setOverlays(shadeStillOpen, false)
+                            DexDisplayState.setOverlays(shadeStillOpen, true)
+                            DexDisplayState.markRecentsOpen()
                             DexCarRepo.log(
-                                "DEX: taskbar nav=recents display=$target at=$x,$y custom-panel launch failed",
+                                "DEX: taskbar nav=recents display=$target at=$x,$y action=open-system " +
+                                    "lockBarActive=$lockBarActive result=$opened",
                             )
-                            reconcileTaskbar(target, "recents-open-custom failed")
+                            scope.launch {
+                                kotlinx.coroutines.delay(220)
+                                reconcileTaskbar(target, "recents-open-system result=$opened")
+                            }
                             return@launch
                         }
                         null -> Unit
@@ -2863,6 +2928,9 @@ object CarUiCaster {
         privateHome = null
         if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
         shellHomeDisplayId = -1
+        val wallpaperComp = dexWallpaper
+        dexWallpaper = null
+        if (wallpaperComp != null) release("wallpaper") { wallpaperComp.release() }
         if (idleDisplay != null && displayService != null && displayService == SpikeShell.userServiceBinder)
             release("parked displays") {
                 MapPreview.parkAfterProjection(idleDisplay) { lifecycle.isCurrent(idleDisplay.ticket + 1) }

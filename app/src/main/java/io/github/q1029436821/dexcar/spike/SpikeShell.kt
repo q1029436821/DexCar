@@ -570,6 +570,38 @@ object SpikeShell {
         service?.mouseClick(displayId, x, y) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
+    /** 锁屏补位任务栏：由 shell 进程在副屏上挂 Presentation（App 进程会被 WMS 拒绝）。 */
+    fun showLockTaskbar(displayId: Int, heightPx: Int): String = runCatching {
+        service?.showLockTaskbar(displayId, heightPx) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    fun updateLockTaskbar(
+        displayId: Int,
+        packages: List<String>,
+        labels: List<String>,
+        activePackage: String?,
+    ): String = runCatching {
+        service?.updateLockTaskbar(
+            displayId,
+            packages.toTypedArray(),
+            labels.toTypedArray(),
+            activePackage,
+        ) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    fun hideLockTaskbar(): String = runCatching {
+        service?.hideLockTaskbar() ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    fun flashLockTaskbar(x: Int): String = runCatching {
+        service?.flashLockTaskbar(x) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
+    /** 由 shell 进程替 DexCar 打开“显示在其他应用上层”权限（appops SYSTEM_ALERT_WINDOW）。 */
+    fun ensureOverlayPermission(packageName: String): String = runCatching {
+        service?.ensureOverlayPermission(packageName) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
     /** 由 shell 进程代读壁纸文件（普通 App 无 READ_WALLPAPER_INTERNAL）。 */
     fun openWallpaper(which: Int): ParcelFileDescriptor? = runCatching {
         service?.openWallpaper(which)
