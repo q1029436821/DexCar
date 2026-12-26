@@ -1,0 +1,64 @@
+name: Release DexCar 0.3.0.45
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-0.3.0.45-once.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-0.3.0.45
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release inputs
+        run: |
+          set -euo pipefail
+          curl -fsSL 'https://aka.doubaocdn.com/s/i1yx7OTtWd' -o /tmp/sync.zip
+          curl -fsSL 'https://aka.doubaocdn.com/s/0nIjz5chZw' -o /tmp/DexCar-0.3.0.45.apk
+          unzip -q -o /tmp/sync.zip -d .
+
+      - name: Commit source update
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git rm -f \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/components/ConnectionStageCard.kt \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/components/PermissionChecklistCard.kt \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/components/StatChips.kt \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/screens/AboutScreen.kt \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/screens/AppLanguageSetting.kt \
+            app/src/main/java/io/github/q1029436821/dexcar/ui/screens/CarAssociationRequest.kt \
+            .github/workflows/release-0.3.0.45-once.yml
+          git add -A
+          git commit -m 'Release DexCar 0.3.0.45'
+          git push origin HEAD:main
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<'EOF'
+          DexCar 0.3.0.45
+
+          - 原生核心视频发送改为单缓冲原地加密与直出，去掉每帧多次整帧拷贝和临时分配，降低发送线程 CPU 与内存开销。
+          - Annex-B NAL 解析改为单次遍历，去除临时索引数组分配。
+          - PCM 音频转换改为小端整块拷贝，减少逐采样转换开销。
+          - 合并 0.3.0.44～0.3.0.45 期间本地修复，版本号升级到 0.3.0.45。
+          EOF
+          cp /tmp/DexCar-0.3.0.45.apk ./DexCar-0.3.0.45.apk
+          gh release create v0.3.0.45 ./DexCar-0.3.0.45.apk \
+            --title 'DexCar 0.3.0.45' \
+            --notes-file /tmp/release-notes.md \
+            --latest
