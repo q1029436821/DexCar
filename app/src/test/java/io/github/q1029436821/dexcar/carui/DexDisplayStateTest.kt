@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import io.github.q1029436821.dexcar.session.DexCarRepo
 
 /**
  * 多任务中心（Task Switcher）开关记账的回归测试。
@@ -17,6 +18,7 @@ class DexDisplayStateTest {
 
     @Before
     fun setUp() {
+        DexDisplayState.logSink = {}
         DexDisplayState.markRecentsClosed()
         DexDisplayState.setOverlays(notificationShade = false, taskSwitcher = false)
         DexDisplayState.setDesktopVisible(false)
@@ -26,6 +28,7 @@ class DexDisplayStateTest {
     fun tearDown() {
         DexDisplayState.markRecentsClosed()
         DexDisplayState.setOverlays(notificationShade = false, taskSwitcher = false)
+        DexDisplayState.logSink = { DexCarRepo.log(it) }
     }
 
     @Test

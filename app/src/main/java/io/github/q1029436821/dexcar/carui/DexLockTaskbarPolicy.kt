@@ -11,6 +11,38 @@ package io.github.q1029436821.dexcar.carui
  * - 解锁瞬间 keyguard 状态可能短暂滞后，保持上一次可见性，避免任务栏闪一下消失。
  */
 internal object DexLockTaskbarPolicy {
+    /**
+     * 原生底栏可见性防抖：锁屏/切换瞬间 Samsung 可能只在窗口采样里闪现
+     * NavigationBar，如果立刻把它当成“原生栏已显示”会收起补位栏。确认帧默认要求
+     * 连续 3 次采样为 true；一旦已确认显示，1 次 false 就立刻恢复补位栏。
+     */
+    class NativeNavBarStability(
+        private val stableTrueSamples: Int = 3,
+        private val stableFalseSamples: Int = 1,
+    ) {
+        private var lastRaw: Boolean? = null
+        private var streak = 0
+        private var stable = false
+
+        fun observe(raw: Boolean): Boolean {
+            if (raw == lastRaw) streak++ else {
+                lastRaw = raw
+                streak = 1
+            }
+            val needed = if (raw) stableTrueSamples else stableFalseSamples
+            if (streak >= needed) stable = raw
+            return stable
+        }
+
+        fun reset() {
+            lastRaw = null
+            streak = 0
+            stable = false
+        }
+
+        val current: Boolean get() = stable
+    }
+
     fun nextVisible(
         currentlyVisible: Boolean,
         projectionActive: Boolean,
@@ -21,11 +53,16 @@ internal object DexLockTaskbarPolicy {
         settledUnlocked: Boolean,
         desktopVisible: Boolean = false,
         nativeNavBarVisible: Boolean = false,
-    ): Boolean = when {
-        !projectionActive || displayId <= 0 -> false
-        desktopVisible && nativeNavBarVisible -> false
-        keyguardShowing || deviceLocked || interactive == false -> true
-        settledUnlocked -> false
-        else -> currentlyVisible
+    ): Boolean {
+        val lockedOrScreenOff = keyguardShowing || deviceLocked || interactive == false
+        return when {
+            !projectionActive || displayId <= 0 -> false
+            // 锁屏时三星原生任务栏会被隐藏，窗口 dump 里偶尔残留 NAVIGATION_BAR_PANEL 的
+            // 瞬时/假阳性记录；此时绝不能收起补位栏把底部交给一个看不见的原生栏。
+            desktopVisible && nativeNavBarVisible && !lockedOrScreenOff -> false
+            lockedOrScreenOff -> true
+            settledUnlocked -> false
+            else -> currentlyVisible
+        }
     }
 }

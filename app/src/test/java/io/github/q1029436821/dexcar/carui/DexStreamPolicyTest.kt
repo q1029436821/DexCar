@@ -10,12 +10,16 @@ class DexStreamPolicyTest {
         assertEquals(3_000_000, DexStreamPolicy.BITRATE_720P_MIN)
         assertEquals(6_500_000, DexStreamPolicy.BITRATE_720P_MAX)
     }
-    @Test fun followsReceiverDeclaredMaxFpsWithoutThermalCap() {
+    @Test fun followsReceiverDeclaredMaxFpsWithinSteadyCap() {
         assertEquals(30, DexStreamPolicy.dexActiveFps(120, 30, lowPower = false))
-        assertEquals(60, DexStreamPolicy.dexActiveFps(120, 60, lowPower = false))
-        assertEquals(90, DexStreamPolicy.dexActiveFps(120, 90, lowPower = false))
-        assertEquals(120, DexStreamPolicy.dexActiveFps(120, 120, lowPower = false))
-        assertEquals(60, DexStreamPolicy.dexActiveFps(120, null, lowPower = false))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, 60, lowPower = false))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, 90, lowPower = false))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, 120, lowPower = false))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, null, lowPower = false))
+        // 用户显式切 60FPS 高刷时恢复跟随车机声明上限（仍不超过 60）。
+        assertEquals(60, DexStreamPolicy.dexActiveFps(120, 60, lowPower = false, steadyFpsCap = 60))
+        assertEquals(60, DexStreamPolicy.dexActiveFps(120, 90, lowPower = false, steadyFpsCap = 60))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, 30, lowPower = false, steadyFpsCap = 60))
     }
 
     @Test fun fixedRefreshRespectsReceiverCap() {
@@ -36,6 +40,7 @@ class DexStreamPolicyTest {
     @Test fun invalidValuesStayInSafeRange() {
         assertEquals(1, DexStreamPolicy.dexActiveFps(120, 0, lowPower = false))
         assertEquals(1, DexStreamPolicy.dexActiveFps(120, -1, lowPower = false))
-        assertEquals(120, DexStreamPolicy.dexActiveFps(120, 240, lowPower = false))
+        assertEquals(60, DexStreamPolicy.dexActiveFps(120, 240, lowPower = false, steadyFpsCap = 60))
+        assertEquals(30, DexStreamPolicy.dexActiveFps(120, 240, lowPower = false))
     }
 }

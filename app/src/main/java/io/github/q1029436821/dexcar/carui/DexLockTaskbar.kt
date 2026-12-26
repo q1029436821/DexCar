@@ -87,6 +87,11 @@ internal object DexLockTaskbar {
     )
 
     @Volatile private var snapshot = Snapshot(-1, 0, emptyList(), null)
+    // 最近一次成功读到的非空应用列表：锁屏瞬间 recentTasks 偶发返回空时继续显示，
+    // 避免补位栏退化成只有三键的空栏；hide 只清当前展示，不清这份快照。
+    private var lastGoodDisplayId = -1
+    private var lastGoodItems: List<DexLockTaskbarItem> = emptyList()
+    private var lastGoodActive: String? = null
 
     /** 当前是否由锁屏补位任务栏接管该副屏底部区域（含三键与图标）。 */
     fun isActiveFor(displayId: Int): Boolean = displayId > 0 && desiredDisplayId == displayId
@@ -176,8 +181,11 @@ internal object DexLockTaskbar {
             shownDisplayId = want
             shownHeightPx = wantH
             lastError = null
-            snapshot = Snapshot(want, wantH, emptyList(), null)
-            DexCarRepo.log("CARUI: lock_taskbar show display=$want height=$wantH")
+            val cached = if (lastGoodDisplayId == want) lastGoodItems else emptyList()
+            val cachedActive = if (lastGoodDisplayId == want) lastGoodActive else null
+            snapshot = Snapshot(want, wantH, cached, cachedActive)
+            if (cached.isNotEmpty()) next.submit(cached, cachedActive)
+            DexCarRepo.log("CARUI: lock_taskbar show display=$want height=$wantH cachedItems=${cached.size}")
             startRefresh(app, next, want, wantH)
         } catch (t: Throwable) {
             presentation = null
@@ -247,11 +255,28 @@ internal object DexLockTaskbar {
                     }
                 val active = items.firstOrNull()?.packageName
                 val costMs = SystemClock.uptimeMillis() - startedAt
+                var shownCount = items.size
+                var shownActive = active
+                var fallbackSnapshot = false
+                var fallbackAvailable = false
                 val refreshed = withContext(Dispatchers.Main.immediate) {
                     if (presentation !== p || shownDisplayId != displayId) return@withContext false
-                    val next = Snapshot(displayId, heightPx, items, active)
+                    val cached = if (lastGoodDisplayId == displayId) lastGoodItems else emptyList()
+                    val cachedActive = if (lastGoodDisplayId == displayId) lastGoodActive else null
+                    if (items.isNotEmpty()) {
+                        lastGoodDisplayId = displayId
+                        lastGoodItems = items
+                        lastGoodActive = active
+                    }
+                    val displayItems = if (items.isNotEmpty()) items else cached
+                    val displayActive = if (items.isNotEmpty()) active else cachedActive
+                    fallbackSnapshot = items.isEmpty() && cached.isNotEmpty()
+                    fallbackAvailable = cached.isNotEmpty()
+                    shownCount = displayItems.size
+                    shownActive = displayActive
+                    val next = Snapshot(displayId, heightPx, displayItems, displayActive)
                     snapshot = next
-                    p.submit(items, active)
+                    p.submit(displayItems, displayActive)
                     true
                 }
                 if (firstLoad && refreshed) {
@@ -261,8 +286,10 @@ internal object DexLockTaskbar {
                     if (items.isNotEmpty() || emptyAttempts >= 4) {
                         firstLoad = false
                         DexCarRepo.log(
-                            "CARUI: lock_taskbar loaded display=$displayId items=${items.size} " +
-                                "active=${active ?: "none"} costMs=$costMs attempts=$emptyAttempts",
+                            "CARUI: lock_taskbar loaded display=$displayId items=$shownCount " +
+                                "active=${shownActive ?: "none"} rawItems=${items.size} " +
+                                "fallback=${if (fallbackSnapshot) "snapshot" else "none"} " +
+                                "fallbackAvailable=$fallbackAvailable costMs=$costMs attempts=$emptyAttempts",
                         )
                     }
                 }

@@ -5,7 +5,6 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,15 +30,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -69,7 +63,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -104,7 +97,6 @@ import io.github.q1029436821.dexcar.ui.theme.ElectricCyan
 import io.github.q1029436821.dexcar.ui.theme.DexCarBackground
 import io.github.q1029436821.dexcar.ui.theme.DexCarTheme
 import io.github.q1029436821.dexcar.ui.theme.MintGreen
-import io.github.q1029436821.dexcar.ui.theme.SurfaceInset
 import io.github.q1029436821.dexcar.ui.theme.SurfaceNavBar
 import io.github.q1029436821.dexcar.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
@@ -461,84 +453,86 @@ private fun StatusStrip(link: LinkState, modifier: Modifier = Modifier) {
             else -> "未连接"
         }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(DeepSpace)
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(ElectricCyan),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "DC",
-                color = p.onAccent,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 0.5.sp,
-                ),
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = "DEXCAR",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    letterSpacing = 3.sp,
-                    fontWeight = FontWeight.Black,
-                    fontFamily = FontFamily.Monospace,
-                ),
-                color = TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "SAMSUNG DEX · CARPLAY",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 1.2.sp,
-                ),
-                color = TextSecondary,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.width(8.dp))
+    Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(p.inset)
-                .padding(horizontal = 12.dp, vertical = 7.dp),
+                .fillMaxWidth()
+                .background(DeepSpace)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
-                    .background(dotColor, CircleShape),
-            )
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
-                ),
-                color = if (link is LinkState.Failed) CoralError else TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(ElectricCyan),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "DC",
+                    color = p.onAccent,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.5.sp,
+                    ),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "DEXCAR",
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        letterSpacing = 3.sp,
+                        fontWeight = FontWeight.Black,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "SAMSUNG DEX · CARPLAY",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 1.2.sp,
+                    ),
+                    color = TextSecondary,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(p.inset)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(dotColor, CircleShape),
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                    ),
+                    color = if (link is LinkState.Failed) CoralError else TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(StrokeGlass),
+        )
     }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(1.dp)
-            .background(StrokeGlass),
-    )
 }

@@ -78,13 +78,39 @@ class DexLockTaskbarPolicyTest {
         }
     }
 
-    @Test fun desktopWithVisibleNativeNavBarHidesLockTaskbarWhileLocked() {
-        assertFalse(DexLockTaskbarPolicy.nextVisible(
+    @Test fun desktopWithNativeNavBarStillKeepsLockTaskbarWhileLocked() {
+        // 锁屏瞬间原生栏的导航条窗口可能还在 dump 里，不能因此收起补位栏。
+        assertTrue(DexLockTaskbarPolicy.nextVisible(
             currentlyVisible = true,
             projectionActive = true,
             displayId = 6,
             keyguardShowing = true,
             deviceLocked = true,
+            interactive = true,
+            settledUnlocked = false,
+            desktopVisible = true,
+            nativeNavBarVisible = true,
+        ))
+        assertTrue(DexLockTaskbarPolicy.nextVisible(
+            currentlyVisible = false,
+            projectionActive = true,
+            displayId = 6,
+            keyguardShowing = false,
+            deviceLocked = false,
+            interactive = false,
+            settledUnlocked = false,
+            desktopVisible = true,
+            nativeNavBarVisible = true,
+        ))
+    }
+
+    @Test fun unlockedDesktopWithVisibleNativeNavBarHidesFallback() {
+        assertFalse(DexLockTaskbarPolicy.nextVisible(
+            currentlyVisible = true,
+            projectionActive = true,
+            displayId = 6,
+            keyguardShowing = false,
+            deviceLocked = false,
             interactive = true,
             settledUnlocked = false,
             desktopVisible = true,
@@ -118,5 +144,33 @@ class DexLockTaskbarPolicyTest {
             desktopVisible = false,
             nativeNavBarVisible = true,
         ))
+    }
+
+    @Test fun singleNativeNavBarGlitchDoesNotConfirmVisibility() {
+        val stability = DexLockTaskbarPolicy.NativeNavBarStability()
+        assertFalse(stability.observe(true))
+        assertFalse(stability.observe(false))
+        assertFalse(stability.observe(true))
+        assertFalse(stability.current)
+    }
+
+    @Test fun nativeNavBarNeedsConfirmSampleAndHidesImmediatelyOnDisappear() {
+        val stability = DexLockTaskbarPolicy.NativeNavBarStability()
+        assertFalse(stability.observe(true))
+        assertFalse(stability.observe(true))
+        assertTrue(stability.observe(true))
+        assertTrue(stability.observe(true))
+        assertFalse(stability.observe(false))
+        assertFalse(stability.current)
+    }
+
+    @Test fun stabilityResetsOnDisplayChange() {
+        val stability = DexLockTaskbarPolicy.NativeNavBarStability()
+        assertFalse(stability.observe(true))
+        assertFalse(stability.observe(true))
+        assertTrue(stability.observe(true))
+        stability.reset()
+        assertFalse(stability.observe(true))
+        assertFalse(stability.current)
     }
 }

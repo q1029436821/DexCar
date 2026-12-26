@@ -766,6 +766,9 @@ fn emit_touch_frame(generation: u64, input: TouchInput) {
 pub extern "system" fn Java_io_github_q1029436821_dexcar_core_RustCoreBridge_nativeTouchGrantCurrent(
     _env: JNIEnv, _class: JClass, generation: jlong, grant: jlong,
 ) -> jboolean {
+    // Allow initial screenGrant=0 when generation is valid; ownership check below
+    // (can_restore_screen) remains the authority for whether grant=0 is live.
+    if generation <= 0 || grant < 0 { return JNI_FALSE; }
     let pipeline = {
         let engine = ENGINE.lock();
         let Some(engine) = engine.as_ref().filter(|engine| engine.voice_input.token == generation as u64 &&
@@ -785,23 +788,28 @@ struct JniSocketProvider {
 }
 
 impl JniSocketProvider {
+    fn clear_exception(env: &mut JNIEnv) {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+        }
+    }
+
     fn call_fd(&self, method: &str, host: &str, port: u16, timeout_ms: u32) -> Option<RawFd> {
         let mut env = self.vm.attach_current_thread_as_daemon().ok()?;
         let jhost = env.new_string(host).ok()?;
-        let fd: jint = env
-            .call_method(
-                self.obj.as_obj(),
-                method,
-                "(Ljava/lang/String;II)I",
-                &[
-                    (&jhost).into(),
-                    (port as jint).into(),
-                    (timeout_ms as jint).into(),
-                ],
-            )
-            .ok()?
-            .i()
-            .ok()?;
+        let res = env.call_method(
+            self.obj.as_obj(),
+            method,
+            "(Ljava/lang/String;II)I",
+            &[
+                (&jhost).into(),
+                (port as jint).into(),
+                (timeout_ms as jint).into(),
+            ],
+        );
+        Self::clear_exception(&mut env);
+        let fd: jint = res.ok()?.i().ok()?;
         if fd < 0 {
             None
         } else {
@@ -814,27 +822,31 @@ impl SocketProvider for JniSocketProvider {
     fn bind_timing_network(&self, socket: &std::net::UdpSocket) -> std::io::Result<()> {
         use std::os::unix::io::AsRawFd;
         let mut env = self.vm.attach_current_thread_as_daemon().map_err(std::io::Error::other)?;
-        let bound = env.call_method(self.obj.as_obj(), "bindTimingFd", "(I)Z", &[socket.as_raw_fd().into()])
-            .and_then(|value| value.z()).map_err(std::io::Error::other)?;
+        let res = env.call_method(self.obj.as_obj(), "bindTimingFd", "(I)Z", &[socket.as_raw_fd().into()]);
+        JniSocketProvider::clear_exception(&mut env);
+        let bound = res.and_then(|value| value.z()).map_err(std::io::Error::other)?;
         if bound { Ok(()) } else { Err(std::io::Error::other("session Wi-Fi bind failed")) }
     }
 
     fn pairing_recovery_pending(&self) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
-        env.call_method(self.obj.as_obj(), "pairingRecoveryPending", "()Z", &[])
-            .and_then(|value| value.z()).unwrap_or(false)
+        let res = env.call_method(self.obj.as_obj(), "pairingRecoveryPending", "()Z", &[]);
+        JniSocketProvider::clear_exception(&mut env);
+        res.and_then(|value| value.z()).unwrap_or(false)
     }
 
     fn pairing_recovery_bluetooth(&self) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
-        env.call_method(self.obj.as_obj(), "pairingRecoveryBluetooth", "()Z", &[])
-            .and_then(|value| value.z()).unwrap_or(false)
+        let res = env.call_method(self.obj.as_obj(), "pairingRecoveryBluetooth", "()Z", &[]);
+        JniSocketProvider::clear_exception(&mut env);
+        res.and_then(|value| value.z()).unwrap_or(false)
     }
 
     fn pairing_recovery_allowed(&self, begin: bool, wifi_id: u64) -> bool {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else { return false };
-        env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()])
-            .and_then(|value| value.z()).unwrap_or(false)
+        let res = env.call_method(self.obj.as_obj(), "pairingRecoveryAllowed", "(ZJ)Z", &[jni::objects::JValue::Bool(begin as u8), (wifi_id as i64).into()]);
+        JniSocketProvider::clear_exception(&mut env);
+        res.and_then(|value| value.z()).unwrap_or(false)
     }
 
     fn open_tcp(&self, host: &str, port: u16, timeout_ms: u32) -> Option<TcpStream> {
@@ -851,16 +863,14 @@ impl SocketProvider for JniSocketProvider {
         // 注意 Kotlin 侧 openUdpFd(host, port) 只有两个参数，签名为 (Ljava/lang/String;I)I
         let mut env = self.vm.attach_current_thread_as_daemon().ok()?;
         let jhost = env.new_string(host).ok()?;
-        let fd: jint = env
-            .call_method(
-                self.obj.as_obj(),
-                "openUdpFd",
-                "(Ljava/lang/String;I)I",
-                &[(&jhost).into(), (port as jint).into()],
-            )
-            .ok()?
-            .i()
-            .ok()?;
+        let res = env.call_method(
+            self.obj.as_obj(),
+            "openUdpFd",
+            "(Ljava/lang/String;I)I",
+            &[(&jhost).into(), (port as jint).into()],
+        );
+        JniSocketProvider::clear_exception(&mut env);
+        let fd: jint = res.ok()?.i().ok()?;
         if fd < 0 {
             return None;
         }
@@ -1255,17 +1265,12 @@ pub extern "system" fn Java_io_github_q1029436821_dexcar_core_RustCoreBridge_nat
 ) {
     // The legacy input accepts relative PTS. Only its JNI arrival is on our clock.
     let entered = tokio::time::Instant::now();
-    let Ok(len) = env.get_array_length(&data) else {
+    let Ok(bytes) = env.convert_byte_array(&data) else {
         return;
     };
-    if len <= 0 {
+    if bytes.is_empty() {
         return;
     }
-    let mut buf = vec![0i8; len as usize];
-    if env.get_byte_array_region(&data, 0, &mut buf).is_err() {
-        return;
-    }
-    let bytes: Vec<u8> = buf.into_iter().map(|b| b as u8).collect();
     if let Some(handle) = ENGINE.lock().as_ref() {
         let _ = handle.source_tx.send(engine::SourceEvent::VideoFrameTagged {
             pts_us: pts_us.max(0) as u64,
@@ -1347,6 +1352,22 @@ pub extern "system" fn Java_io_github_q1029436821_dexcar_core_RustCoreBridge_nat
     }
 }
 
+/// PCM16 → 小端字节：Android/arm64 已是小端，用一次 memcpy 代替逐采样循环。
+fn pcm16_le_bytes(samples: &[i16]) -> Vec<u8> {
+    let len = samples.len() * 2;
+    let mut bytes = Vec::with_capacity(len);
+    #[cfg(target_endian = "little")]
+    unsafe {
+        std::ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), bytes.as_mut_ptr(), len);
+        bytes.set_len(len);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
 /// 投喂一包 PCM（16-bit 小端交错；用于把手机音频送进 AirPlay 音频流）。
 #[no_mangle]
 pub extern "system" fn Java_io_github_q1029436821_dexcar_core_RustCoreBridge_nativePushAudioPcm(
@@ -1367,7 +1388,7 @@ pub extern "system" fn Java_io_github_q1029436821_dexcar_core_RustCoreBridge_nat
     if env.get_short_array_region(&pcm, 0, &mut buf).is_err() {
         return;
     }
-    let bytes: Vec<u8> = buf.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let bytes = pcm16_le_bytes(&buf);
     if let Some(handle) = ENGINE.lock().as_ref() {
         let _ = handle.source_tx.send(engine::SourceEvent::AudioData {
             tts: false,
@@ -1390,7 +1411,7 @@ fn navigation_audio_event(rate:jint,channels:jint,pcm:Option<&[i16]>)->Option<en
     let (rate,channels)=navigation_audio_format(rate,channels,pcm.map(<[i16]>::len))?;
     Some(match pcm {
         None=>engine::SourceEvent::AudioInit{tts:true,rate,channels},
-        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,media_lane:None,tts:true,rate,channels,data:pcm.iter().flat_map(|s|s.to_le_bytes()).collect()},
+        Some(pcm)=>engine::SourceEvent::AudioData{received_at:std::time::Instant::now(),capture_nanos:None,media_lane:None,tts:true,rate,channels,data:pcm16_le_bytes(pcm)},
     })
 }
 fn send_navigation_audio(event:engine::SourceEvent) {

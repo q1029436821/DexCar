@@ -10,6 +10,10 @@ package io.github.q1029436821.dexcar.carui
 object DexStreamPolicy {
     /** 低功耗模式的活跃上限；只有用户手动开启该选项时才生效。 */
     const val LOW_POWER_MAX_FPS = 20
+    /** 默认稳态上限：多数车机热点链路/接收端在 720P 下 30FPS 更稳、编码发热明显更低。 */
+    const val DEFAULT_STEADY_FPS = 30
+    /** 设置项允许的稳态上限档位（30/60）。 */
+    const val MAX_STEADY_FPS = 60
     /** 协议安全上限，不参与温控降档。 */
     const val MAX_FPS = 120
     /** 720P 推流码率范围：最低 3Mbps 保底清晰度，最高 6.5Mbps 防止挤占 Wi-Fi 上行。 */
@@ -29,9 +33,11 @@ object DexStreamPolicy {
         requestedRefresh: Int,
         declaredMaxFps: Int?,
         lowPower: Boolean,
+        steadyFpsCap: Int = DEFAULT_STEADY_FPS,
     ): Int {
         val receiverFps = effectiveDexFps(requestedRefresh, declaredMaxFps)
-        val base = receiverFps.coerceIn(1, MAX_FPS)
+        val steadyCap = steadyFpsCap.coerceIn(1, MAX_FPS)
+        val base = minOf(receiverFps, steadyCap).coerceIn(1, MAX_FPS)
         val low = if (lowPower) minOf(base, LOW_POWER_MAX_FPS) else base
         return low.coerceIn(1, MAX_FPS)
     }

@@ -626,9 +626,9 @@ internal object DexWindowControl {
         val comp = resolve.lineSequence().map { it.trim() }
             .lastOrNull { it.contains('/') && !it.contains(' ') && it.startsWith(packageName) }
         val cmd = if (comp != null) {
-            "am start --display $displayId --user 0 -n $comp"
+            "am start --display $displayId --user 0 --windowingMode 1 -n $comp"
         } else {
-            "am start --display $displayId --user 0 -a android.intent.action.MAIN " +
+            "am start --display $displayId --user 0 --windowingMode 1 -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName"
         }
         val result = runCatching { ShizukuTools.exec(cmd, 8_000) }.getOrNull()
@@ -649,49 +649,37 @@ internal object DexWindowControl {
     }
 
     /**
-     * 让窗口占「满屏宽 × (屏幕高 - 任务栏高)」。
+     * 用户主动最大化时，把窗口收敛到「满屏宽 × (屏幕高 - 任务栏高)」。
      *
      * 三星 DeX 标题栏的放大/还原是系统自带功能（点一下满屏、再点一下还原），
      * 不能每轮都强制 resize，否则还原会被顶回去。规则：
-     * - 用户点放大 → 系统放到整屏高（会压住任务栏）→ 这里立刻收敛到任务栏之上
+     * - 用户点放大 → 系统放到整屏高（会压住任务栏）→ 这里收敛一次到任务栏之上
      * - 用户点还原 → 窗口变小 → 完全不动，尊重系统的还原尺寸
-     * - 新开的窗口只占一部分（DeX 默认）→ 开窗后 2 秒内拉到位一次，之后不再干预
+     * - 新开的 freeform 窗口 → 保持 DeX 默认 bounds，不再开窗后 `am task resize` 二次拉大，
+     *   避免应用先按小窗排版、再被拉宽导致剧烈缩放；由 CarUiCaster 自己拉起的应用走
+     *   `--windowingMode 1` 全屏直开
      */
-    suspend fun fitTask(task: DeckTask, w: Int, h: Int, bar: Int, allowGrow: Boolean): String? {
+    suspend fun fitTask(task: DeckTask, w: Int, h: Int, bar: Int): String? {
         // 仅 freeform / multi-window 任务能用 `am task resize` 改变边界；fullscreen 任务
         // 由 DexTaskbarWindow 的 navigationBars inset 自动让出任务栏高度。若对 fullscreen
         // 任务调用 resize，mBounds 永远停在 1080 高，会导致每轮 watch 反复执行无效命令。
         if (task.mode != "freeform" && task.mode != "multi-window") return null
         val targetH = (h - bar).coerceAtLeast(h / 2)
         if (task.right >= w - 8 && kotlin.math.abs(task.bottom - targetH) <= 8) return null
-        if (!shouldGrowTask(task.right, task.bottom, h, allowGrow, DexCompat.hasOrientationOverride(task.packageName))) return null
-        val maximized = task.bottom >= h - 6
+        // 新开的 freeform 窗口保持 DeX 系统给的初始 bounds：过去启动后再 `am task resize`
+        // 拉满到 1280x664，应用先按小窗布局、再二次重排，肉眼就是打开瞬间剧烈缩放。
+        // 现在只对用户主动最大化的窗口（bottom 接近整屏高）收敛一次到任务栏之上；
+        // 自己拉起的应用统一用 --windowingMode 1 全屏直开，不再走“先开小窗再拉大”。
+        if (!shouldConvergeMaximizedTask(task.bottom, h)) return null
         val out = runCatching {
             ShizukuTools.exec("am task resize ${task.taskId} 0 0 $w $targetH", 4_000).out
         }.getOrNull()
-        val tag = if (maximized) "最大化收敛" else "铺满调整"
-        return "$tag task=${task.taskId} from=[${task.right}x${task.bottom}] target=[${w}x$targetH] bar=$bar out=${out?.take(30)}"
+        return "最大化收敛 task=${task.taskId} from=[${task.right}x${task.bottom}] target=[${w}x$targetH] bar=$bar out=${out?.take(30)}"
     }
 
-    /**
-     * 是否允许把任务自动拉成满屏宽（纯逻辑，可 JVM 单测）。
-     * - 已被用户最大化（bottom 接近整屏高）：始终收敛到任务栏之上；
-     * - 新开窗（allowGrow）且横屏自然边界（宽>=高）：铺满；
-     * - 竖屏自然边界的应用：仅当会话已为它启用横屏方向覆盖（orientationOverride，见 DexCompat
-     *   的 OVERRIDE_ANY_ORIENTATION 组合）才铺满——此时全宽后应用会按横屏平板布局重排，
-     *   微信/抖音均为完整横屏界面；没有方向覆盖的竖屏应用保持系统默认竖窗，避免中央竖条黑边。
-     */
-    internal fun shouldGrowTask(
-        right: Int,
-        bottom: Int,
-        screenH: Int,
-        allowGrow: Boolean,
-        orientationOverride: Boolean = false,
-    ): Boolean {
-        val maximized = bottom >= screenH - 6
-        val portraitNatural = bottom > right
-        return maximized || (allowGrow && (!portraitNatural || orientationOverride))
-    }
+    /** 仅用户已最大化的窗口（bottom 接近整屏高）需要把底部收进任务栏上方；普通新开窗不动。 */
+    internal fun shouldConvergeMaximizedTask(bottom: Int, screenH: Int): Boolean =
+        bottom >= screenH - 6
 
     /**
      * 探测 DeX 任务栏高度（px）。优先从窗口 dump 里找三星 launcher 的 Taskbar 窗口，

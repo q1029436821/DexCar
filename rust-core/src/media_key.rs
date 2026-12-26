@@ -1,4 +1,18 @@
 //! Capture local call/scan targets before waiting behind other engine input.
+
+pub(crate) const MRKOO_M11PRO_PROFILE: &str = "mrkoo_m11pro";
+/// M11PRO 车机实测中把“播放/暂停”误报为 0xb5 的那个面板 HID 设备（日志 device="3"）。
+pub(crate) const M11PRO_MEDIA_PANEL_DEVICE: &str = "3";
+
+/// 仅对 `mrkoo_m11pro` 档案下 device="3" 的面板按键把误报的 0xb5（数组下标 4）
+/// 归一为 0xcd（PLAY/PAUSE）。不按 usage 全局改写，避免误伤该机型方控或其它 HID
+/// 设备上真正的“下一曲”（0xb5）。
+/// ISS-03: 已移除 0xb5 -> 0xcd 强制重映射。实测方向盘“下一曲”同样以 device="3"
+/// 上报 0xb5，强制改写为 0xcd 会把单按下一曲变成暂停/播放。保留函数签名仅供日志观察。
+pub(crate) fn normalize_m11pro_panel_usage(_enabled: bool, _device_uuid: Option<&str>, usage: u32) -> u32 {
+    usage
+}
+
 pub(crate) struct QueuedKey<T = jni::objects::GlobalRef> {
     pub usage: u32,
     prepared: Option<Option<T>>,
@@ -35,6 +49,16 @@ mod tests {
             QueuedKey::<()>::receive(usage, true, |_| None)
                 .dispatch(|_| panic!("unguarded fallback"), |_| panic!("missing action"));
         }
+    }
+
+    #[test]
+    fn m11pro_pause_compat_preserves_next_track_usage() {
+        assert_eq!(0xb5, normalize_m11pro_panel_usage(true, Some("3"), 0xb5));
+        assert_eq!(0xb5, normalize_m11pro_panel_usage(false, Some("3"), 0xb5));
+        assert_eq!(0xb5, normalize_m11pro_panel_usage(true, Some("4"), 0xb5));
+        assert_eq!(0xb5, normalize_m11pro_panel_usage(true, Some("3"), 0xb6));
+        assert_eq!(0xcd, normalize_m11pro_panel_usage(true, Some("3"), 0xcd));
+        assert_eq!(0xb5, normalize_m11pro_panel_usage(true, None, 0xb5));
     }
 
     #[test]

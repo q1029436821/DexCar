@@ -31,6 +31,7 @@ internal class VideoBitrateAdaptationPolicy(
     private val congestionCooldownMs: Long = DEFAULT_CONGESTION_COOLDOWN_MS,
     private val congestionStepFactor: Double = DEFAULT_CONGESTION_STEP_FACTOR,
     private val congestionHeadroom: Double = DEFAULT_CONGESTION_HEADROOM,
+    private val severeCongestionStreakNeeded: Int = DEFAULT_SEVERE_CONGESTION_STREAK,
     private val warmupMs: Long = 0L,
     private val recoveryStableMs: Long = DEFAULT_RECOVERY_STABLE_MS,
     private val recoveryStepFactor: Double = DEFAULT_RECOVERY_STEP_FACTOR,
@@ -46,6 +47,8 @@ internal class VideoBitrateAdaptationPolicy(
     private var lowStreak = 0
     private var lastAdjustAt = Long.MIN_VALUE / 4
     private var congestionStreak = 0
+    /** 健康交付下连续命中“高 RTT + 2× 严重发送队列”的采样次数；单帧尖峰不能直接砍码率。 */
+    private var severeStreak = 0
     private var lastCongestionAdjustAt = Long.MIN_VALUE / 4
     var unsupported: Boolean = false
         private set
@@ -66,6 +69,7 @@ internal class VideoBitrateAdaptationPolicy(
         lowStreak = 0
         lastAdjustAt = Long.MIN_VALUE / 4
         congestionStreak = 0
+        severeStreak = 0
         lastCongestionAdjustAt = Long.MIN_VALUE / 4
         lastTrigger = ""
         unsupported = false
@@ -99,6 +103,7 @@ internal class VideoBitrateAdaptationPolicy(
         if (firstSampleAt < 0L) firstSampleAt = now
         if (now - firstSampleAt < warmupMs) {
             congestionStreak = 0
+            severeStreak = 0
             healthySince = -1L
             lowStreak = 0
             ackedBytes?.let { resetBaseline(now, it, writtenFrames) }
@@ -108,6 +113,7 @@ internal class VideoBitrateAdaptationPolicy(
         val acked = ackedBytes ?: return null
         if (tcpState != 1 || sampleAgeMs == null || sampleAgeMs > MAX_SAMPLE_AGE_MS) {
             congestionStreak = 0
+            severeStreak = 0
             healthySince = -1L
             resetBaseline(now, acked, writtenFrames)
             return null
@@ -120,21 +126,29 @@ internal class VideoBitrateAdaptationPolicy(
             val deliveryBits = deliveryBytesPerSec?.takeIf { it > 0L }?.let { it * 8L }
             val highRtt = rttUs != null && rttUs >= congestionRttUs
             val highQueue = queuedBytes != null && queuedBytes >= congestionQueuedBytes
-            val severeQueueWithHighRtt = highRtt && queuedBytes != null && queuedBytes >= (congestionQueuedBytes * 3L) / 2L
+            // 交付速率高于发送速率（≥1.10x）说明 Wi-Fi 链路实际在排空；此时只有 RTT 高且
+            // 发送队列达到普通阈值的 2 倍，并连续命中多帧，才判断为真实拥塞，避免瞬时队列
+            // 尖峰（如 312KB/160KB）在 6500kbps 正常交付情况下把码率砍到 4225kbps 导致画面发糊。
+            val severeQueueWithHighRtt = highRtt && queuedBytes != null &&
+                queuedBytes >= congestionQueuedBytes * SEVERE_QUEUE_MULTIPLIER
             val deliveryClearlyHealthy = deliveryBits != null &&
                 deliveryBits >= (measuredSentBps * DELIVERY_HEALTHY_RATIO).toLong()
-            val congested = if (deliveryClearlyHealthy) {
-                severeQueueWithHighRtt
-            } else {
-                highRtt || highQueue
-            }
-            if (congested) {
-                congestionStreak++
-                healthySince = -1L
-            } else {
+            val streakCount: Int
+            val streakNeeded: Int
+            if (deliveryClearlyHealthy) {
                 congestionStreak = 0
+                if (severeQueueWithHighRtt) severeStreak++ else severeStreak = 0
+                streakCount = severeStreak
+                streakNeeded = severeCongestionStreakNeeded
+            } else {
+                severeStreak = 0
+                val congestedNow = highRtt || highQueue
+                if (congestedNow) congestionStreak++ else congestionStreak = 0
+                streakCount = congestionStreak
+                streakNeeded = congestionStreakNeeded
             }
-            if (congestionStreak >= congestionStreakNeeded &&
+            if (streakCount > 0) healthySince = -1L
+            if (streakCount >= streakNeeded &&
                 now - lastCongestionAdjustAt >= congestionCooldownMs) {
                 val proposed = minOf(
                     (currentBitrate * congestionStepFactor).toLong(),
@@ -144,6 +158,7 @@ internal class VideoBitrateAdaptationPolicy(
                     .coerceAtMost(currentBitrate - MIN_STEP_BPS).toInt()
                 if (target >= minBitrate && target < currentBitrate) {
                     congestionStreak = 0
+                    severeStreak = 0
                     lastCongestionAdjustAt = now
                     lastAdjustAt = now
                     lastDeliveryBps = deliveryBits ?: 0L
@@ -158,6 +173,7 @@ internal class VideoBitrateAdaptationPolicy(
             }
         } else {
             congestionStreak = 0
+            severeStreak = 0
         }
 
         if (baselineAt < 0L || acked < baselineAcked || writtenFrames <= baselineWritten) {
@@ -248,6 +264,7 @@ internal class VideoBitrateAdaptationPolicy(
         const val DEFAULT_CONGESTION_RTT_US = 120_000L
         const val DEFAULT_CONGESTION_QUEUED_BYTES = 160L * 1024L
         const val DEFAULT_CONGESTION_STREAK = 2
+        const val DEFAULT_SEVERE_CONGESTION_STREAK = 3
         const val DEFAULT_CONGESTION_COOLDOWN_MS = 2_500L
         const val DEFAULT_CONGESTION_STEP_FACTOR = 0.65
         const val DEFAULT_CONGESTION_HEADROOM = 0.55
@@ -262,6 +279,7 @@ internal class VideoBitrateAdaptationPolicy(
         private const val MIN_FRAMES_PER_WINDOW = 10L
         private const val MAX_WINDOW_STALE_FACTOR = 3L
         private const val MIN_STEP_BPS = 250_000L
-        private const val DELIVERY_HEALTHY_RATIO = 1.20
+        private const val DELIVERY_HEALTHY_RATIO = 1.10
+        private const val SEVERE_QUEUE_MULTIPLIER = 2L
     }
 }

@@ -963,6 +963,7 @@ async fn negotiate_connection(
         touch_tx,
         key_tx,
         p.carwith_display.is_none() || p.system_carlife_source,
+        p.head_unit_profile == crate::media_key::MRKOO_M11PRO_PROFILE,
         crate::consumer_hid::ConsumerHid::for_session_with_outback(wifi_iap_id, &info, &main_screen_id, denso_outback)
             .with_local_phone_dedup(p.carwith_display.is_none() || p.system_carlife_source)
             .with_call_control_trace(p.system_carlife_source),
@@ -4118,7 +4119,7 @@ mod display_size_tests {
         let dispatcher = spawn_event_dispatcher(inbound, mpsc::unbounded_channel().1, Arc::new(|_| None),
             control, Arc::new(Mutex::new(crate::pipeline::Pipeline::new())), Default::default(), 0,
             Arc::new(Mutex::new(crate::modes::Modes::initial())), None, mpsc::unbounded_channel().0,
-            keys, false, crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
+            keys, false, false, crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
             crate::receiver_ui::LimitedUi::from_info(&info), Some(theme.clone()), Some("main".into()),
             (1920, 720), TouchSurface::Display, Arc::new(Mutex::new((1920, 720))), Arc::default());
         let start = std::time::Instant::now();
@@ -4267,7 +4268,7 @@ mod display_size_tests {
         let info = Value::dict(vec![]);
         let surface = TouchSurface::for_receiver(change_viewport, false, (1920, 720), None, &pipeline);
         let dispatcher = spawn_event_dispatcher(inbound, ui_rx, reply, control, pipeline,
-            crate::cluster_screen::Commands::default(), 0, modes, None, touch, keys, true,
+            crate::cluster_screen::Commands::default(), 0, modes, None, touch, keys, true, false,
             crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
             crate::receiver_ui::LimitedUi::from_info(&info), None, Some("main".into()),
             (1920, 720), surface, Arc::new(Mutex::new((1920, 720))), Arc::default());
@@ -4927,7 +4928,7 @@ mod display_size_tests {
             let info = Value::dict(vec![]);
             let pipeline = Arc::new(Mutex::new(crate::pipeline::Pipeline::new()));
             let dispatcher = spawn_event_dispatcher(inbound, ui_rx, reply, control.clone(), pipeline,
-                Default::default(), 0, modes.clone(), None, touch, keys, true,
+                Default::default(), 0, modes.clone(), None, touch, keys, true, false,
                 crate::consumer_hid::ConsumerHid::for_session(0, &info, "main"),
                 crate::receiver_ui::LimitedUi::from_info(&info), None, Some("main".into()),
                 (1920, 720), TouchSurface::Display, Arc::new(Mutex::new((1920, 720))), Arc::default());
@@ -7412,6 +7413,7 @@ fn spawn_event_dispatcher(
     touch_tx: mpsc::UnboundedSender<TouchInput>,
     key_tx: mpsc::UnboundedSender<crate::media_key::QueuedKey>,
     local_phone: bool,
+    m11pro_panel_compat: bool,
     mut consumer_hid: crate::consumer_hid::ConsumerHid,
     mut limited_ui: crate::receiver_ui::LimitedUi,
     carlife_theme: Option<Arc<crate::carlife::theme::ThemeLink>>,
@@ -7632,9 +7634,17 @@ fn spawn_event_dispatcher(
                                 pipeline.lock().screen_config_generation == stamp.configuration)
                                 .then_some((stamp.ownership, stamp.configuration))
                         }) {
+                            let device = uuid_text(uuid);
                             for usage in keys {
                                 crate::emit_hid_log(&format!("HID-KEY: device={uuid:?} input=0x{usage:x} pressed={}",usage!=crate::voice_key::HID_UP));
-                                let key = crate::media_key::QueuedKey::receive(usage, local_phone, crate::prepare_media_key);
+                                let effective_usage = crate::media_key::normalize_m11pro_panel_usage(m11pro_panel_compat, device.as_deref(), usage);
+                                if m11pro_panel_compat && device.as_deref() == Some(crate::media_key::M11PRO_MEDIA_PANEL_DEVICE) && usage == 0xb5 {
+                                    crate::emit_hid_log(&format!(
+                                        "HID-KEY-COMPAT: profile={} device={device:?} raw=0x{usage:x} mapped=0x{effective_usage:x} action=passthrough pressed={}",
+                                        crate::media_key::MRKOO_M11PRO_PROFILE, usage != crate::voice_key::HID_UP
+                                    ));
+                                }
+                                let key = crate::media_key::QueuedKey::receive(effective_usage, local_phone, crate::prepare_media_key);
                                 let _ = key_tx.send(key);
                             }
                             continue;

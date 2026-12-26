@@ -107,6 +107,36 @@ class SpikeCaster(
     /** 编码器 InputSurface：可以由 shell UserService 拿去建屏（S3 推荐路径）。 */
     val encoderSurface: Surface? get() = inputSurface
 
+    /**
+     * 启动后编码链路自检：读取编码器实际 inputFormat，确认是否真的落到
+     * 硬件编码器 + Surface 输入 + 目标分辨率/帧率，供连接日志直接核对。
+     */
+    fun encoderSelfCheckLine(): String {
+        val c = codec
+        val input = runCatching { c?.inputFormat }.getOrNull()
+        fun int(key: String): Int? = runCatching { input?.getInteger(key) }.getOrNull()
+        val reportedColor = int(MediaFormat.KEY_COLOR_FORMAT)?.takeIf { it != 0 }
+        val expectedColor = MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        val info = EncoderSelfCheckInfo(
+            codecName = runCatching { c?.name }.getOrNull(),
+            mime = actualCodec.mime,
+            requestedWidth = width,
+            requestedHeight = height,
+            requestedFps = fps,
+            actualWidth = int(MediaFormat.KEY_WIDTH)?.takeIf { it > 0 } ?: width,
+            actualHeight = int(MediaFormat.KEY_HEIGHT)?.takeIf { it > 0 } ?: height,
+            actualFps = int(MediaFormat.KEY_FRAME_RATE)?.takeIf { it > 0 } ?: fps,
+            bitrateKbps = bitrate / 1000,
+            colorFormat = reportedColor ?: expectedColor,
+            colorReported = reportedColor != null,
+            expectedColorFormat = expectedColor,
+            surfaceValid = inputSurface?.isValid == true,
+            hardware = encoderHardwareAccelerated,
+            encoderMode = encoderMode.name,
+        )
+        return info.line()
+    }
+
     /** P2：切源时暂停/恢复推帧；暂停期间仍排空编码器，恢复时先请求关键帧。 */
     fun setPushing(enabled: Boolean) {
         synchronized(lock) {

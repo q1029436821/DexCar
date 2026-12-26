@@ -231,12 +231,25 @@ private fun DisplaySection(connected: Boolean) {
         )
 
         SectionDivider()
-        Text("DeX 刷新率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+        Text("DeX 稳定性帧率", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(6.dp))
+        var fpsCap by remember(revision) { mutableStateOf(SettingsStore.dexFpsCap) }
+        AdaptiveChoiceGroup(
+            options = listOf(30 to "30FPS 稳态（推荐）", 60 to "60FPS 高刷"),
+            selected = fpsCap,
+            onSelect = {
+                fpsCap = it
+                SettingsStore.dexFpsCap = it
+                SettingsRevision.bump()
+            },
+            enabled = { !connected },
+        )
         Text(
-            "跟随车机声明的最高帧率输出（不再按温控强制降帧/降码率）；720P 码率固定 3~6.5Mbps 自适应，车机声明低于 30FPS 时保持恒定帧率",
+            if (connected) "连接中不可切换，下次连接生效。默认 30FPS 恒定输出可明显降低编码发热，并让同码率下画面更清晰；仍受车机声明上限约束。"
+            else "默认 30FPS 恒定输出可明显降低编码发热，并让同码率下画面更清晰；需要滑动更跟手时可切 60FPS。仍受车机声明上限约束。",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(top = 6.dp),
         )
         SectionDivider()
         var lowPower by remember(revision) { mutableStateOf(SettingsStore.lowPowerVideo) }
@@ -251,6 +264,22 @@ private fun DisplaySection(connected: Boolean) {
         )
         Text(
             "整段会话维持 20FPS 上限；保持恒定帧率，减少静止/触摸切换时的编码器重配",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
+        SectionDivider()
+        var lockScreenOff by remember(revision) { mutableStateOf(SettingsStore.lockScreenOff) }
+        SwitchLine(
+            title = "锁屏真息屏",
+            checked = lockScreenOff,
+            onCheckedChange = {
+                lockScreenOff = it
+                SettingsStore.lockScreenOff = it
+                SettingsRevision.bump()
+            },
+        )
+        Text(
+            "实验性，默认关闭：开启后锁屏会释放 FULL_WAKE_LOCK 且不自动唤醒屏幕，让手机屏幕完全熄灭；本机 One UI 真正 Doze 后可能把投屏限流到 1fps 甚至断流，若车机画面卡顿请关闭恢复锁屏保活。",
             color = TextSecondary,
             style = MaterialTheme.typography.labelSmall,
         )

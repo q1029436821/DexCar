@@ -23,8 +23,6 @@ private typealias Entry = DexJournalCodec.Entry
 internal object DexSettingsJournal {
     private const val TAG = "DEX-JOURNAL"
     private const val FILE = "dex-settings.journal"
-    private const val NULL_MARK = "\\N"
-    private const val VERSION = DexJournalCodec.VERSION
 
     private fun serialize(entry: Entry): String = DexJournalCodec.serialize(entry)
 
@@ -87,13 +85,14 @@ internal object DexSettingsJournal {
 
     /** 解析 [readAll] 的多键输出；缺标记的键返回 Fail，不会当成 null 原值。 */
     internal fun parseBatchRead(keys: List<String>, out: String): Map<String, ReadResult> {
-        val values = HashMap<String, StringBuilder>()
+        val keySet = keys.toSet()
+        val values = HashMap<String, StringBuilder>(keys.size)
         var current: String? = null
         for (raw in out.lineSequence()) {
             val line = raw.trim()
             if (line.startsWith("@@K:")) {
                 val key = line.removePrefix("@@K:").trim()
-                current = if (key in keys) key else null
+                current = if (key in keySet) key else null
                 current?.let { values.getOrPut(it) { StringBuilder() } }
             } else if (current != null) {
                 val sb = values.getValue(current)
@@ -142,7 +141,7 @@ internal object DexSettingsJournal {
                 DexCarRepo.log("$TAG: 发现无法识别或越界的记录行，按日志损坏处理")
                 continue
             }
-            if (entry.legacy || entry.applied == null && entry.id.isEmpty()) needsMigration = true
+            if (entry.legacy) needsMigration = true
             entries += entry
         }
         val normalized = DexJournalCodec.normalize(entries)
@@ -273,7 +272,8 @@ internal object DexSettingsJournal {
     fun completeIds(ids: Collection<String>): Boolean {
         if (ids.isEmpty()) return true
         val entries = load() ?: return false
-        val left = entries.filterNot { it.id in ids }
+        val idSet = if (ids is Set<String>) ids else ids.toSet()
+        val left = entries.filterNot { it.id in idSet }
         if (left.size == entries.size) return true
         return save(left)
     }

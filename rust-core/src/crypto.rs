@@ -13,7 +13,7 @@
 //!   `apply_keystream`，不能每帧新建（否则每帧都从计数 0 开始，解出乱码）。
 
 use aes::Aes128;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
@@ -78,6 +78,21 @@ pub fn chacha_seal(key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -
             },
         )
         .unwrap_or_default()
+}
+
+/// ChaCha20-Poly1305 原地密封：直接加密 `buffer`，返回 16B tag。
+/// 视频帧发送热路径用它避免把明文再复制成一份密文，减少每帧一次整帧分配与拷贝。
+pub fn chacha_seal_in_place(key: &[u8], nonce: &[u8; 12], buffer: &mut [u8], aad: &[u8]) -> Option<[u8; 16]> {
+    if key.len() != 32 {
+        return None;
+    }
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(nonce), aad, buffer)
+        .ok()?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(tag.as_slice());
+    Some(out)
 }
 
 /// ChaCha20-Poly1305 解密（密文‖tag）；认证失败/密钥长度错返回 Err。

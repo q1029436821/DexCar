@@ -64,6 +64,9 @@ internal class ShellHostContext<T : Any>(
  * 通过客户端 Binder 的死亡通知释放虚拟屏，即使 App 被更新或强制退出。
  */
 class SpikeShellService @JvmOverloads constructor(context: Context? = null) : ISpikeShell.Stub() {
+    init {
+        serviceInstance = this
+    }
 
     private val hostContext = ShellHostContext(context?.takeIf { it.packageName == BuildConfig.APPLICATION_ID },
         { it.applicationInfo.uid }, ::packageContextForCaller)
@@ -1506,6 +1509,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         /** DeX 虚拟屏的合成刷新率默认值（实际由调用方传 refreshHz 对齐编码器）。 */
         private const val DEX_REFRESH_RATE_HZ = 60f
         private val lock = Any()
+        @Volatile private var serviceInstance: SpikeShellService? = null
         private var display: VirtualDisplay? = null
         private val displays = LinkedHashMap<Int, VirtualDisplay>()
         /** overlay displayId -> its mirror VirtualDisplay (value also lives in [displays] under overlayId). */
@@ -1518,7 +1522,11 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         private val displayLease = DisplayOwnerLease<IBinder>(lock) {
             val count = displays.size
             releaseDisplaysLocked()
-            Log.i(TAG, "display owner retired released=$count")
+            // 宿主进程崩溃/连接断开时也必须恢复物理主屏供电，否则面板会一直停在被我们断电的状态。
+            if (physicalScreenOff) {
+                runCatching { serviceInstance?.setPhysicalScreenPower(true) }
+            }
+            Log.i(TAG, "display owner retired released=$count screenRestored=${!physicalScreenOff}")
         }
         private fun releaseDisplaysLocked() {
             val hadOverlay = overlayMirrors.isNotEmpty()

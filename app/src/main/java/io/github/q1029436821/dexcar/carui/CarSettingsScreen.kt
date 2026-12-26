@@ -1,8 +1,6 @@
 ﻿@file:Suppress("DEPRECATION")   // 平台 API / 旧图标名已废弃但当前无替代，统一在此抑制
 package io.github.q1029436821.dexcar.carui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -185,19 +183,6 @@ private fun WallpaperPicker() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val mode = CarUiSettings.themeMode
     val split = mode == CarThemeMode.AUTO
-    val dexWallpaperPath = CarUiSettings.dexWallpaperPath
-    var dexMessage by remember { mutableStateOf<String?>(null) }
-    val dexPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val file = java.io.File(context.filesDir, "dex-wallpaper.jpg")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                file.outputStream().use { output -> input.copyTo(output) }
-            }
-            CarUiSettings.updateDexWallpaper(file.absolutePath)
-            dexMessage = "已保存，连接车机后生效"
-        }.onFailure { dexMessage = "保存失败：${it.message}" }
-    }
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         CarWallpaper.entries.forEach { wallpaper ->
             val selected = CarUiSettings.wallpaper == wallpaper
@@ -258,30 +243,6 @@ private fun WallpaperPicker() {
                 )
             }
         }
-    }
-    Spacer(Modifier.height(12.dp))
-    HorizontalDivider(color = CarMuted.copy(alpha = .18f))
-    Spacer(Modifier.height(10.dp))
-    Text("DeX 桌面壁纸", color = CarInk, fontSize = 16.sp)
-    Spacer(Modifier.height(4.dp))
-    Text(
-        if (dexWallpaperPath != null) "已从相册选择，连接车机后铺在 DeX 桌面后面（应用窗口不受影响）"
-        else "不选时尝试通过 Shizuku 读取 DeX/系统壁纸；读取失败时请在这里从相册选择一张图",
-        color = CarMuted, fontSize = 12.sp,
-    )
-    Spacer(Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Button(onClick = { dexPicker.launch("image/*") }) {
-            Text(if (dexWallpaperPath != null) "重新选择" else "从相册选择", fontSize = 14.sp)
-        }
-        if (dexWallpaperPath != null) {
-            TextButton(onClick = {
-                runCatching { java.io.File(dexWallpaperPath).delete() }
-                CarUiSettings.updateDexWallpaper(null)
-                dexMessage = null
-            }) { Text("清除", fontSize = 14.sp) }
-        }
-        dexMessage?.let { Text(it, color = CarMuted, fontSize = 12.sp) }
     }
 }
 

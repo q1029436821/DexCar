@@ -29,7 +29,7 @@
 //!    独立的存活信号；缺失时 RECORD 后约 10s 整轮会话被 reset（2026-10-19 奥迪 3315
 //!    两轮实测，视频/feedback/事件通道当时全都健康）。
 
-use crate::crypto::{chacha_seal, nonce64, Aes128CtrStream};
+use crate::crypto::{chacha_seal_in_place, nonce64, Aes128CtrStream};
 use crate::timing::ntp_be;
 use crate::video_format::VideoCodec;
 use std::time::Duration;
@@ -1092,10 +1092,13 @@ impl ScreenSender {
             self.last_sps.as_deref().zip(self.last_pps.as_deref())
         } else { None };
         let pair_bytes = pair.map_or(0, |(s, p)| 8 + s.len() + p.len());
-        let mut plain = Vec::with_capacity(annexb.len() + pair_bytes);
+        // 单缓冲直出：预留 128B 头，把长度前缀 NAL 直接写进 wire，再原地加密。
+        // 旧路径每帧要 plain -> sealed -> wire 三次整帧分配/拷贝，现在只剩 annexb -> wire 一次。
+        let mut wire = Vec::with_capacity(HEADER_LEN + annexb.len() + pair_bytes + TAG_SIZE);
+        wire.resize(HEADER_LEN, 0);
         let mut append_nal = |nal: &[u8]| {
-            plain.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            plain.extend_from_slice(nal);
+            wire.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            wire.extend_from_slice(nal);
         };
         for &nal in &nals {
             let kind = self.source_nal_type(nal);
@@ -1110,38 +1113,40 @@ impl ScreenSender {
             }
             append_nal(nal);
         }
-        if plain.is_empty() {
+        if wire.len() == HEADER_LEN {
             return Ok(true);
         }
 
         let ntp = ntp_le_from_us(pts_us);
+        let plain_len = wire.len() - HEADER_LEN;
+        let frame_counter = self.frame_counter;
         // 头只能构造一次：ChaCha 的 AAD 必须是最终写出的那 128 字节
         let mut next_aes = None;
-        let (header, body) = match &mut self.cipher {
+        match &mut self.cipher {
             ScreenCipher::ChaCha(key) => {
-                let mut header = build_header(OP_FRAME, plain.len() + TAG_SIZE, &ntp);
+                let mut header = build_header(OP_FRAME, plain_len + TAG_SIZE, &ntp);
                 if self.codec==VideoCodec::Hevc {header[5]=0x10;}
-                let sealed = chacha_seal(&*key, &nonce64(self.frame_counter), &plain, &header);
-                (header, sealed)
+                wire[..HEADER_LEN].copy_from_slice(&header);
+                let Some(tag) = chacha_seal_in_place(&key[..], &nonce64(frame_counter), &mut wire[HEADER_LEN..], &header) else {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid screen ChaCha key"));
+                };
+                wire.extend_from_slice(&tag);
             }
             ScreenCipher::AesCtr(stream) => {
                 // 无 tag、长度不变；密钥流状态跨帧连续（apply_keystream 推进内部计数器）
-                let mut header = build_header(OP_FRAME, plain.len(), &ntp);
+                let mut header = build_header(OP_FRAME, plain_len, &ntp);
                 if self.codec==VideoCodec::Hevc {header[5]=0x10;}
-                let mut encrypted = plain.clone();
+                wire[..HEADER_LEN].copy_from_slice(&header);
+                let ciphertext = &mut wire[HEADER_LEN..];
                 if scope.is_some() || self.m2pro_transport || self.keyframe_trace.is_some() && self.resource_grant.is_none() {
                     let mut next = stream.clone();
-                    next.apply_keystream(&mut encrypted);
+                    next.apply_keystream(ciphertext);
                     next_aes = Some(next);
                 } else {
-                    stream.apply_keystream(&mut encrypted);
+                    stream.apply_keystream(ciphertext);
                 }
-                (header, encrypted)
             }
-        };
-        let mut wire = Vec::with_capacity(HEADER_LEN + body.len());
-        wire.extend_from_slice(&header);
-        wire.extend_from_slice(&body);
+        }
         if !self.write_video_record(&wire, scope, picture.as_ref()).await? {
             // A newer request may supersede this IDR before its first byte.
             // Its dependent deltas cannot be sent while waiting for that ACK.
@@ -1212,9 +1217,9 @@ impl ScreenSender {
                 self.video_log(format_args!("IDR TCP written pts={pts_us}us frame={} wire={}B origin={}; receiver decode/display unconfirmed", self.frames, wire.len(), origin.as_str()));
             }
         }
-        self.bytes = self.bytes.wrapping_add(plain.len() as u64);
+        self.bytes = self.bytes.wrapping_add(plain_len as u64);
         self.frames_since_keep_alive = self.frames_since_keep_alive.wrapping_add(1);
-        self.bytes_since_keep_alive = self.bytes_since_keep_alive.wrapping_add(plain.len() as u64);
+        self.bytes_since_keep_alive = self.bytes_since_keep_alive.wrapping_add(plain_len as u64);
         if let (Some(signal), Some(frame)) = (&self.first_frame_written, handoff_frame) {
             signal.written.send_if_modified(|last| {
                 if *last == Some(frame) { return false; }
@@ -1343,43 +1348,45 @@ fn ntp_le_from_us(pts_us: u64) -> [u8; 8] {
 /// 按 00 00 00 01 / 00 00 01 起始码切分 AnnexB 码流为 NAL 载荷列表（不含起始码）。
 /// 无起始码时：非空输入整体视为一个 NAL（对齐参考实现 splitAnnexB）。
 pub fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<usize> = Vec::new();
+    let mut units = Vec::new();
+    let mut body_start: Option<usize> = None;
     let mut index = 0;
     while index + 3 < data.len() {
-        if data[index] == 0 && data[index + 1] == 0 {
+        let prefix = if data[index] == 0 && data[index + 1] == 0 {
             if data[index + 2] == 1 {
-                starts.push(index);
-                index += 3;
-                continue;
+                Some(3)
+            } else if data[index + 2] == 0 && data[index + 3] == 1 {
+                Some(4)
+            } else {
+                None
             }
-            if index + 3 < data.len() && data[index + 2] == 0 && data[index + 3] == 1 {
-                starts.push(index);
-                index += 4;
-                continue;
-            }
-        }
-        index += 1;
-    }
-    if starts.is_empty() {
-        if !data.is_empty() {
-            return vec![data];
-        }
-        return Vec::new();
-    }
-    let mut units = Vec::with_capacity(starts.len());
-    for (unit, &start) in starts.iter().enumerate() {
-        let prefix = if data[start + 2] == 1 { 3 } else { 4 };
-        let body_start = start + prefix;
-        let body_end = if unit + 1 < starts.len() {
-            starts[unit + 1]
         } else {
-            data.len()
+            None
         };
-        if body_end > body_start {
-            units.push(&data[body_start..body_end]);
+        let Some(prefix) = prefix else {
+            index += 1;
+            continue;
+        };
+        if let Some(start) = body_start {
+            if index > start {
+                units.push(&data[start..index]);
+            }
         }
+        // 与旧实现一致：只有后续存在正文的起始码才进入 starts；尾部起始码前
+        // 已有的单元照常保留，最后一个起始码之后没有正文则不产生空单元。
+        body_start = Some(index + prefix);
+        index += prefix;
     }
-    units
+    match body_start {
+        Some(start) => {
+            if data.len() > start {
+                units.push(&data[start..]);
+            }
+            units
+        }
+        None if !data.is_empty() => vec![data],
+        None => Vec::new(),
+    }
 }
 
 /// H.264 NAL 类型（首字节低 5 位）；空切片返回 0。

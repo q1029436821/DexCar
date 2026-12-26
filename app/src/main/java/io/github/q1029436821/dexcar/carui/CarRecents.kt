@@ -1,15 +1,25 @@
 package io.github.q1029436821.dexcar.carui
 
+import android.app.Presentation
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Point
+import android.graphics.drawable.ColorDrawable
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
+import android.view.Gravity
+import android.view.ViewGroup
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
+import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -67,6 +77,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,13 +85,23 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import io.github.q1029436821.dexcar.R
 import io.github.q1029436821.dexcar.session.DexCarRepo
-import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,12 +127,16 @@ private val PillShape = RoundedCornerShape(15.dp)
 
 /**
  * 自建多任务面板与 CarUiCaster 之间的进程内桥梁。
- * 面板 Activity 和投屏宿主同进程，用弱引用避免泄漏；所有方法都可在 IO 线程调用，
- * Activity 操作统一 post 到主线程。
+ *
+ * 面板以 [Presentation] 直接叠加在 DeX 虚拟屏顶层（窗口高度避开底部任务栏），
+ * 不再启动独立 Activity 抢占 DeX 任务栈，因此不会被全屏/自由窗口应用压住，也不用等待
+ * am start / move-to-front / focus 轮询。所有公开方法可在 IO 线程调用，窗口操作统一 post 到主线程。
  */
 internal object CarRecentsPanel {
+    private val main: Handler by lazy { Handler(Looper.getMainLooper()) }
+
     @Volatile
-    private var ref: WeakReference<CarRecentsActivity>? = null
+    private var presentation: RecentsPresentation? = null
 
     @Volatile
     private var displayId: Int = -1
@@ -124,15 +149,10 @@ internal object CarRecentsPanel {
     @Volatile
     private var switchingAway: Boolean = false
 
-    /** 显式关闭代数：每次真正关闭面板（close / onClosed）时递增，避免 promote 协程在冷启动未 onOpened 时误判。 */
+    /** 显式关闭代数：每次真正关闭面板时递增；保留给调用方避免异步竞争。 */
     @Volatile
     var closeGeneration: Long = 0L
         private set
-
-    fun noteBeforeOpen(wasDesktop: Boolean) {
-        desktopBeforeOpen = wasDesktop
-        switchingAway = false
-    }
 
     fun markSwitchingAway() {
         switchingAway = true
@@ -142,68 +162,120 @@ internal object CarRecentsPanel {
         switchingAway = false
     }
 
-    fun onOpened(activity: CarRecentsActivity, displayId: Int) {
-        ref = WeakReference(activity)
-        this.displayId = displayId
-        // 面板出现后立即退出桌面鼠标语义，让触摸原样送到面板，避免首屏前几百毫秒被当作桌面点击。
-        DexDisplayState.setOverlays(false, false)
-        DexDisplayState.markRecentsClosed()
-        DexDisplayState.setDesktopVisible(false)
-    }
-
-    /** @return true 表示面板是原样关闭回桌面，调用方可立即恢复 desktopVisible。 */
-    fun onClosed(activity: CarRecentsActivity): Boolean {
-        val current = ref?.get()
-        var restoreDesktop = false
-        if (current === activity) {
-            restoreDesktop = desktopBeforeOpen && !switchingAway
-            closeGeneration++
-            ref = null
-            displayId = -1
+    /**
+     * 在目标副屏顶层显示多任务面板。只创建 Presentation 窗口，不启动 Activity、不执行
+     * dumpsys/am 轮询，首帧通常几十毫秒内可见。
+     */
+    suspend fun open(context: Context, target: Int, wasDesktop: Boolean, bottomInsetPx: Int): Boolean {
+        if (target <= 0) return false
+        if (isOpen(target)) return true
+        return withContext(Dispatchers.Main.immediate) {
+            if (isOpen(target)) return@withContext true
+            val app = context.applicationContext ?: context
+            val display = app.getSystemService(DisplayManager::class.java)?.getDisplay(target)
+            val started = SystemClock.uptimeMillis()
+            if (display == null || !display.isValid) {
+                DexCarRepo.log("DEX: recents overlay open failed display=$target reason=display_unavailable")
+                return@withContext false
+            }
+            // 面板出现前就退出桌面鼠标语义，避免首帧前触摸被当作桌面点击。
+            DexDisplayState.setOverlays(false, false)
+            DexDisplayState.markRecentsClosed()
+            DexDisplayState.setDesktopVisible(false)
+            val next = RecentsPresentation(app, display, target, bottomInsetPx) { reason ->
+                close(target, reason)
+            }
+            next.setOnDismissListener { onPresentationDismissed(next) }
+            displayId = target
+            desktopBeforeOpen = wasDesktop
             switchingAway = false
+            presentation = next
+            try {
+                next.show()
+                if (!next.isShowing || displayId != target || presentation !== next) {
+                    error("overlay not showing")
+                }
+                DexCarRepo.log(
+                    "DEX: recents overlay open display=$target wasDesktop=$wasDesktop " +
+                        "bottomInset=$bottomInsetPx costMs=${SystemClock.uptimeMillis() - started}",
+                )
+                true
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) throw t
+                runCatching { if (next.isShowing) next.dismiss() }
+                if (presentation === next) {
+                    presentation = null
+                    displayId = -1
+                    desktopBeforeOpen = false
+                }
+                if (target == CarUiCaster.currentDisplayId && CarUiCaster.running) {
+                    DexDisplayState.setDesktopVisible(wasDesktop)
+                }
+                DexCarRepo.log(
+                    "DEX: recents overlay open failed display=$target " +
+                        "err=${t.javaClass.simpleName}: ${t.message}",
+                )
+                false
+            }
         }
-        return restoreDesktop
     }
 
-    fun isOpen(target: Int): Boolean {
-        if (displayId != target) return false
-        val activity = ref?.get() ?: return false
-        return !activity.isFinishing && !activity.isDestroyed
+    private fun onPresentationDismissed(p: RecentsPresentation) {
+        if (presentation !== p) return
+        val id = displayId
+        val restoreDesktop = desktopBeforeOpen && !switchingAway
+        presentation = null
+        displayId = -1
+        desktopBeforeOpen = false
+        switchingAway = false
+        closeGeneration++
+        if (restoreDesktop && id > 0 && id == CarUiCaster.currentDisplayId && CarUiCaster.running) {
+            DexDisplayState.setDesktopVisible(true)
+        }
+        if (id > 0) CarUiCaster.onRecentsPanelClosed(id)
+        DexCarRepo.log(
+            "DEX: recents overlay closed display=$id reason=${p.closeReason} restoreDesktop=$restoreDesktop",
+        )
     }
+
+    fun isOpen(target: Int): Boolean = displayId == target && presentation != null
 
     /** 请求收起面板（非阻塞）。 */
-    fun close(target: Int): Boolean {
-        if (!isOpen(target)) return false
+    fun close(target: Int, reason: String = "request"): Boolean {
+        if (displayId != target) return false
+        val p = presentation ?: return false
+        if (p.closing) return true
         closeGeneration++
-        val activity = ref?.get() ?: return false
-        activity.runOnUiThread {
-            if (!activity.isFinishing && !activity.isDestroyed) activity.finishAndRemoveTask()
+        p.closeReason = reason
+        p.closing = true
+        val dismiss = Runnable {
+            if (presentation === p) runCatching { p.dismiss() }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) dismiss.run() else main.post(dismiss)
         return true
     }
 
-    /** 请求收起并等待面板真正离开，供任务栏三键 / 兜底逻辑使用。 */
+    /** 请求收起并等待面板真正离场，供任务栏三键 / 兜底逻辑使用。 */
     suspend fun closeAndAwait(target: Int, timeoutMs: Long = 900L): Boolean {
         if (!isOpen(target)) return true
-        close(target)
+        close(target, "await")
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
-            delay(30)
+            delay(20)
             if (!isOpen(target)) return true
         }
-        // 极端兜底：Activity.finish 没有在窗口时间内离场时，移除本面板任务。
-        val dump = runCatching { io.github.q1029436821.dexcar.shizuku.ShizukuTools.exec(
-            DexWindowControl.TASK_DUMP_COMMAND, 2_000,
-        ).out }.getOrDefault("")
-        val ownId = findOwnRecentsTaskId(dump, target)
-        if (ownId > 0) {
-            runCatching { io.github.q1029436821.dexcar.shizuku.ShizukuTools.exec("am stack remove $ownId", 3_000) }
-        }
-        delay(120)
+        close(target, "await_timeout")
+        delay(60)
         return !isOpen(target)
     }
 
-    /** 顶层任务是否就是本应用的多任务面板（用于检查/提升面板到全屏应用前方）。 */
+    /** 会话退出/重建时直接收起当前面板，避免旧 Presentation 叠在新会话画面上。 */
+    fun closeCurrent(reason: String) {
+        val target = displayId
+        if (target > 0) close(target, reason)
+    }
+
+    /** 顶层任务是否就是本应用的多任务面板（保留给旧调用/测试；Presentation 模式不在任务栈中）。 */
     fun isRecentsTop(task: DexWindowControl.DeckTask?): Boolean =
         task != null && task.packageName == "io.github.q1029436821.dexcar" &&
             task.activity?.contains("CarRecentsActivity", ignoreCase = true) == true
@@ -292,122 +364,35 @@ private object RecentsVisualCache {
 }
 
 /**
- * 运行在 DeX 副屏上的自建最近任务面板。
- * 不依赖三星 Quickstep RecentsActivity（它在自建虚显上只显示“N 个正在运行的应用程序”空壳），
- * 直接从任务栈读取应用任务，用图标 + 名称卡片展示并支持点击切换 / 清理 / 刷新。
+ * Presentation 内的 Compose 状态控制器。点击卡片切换应用、清空任务和刷新逻辑都在这里，
+ * 不再依赖 Activity 生命周期或 Task 栈。
  */
-class CarRecentsActivity : ComponentActivity() {
-    private var expectedDisplayId = -1
-    private var displayListener: DisplayManager.DisplayListener? = null
-    private var uiState by mutableStateOf<RecentsUiState>(RecentsUiState.Loading)
-    private var switchingTaskId by mutableStateOf<Int?>(null)
-    private var clearing by mutableStateOf(false)
-    private var statusMessage by mutableStateOf<String?>(null)
+private class RecentsController(
+    private val context: Context,
+    private val displayId: Int,
+    private val onCloseRequested: (String) -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    var uiState by mutableStateOf<RecentsUiState>(RecentsUiState.Loading)
+    var switchingTaskId by mutableStateOf<Int?>(null)
+    var clearing by mutableStateOf(false)
+    var statusMessage by mutableStateOf<String?>(null)
     private var loadJob: Job? = null
     private var statusJob: Job? = null
+    @Volatile private var disposed = false
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        val id = display?.displayId ?: 0
-        // 绝不能落到手机主屏（那会挡住正在使用手机的用户），只接受 DexCar 本次投屏副屏。
-        if (id <= 0 || id != CarUiCaster.currentDisplayId || !CarUiCaster.running) {
-            DexCarRepo.log("DEX: recents panel rejected display=$id current=${CarUiCaster.currentDisplayId} running=${CarUiCaster.running}")
-            finishAndRemoveTask()
-            return
-        }
-        expectedDisplayId = id
-        setShowWhenLocked(true)
-        registerDisplayRemoval(id)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        @Suppress("DEPRECATION")
-        window.statusBarColor = android.graphics.Color.TRANSPARENT
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = android.graphics.Color.TRANSPARENT
-        CarRecentsPanel.onOpened(this, id)
-        DexCarRepo.log("DEX: recents panel opened display=$id size=${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels} density=${resources.displayMetrics.densityDpi}")
-        setContent {
-            CarRecentsScreen(
-                state = uiState,
-                switchingTaskId = switchingTaskId,
-                clearing = clearing,
-                statusMessage = statusMessage,
-                onSwitch = ::switchTo,
-                onRefresh = ::reload,
-                onClearAll = ::clearAll,
-                onClose = { finishPanel("button") },
-            )
-        }
-        reload()
-    }
-
-    private fun registerDisplayRemoval(id: Int) {
-        val manager = getSystemService(DisplayManager::class.java) ?: return
-        val listener = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) = Unit
-            override fun onDisplayChanged(displayId: Int) = Unit
-            override fun onDisplayRemoved(displayId: Int) {
-                if (displayId == id) runOnUiThread { finishPanel("display_removed") }
-            }
-        }
-        runCatching { manager.registerDisplayListener(listener, null) }
-        displayListener = listener
-    }
-
-    private fun checkProjectionDisplay() {
-        if (isFinishing || isDestroyed) return
-        val id = display?.displayId ?: 0
-        if (id != expectedDisplayId || expectedDisplayId != CarUiCaster.currentDisplayId) {
-            finishPanel("display_changed")
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        checkProjectionDisplay()
-    }
-
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
-        super.onConfigurationChanged(newConfig)
-        checkProjectionDisplay()
-    }
-
-    override fun onDestroy() {
-        displayListener?.let { listener ->
-            runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
-        }
-        displayListener = null
-        loadJob?.cancel()
-        statusJob?.cancel()
-        val id = expectedDisplayId
-        val restoreDesktop = CarRecentsPanel.onClosed(this)
-        if (restoreDesktop && id > 0 && id == CarUiCaster.currentDisplayId && CarUiCaster.running) {
-            DexDisplayState.setDesktopVisible(true)
-        }
-        if (id > 0) CarUiCaster.onRecentsPanelClosed(id)
-        DexCarRepo.log("DEX: recents panel destroyed display=$id")
-        super.onDestroy()
-    }
-
-    private fun finishPanel(reason: String) {
-        if (isFinishing || isDestroyed) return
-        DexCarRepo.log("DEX: recents panel close reason=$reason display=$expectedDisplayId")
-        finishAndRemoveTask()
-    }
-
-    private fun reload() {
-        val id = expectedDisplayId
-        if (id <= 0) return
+    fun reload() {
+        if (disposed) return
         loadJob?.cancel()
         uiState = RecentsUiState.Loading
-        loadJob = lifecycleScope.launch {
-            val started = SystemClock.uptimeMillis()
+        val started = SystemClock.uptimeMillis()
+        loadJob = scope.launch {
             val tasks = withContext(Dispatchers.IO) {
-                runCatching { DexWindowControl.recentTasks(id) }.getOrElse { emptyList() }
+                runCatching { DexWindowControl.recentTasks(displayId) }.getOrElse { emptyList() }
             }
             val rows = withContext(Dispatchers.IO) {
                 tasks.map { task ->
-                    val visual = RecentsVisualCache.get(applicationContext, task.packageName)
+                    val visual = RecentsVisualCache.get(context.applicationContext, task.packageName)
                     RecentAppRow(
                         task = task,
                         label = visual.label,
@@ -416,10 +401,10 @@ class CarRecentsActivity : ComponentActivity() {
                     )
                 }
             }
-            if (isFinishing || isDestroyed || expectedDisplayId != id) return@launch
+            if (disposed) return@launch
             uiState = RecentsUiState.Ready(rows)
             DexCarRepo.log(
-                "DEX: recents loaded display=$id count=${rows.size} " +
+                "DEX: recents loaded display=$displayId count=${rows.size} " +
                     "tasks=${rows.joinToString(",") { "${it.task.taskId}:${it.task.packageName}" }.take(220)} " +
                     "costMs=${SystemClock.uptimeMillis() - started}",
             )
@@ -429,48 +414,46 @@ class CarRecentsActivity : ComponentActivity() {
     private fun showStatus(message: String) {
         statusMessage = message
         statusJob?.cancel()
-        statusJob = lifecycleScope.launch {
+        statusJob = scope.launch {
             delay(2_600)
             if (statusMessage == message) statusMessage = null
         }
     }
 
-    private fun switchTo(row: RecentAppRow) {
-        if (switchingTaskId != null || clearing) return
-        val id = expectedDisplayId
+    fun switchTo(row: RecentAppRow) {
+        if (disposed || switchingTaskId != null || clearing) return
         switchingTaskId = row.task.taskId
         val started = SystemClock.uptimeMillis()
-        lifecycleScope.launch {
+        scope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { DexWindowControl.bringTaskToFront(row.task, id) }
+                runCatching { DexWindowControl.bringTaskToFront(row.task, displayId) }
                     .getOrElse { "exception:${it.javaClass.simpleName}:${it.message}" }
             }
             val cost = SystemClock.uptimeMillis() - started
             val ok = result.startsWith("task_focus") || result.startsWith("task_move_to_front") ||
                 result.startsWith("am_start_reorder")
             DexCarRepo.log(
-                "DEX: recents switch display=$id task=${row.task.taskId} pkg=${row.task.packageName} " +
+                "DEX: recents switch display=$displayId task=${row.task.taskId} pkg=${row.task.packageName} " +
                     "ok=$ok costMs=$cost result=$result",
             )
+            if (disposed) return@launch
             if (ok) {
-                // 目标任务已在最前；结束并移除本面板任务，不把面板留在最近任务里。
                 CarRecentsPanel.markSwitchingAway()
-                finishPanel("switch")
+                onCloseRequested("switch")
             } else {
                 CarRecentsPanel.cancelSwitchingAway()
                 switchingTaskId = null
-                showStatus(getString(R.string.car_recents_switch_failed))
+                showStatus(context.getString(R.string.car_recents_switch_failed))
             }
         }
     }
 
-    private fun clearAll() {
+    fun clearAll() {
         val ready = uiState as? RecentsUiState.Ready ?: return
-        if (clearing || switchingTaskId != null || ready.rows.isEmpty()) return
-        val id = expectedDisplayId
+        if (disposed || clearing || switchingTaskId != null || ready.rows.isEmpty()) return
         clearing = true
         val started = SystemClock.uptimeMillis()
-        lifecycleScope.launch {
+        scope.launch {
             val closed = withContext(Dispatchers.IO) {
                 var count = 0
                 for (row in ready.rows) {
@@ -479,12 +462,174 @@ class CarRecentsActivity : ComponentActivity() {
                 count
             }
             DexCarRepo.log(
-                "DEX: recents clear-all display=$id closed=$closed/${ready.rows.size} " +
+                "DEX: recents clear-all display=$displayId closed=$closed/${ready.rows.size} " +
                     "costMs=${SystemClock.uptimeMillis() - started}",
             )
+            if (disposed) return@launch
             clearing = false
-            if (isFinishing || isDestroyed) return@launch
             reload()
+        }
+    }
+
+    fun dispose() {
+        disposed = true
+        loadJob?.cancel()
+        statusJob?.cancel()
+        scope.cancel()
+    }
+}
+
+/**
+ * 与 DexLockTaskbar 同级的顶层叠加窗：窗口高度 = 副屏高度 - 任务栏高度，底部任务栏保持可见可点。
+ * TYPE_PRESENTATION 直接位于 DeX 应用之上，不受全屏/自由窗口任务栈顺序影响。
+ */
+private class RecentsPresentation(
+    context: Context,
+    display: Display,
+    val targetDisplayId: Int,
+    private val bottomInsetPx: Int,
+    private val onCloseRequested: (String) -> Unit,
+) : Presentation(context, display, R.style.Theme_DexCar) {
+    private val owners = RecentsComposeOwners()
+    private var controller: RecentsController? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    @Volatile var closeReason: String = "dismiss"
+    @Volatile var closing: Boolean = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val w = window ?: return
+        val id = display?.displayId ?: -1
+        if (id <= 0 || id != targetDisplayId || id != CarUiCaster.currentDisplayId || !CarUiCaster.running) {
+            closeReason = "invalid_display"
+            closing = true
+            dismiss()
+            return
+        }
+        setCancelable(false)
+        w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
+        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        w.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                // 窗口只占任务栏以上区域，且不能吞掉底部任务栏区域的触摸。
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        )
+        w.setGravity(Gravity.TOP or Gravity.START)
+        WindowCompat.setDecorFitsSystemWindows(w, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            w.attributes = w.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+        val size = Point()
+        @Suppress("DEPRECATION")
+        display?.getRealSize(size)
+        val panelHeight = (size.y - bottomInsetPx).takeIf { it > 0 } ?: size.y
+        owners.restore(savedInstanceState)
+        val ctrl = RecentsController(context, targetDisplayId) { reason -> onCloseRequested(reason) }
+        controller = ctrl
+        val root = android.widget.FrameLayout(context).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+        root.setViewTreeLifecycleOwner(owners)
+        root.setViewTreeSavedStateRegistryOwner(owners)
+        root.setViewTreeViewModelStoreOwner(owners)
+        root.setViewTreeOnBackPressedDispatcherOwner(owners)
+        val compose = ComposeView(context)
+        root.addView(
+            compose,
+            android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        compose.setContent {
+            CarRecentsScreen(
+                state = ctrl.uiState,
+                switchingTaskId = ctrl.switchingTaskId,
+                clearing = ctrl.clearing,
+                statusMessage = ctrl.statusMessage,
+                onSwitch = ctrl::switchTo,
+                onRefresh = ctrl::reload,
+                onClearAll = ctrl::clearAll,
+                onClose = { onCloseRequested("button") },
+                respectSystemInsets = false,
+            )
+        }
+        setContentView(root)
+        // 必须放在 setContentView 之后：窗口高度避开底部任务栏，原生任务栏保持可见可点。
+        w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, panelHeight)
+        registerDisplayListener(targetDisplayId)
+        DexCarRepo.log(
+            "DEX: recents overlay created display=$targetDisplayId " +
+                "panelHeight=$panelHeight bottomInset=$bottomInsetPx",
+        )
+        ctrl.reload()
+    }
+
+    private fun registerDisplayListener(id: Int) {
+        val manager = context.getSystemService(DisplayManager::class.java) ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == id && (display?.isValid != true || display?.displayId != id)) {
+                    onCloseRequested("display_changed")
+                }
+            }
+            override fun onDisplayRemoved(displayId: Int) {
+                if (displayId == id) onCloseRequested("display_removed")
+            }
+        }
+        runCatching { manager.registerDisplayListener(listener, Handler(Looper.getMainLooper())) }
+        displayListener = listener
+    }
+
+    private fun unregisterDisplayListener() {
+        displayListener?.let { listener ->
+            runCatching { context.getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
+        }
+        displayListener = null
+    }
+
+    override fun onStart() {
+        super.onStart()
+        owners.lifecycle.currentState = Lifecycle.State.RESUMED
+    }
+
+    override fun onStop() {
+        try {
+            unregisterDisplayListener()
+            controller?.dispose()
+            controller = null
+            owners.destroy()
+        } finally {
+            super.onStop()
+        }
+    }
+
+    private class RecentsComposeOwners : SavedStateRegistryOwner, ViewModelStoreOwner, OnBackPressedDispatcherOwner {
+        override val lifecycle = LifecycleRegistry(this)
+        override val viewModelStore = ViewModelStore()
+        override val onBackPressedDispatcher = OnBackPressedDispatcher()
+        private val savedState = SavedStateRegistryController.create(this)
+        override val savedStateRegistry get() = savedState.savedStateRegistry
+
+        fun restore(state: Bundle?) {
+            savedState.performAttach()
+            savedState.performRestore(state)
+            lifecycle.currentState = Lifecycle.State.CREATED
+        }
+
+        fun destroy() {
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                lifecycle.currentState = Lifecycle.State.DESTROYED
+            }
+            viewModelStore.clear()
         }
     }
 }
@@ -499,6 +644,7 @@ private fun CarRecentsScreen(
     onRefresh: () -> Unit,
     onClearAll: () -> Unit,
     onClose: () -> Unit,
+    respectSystemInsets: Boolean = true,
 ) {
     BackHandler(onBack = onClose)
     var confirmClear by remember { mutableStateOf(false) }
@@ -521,12 +667,15 @@ private fun CarRecentsScreen(
                     CircleShape,
                 ),
         )
-        Column(
+        val columnModifier = if (respectSystemInsets) {
             Modifier.fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(horizontal = 26.dp, vertical = 18.dp),
-        ) {
+                .padding(horizontal = 26.dp, vertical = 18.dp)
+        } else {
+            Modifier.fillMaxSize().padding(horizontal = 26.dp, vertical = 18.dp)
+        }
+        Column(columnModifier) {
             val rowCount = (state as? RecentsUiState.Ready)?.rows?.size
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(

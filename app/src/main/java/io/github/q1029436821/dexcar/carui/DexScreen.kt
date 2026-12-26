@@ -26,6 +26,10 @@ import kotlinx.coroutines.sync.withLock
  * 因此隐藏期间还要持有 shell FULL_WAKE_LOCK 阻止自动 Doze；用户真正按电源键仍会让
  * 锁屏进入 Dozing 并触发一次 SCREEN_OFF，从而走 SHOW_FOR_UNLOCK 正常点亮锁屏。
  * 解锁稳定或退出投屏时立即释放，避免长期占用。
+ *
+ * 0.3.0.43+：SettingsStore.lockScreenOff（实验性，默认关闭）改为“锁屏真息屏”，CarUiCaster
+ * 不再调用本对象的 [hideForLock]/WAKEUP，并释放 FULL_WAKE_LOCK，让物理屏真正熄灭；
+ * 默认仍走上述锁屏保活路径，只有用户在设置中手动开启该选项时才旁路。
  */
 internal object DexScreen {
     private const val TAG = "DEX-SCREEN"
@@ -227,14 +231,13 @@ internal object DexScreen {
             return false
         }
         var r: io.github.q1029436821.dexcar.shizuku.ExecResult? = null
+        var ok = false
         for (attempt in 0 until 2) {
             r = runCatching { ShizukuTools.exec(WAKE_LOCK_RELEASE, 4_000) }.getOrNull()
-            if (r?.code == 0) break
             // 没有持有过时 release 会抛 under-locked；这代表已经处于释放态，不是失败。
-            if (r?.err?.contains("under-locked", ignoreCase = true) == true) break
+            ok = r?.code == 0 || r?.err?.contains("under-locked", ignoreCase = true) == true
+            if (ok) break
         }
-        val ok = r?.code == 0 ||
-            r?.err?.contains("under-locked", ignoreCase = true) == true
         if (ok) {
             val wasHeld = lockWakeHeld
             lockWakeHeld = false

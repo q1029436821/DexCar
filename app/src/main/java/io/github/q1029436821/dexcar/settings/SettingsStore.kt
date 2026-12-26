@@ -484,6 +484,24 @@ object SettingsStore {
         set(v) = p().edit().putBoolean("video_low_power", v).apply()
 
     /**
+     * 锁屏真息屏：默认关闭（实验性）。开启后锁屏时不再持有 FULL_WAKE_LOCK、不再 WAKEUP
+     * 点亮物理屏；但本机 S24+ / One UI 8.5 实测真正 Doze 会把 VirtualDisplay 限流到 1fps
+     * 甚至停流，所以默认保持原锁屏保活，需实测时可在设置中手动开启（实时生效）。
+     */
+    var lockScreenOff: Boolean
+        get() = p().getBoolean("lock_screen_off", false)
+        set(v) = p().edit().putBoolean("lock_screen_off", v).apply()
+
+    /**
+     * DeX 稳态帧率上限：默认 30FPS（恒定输出，编码发热更低、单帧码率更充足），
+     * 可在设置中切到 60FPS 高刷；仍会被车机声明的 receiverMaxFps 夹住。
+     */
+    var dexFpsCap: Int
+        get() = p().getInt("dex_fps_cap", io.github.q1029436821.dexcar.carui.DexStreamPolicy.DEFAULT_STEADY_FPS)
+            .let { if (it >= 60) 60 else 30 }
+        set(v) = p().edit().putInt("dex_fps_cap", if (v >= 60) 60 else 30).apply()
+
+    /**
      * DeX 专用刷新率上限。120 表示“自适应上限 120”：内容静止时虚拟屏可以不出帧，
      * 滑动/动画时最多到 120；实际还会被车机声明的 receiverMaxFps 夹住。
      * 30/60 是固定档，方便发热或链路不稳定时降级。
@@ -497,7 +515,7 @@ object SettingsStore {
      */
     val dexStreamFps: Int
         get() = io.github.q1029436821.dexcar.carui.DexStreamPolicy.dexActiveFps(
-            dexRefresh, receiverMaxFps, lowPowerVideo,
+            dexRefresh, receiverMaxFps, lowPowerVideo, dexFpsCap,
         )
 
 

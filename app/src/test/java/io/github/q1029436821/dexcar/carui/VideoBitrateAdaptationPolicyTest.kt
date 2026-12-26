@@ -235,15 +235,47 @@ class VideoBitrateAdaptationPolicyTest {
     }
 
     @Test
-    fun `severe queue with high rtt still triggers congestion even when delivery looks high`() {
+    fun `severe queue with high rtt needs sustained samples even when delivery looks high`() {
         val policy = newPolicy()
         // 16:14:46 log case: delivery=4861kbps, sent=3444kbps, rtt=279ms, outq=333KB (> 2 * 160KB)
         assertNull(policy.onSample(1_000, 500_000, 200, 100, 1, 3_553_000, 3_444_000,
             rttUs = 279_000, deliveryBytesPerSec = 607_625, queuedBytes = 340_992))
-        val target = policy.onSample(2_000, 1_000_000, 200, 130, 1, 3_553_000, 3_444_000,
+        assertNull(policy.onSample(2_000, 1_000_000, 200, 130, 1, 3_553_000, 3_444_000,
+            rttUs = 279_000, deliveryBytesPerSec = 607_625, queuedBytes = 340_992))
+        val target = policy.onSample(3_000, 1_500_000, 200, 160, 1, 3_553_000, 3_444_000,
             rttUs = 279_000, deliveryBytesPerSec = 607_625, queuedBytes = 340_992)
         assertNotNull(target)
         assertEquals(VideoBitrateAdaptationPolicy.TRIGGER_CONGESTION, policy.lastTrigger)
+    }
+
+    @Test
+    fun `healthy delivery ratio with moderate outq never cuts bitrate`() {
+        val policy = newPolicy()
+        // 20:51:02 log case: delivery=12899kbps > sent=11109kbps (1.16x), rtt=57ms, outq=312KB.
+        // 312KB 虽高于普通 160KB 阈值，但未达 2x 严重队列阈值，不应把 6500kbps 砍到 4225kbps。
+        repeat(6) { index ->
+            assertNull(policy.onSample(1_000L + index * 300, 500_000L + index * 400_000, 164, 100L + index * 10,
+                1, 6_500_000, 11_109_000,
+                rttUs = 57_000, deliveryBytesPerSec = 1_612_375, queuedBytes = 312 * 1024))
+        }
+    }
+
+    @Test
+    fun `severe queue interrupted before streak completes resets counter`() {
+        val policy = newPolicy()
+        // 两次严重队列后队列回落，第三次恢复正常再重新累计，不能沿用之前的两次计数直接触发。
+        assertNull(policy.onSample(1_000, 500_000, 200, 100, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 360 * 1024))
+        assertNull(policy.onSample(2_000, 1_000_000, 200, 130, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 360 * 1024))
+        assertNull(policy.onSample(3_000, 1_500_000, 200, 160, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 200 * 1024))
+        assertNull(policy.onSample(4_000, 2_000_000, 200, 190, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 360 * 1024))
+        assertNull(policy.onSample(5_000, 2_500_000, 200, 220, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 360 * 1024))
+        assertNotNull(policy.onSample(6_000, 3_000_000, 200, 250, 1, 6_500_000, 5_000_000,
+            rttUs = 280_000, deliveryBytesPerSec = 900_000, queuedBytes = 360 * 1024))
     }
 
     @Test

@@ -18,7 +18,6 @@ import kotlinx.coroutines.withContext
  * 真正的建屏在 SpikeShellService（去掉 OWN_CONTENT_ONLY），触摸在 CarUiCaster 里注入。
  */
 internal object DexDisplay {
-    private const val TAG = "DEX"
     // 旧版本用 immersive.full=apps 把应用顶到任务栏下面；DeX 的 DexTaskbarWindow 本身
     // 提供 navigationBars inset（56dp），应用按系统 inset 布局就不会被任务栏压住。
     // 所以现在不再写 policy_control，只负责把旧版本残留的那条删掉。
@@ -132,7 +131,8 @@ internal object DexDisplay {
         activeDisplayId = displayId
         coroutineScope {
             val out = StringBuilder()
-            if (!globalSettingsPrepared) out.append(prepareGlobalSettings())
+            val justPreparedGlobal = !globalSettingsPrepared
+            if (justPreparedGlobal) out.append(prepareGlobalSettings())
 
             // 百度地图等应用在进入竖屏导航页时会以 size compat 居中缩成一条；
             // ignore-orientation-request 对声明 resizeableActivity=false 的进程无效，
@@ -166,8 +166,8 @@ internal object DexDisplay {
             )
 
             // 这三项是三星 DeX 在副屏上进入桌面模式的开关；不同 One UI 版本可能只认其中一项。
-            // 先写 global，再用 wm 把新 display 标记成 windowing mode 5（DeX）。三项一次 shell 写完。
-            if (appliedKeys.isNotEmpty()) {
+            // 若上面刚执行过 prepareGlobalSettings() 则无需重复写入。
+            if (!justPreparedGlobal && appliedKeys.isNotEmpty()) {
                 out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
             }
             // 任务栏常驻：不再用 immersive 覆盖系统 bar，让应用按 DexTaskbarWindow 提供的

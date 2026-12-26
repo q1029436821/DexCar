@@ -77,7 +77,7 @@ object CarUiCaster {
     private var privateFallbackTicket = -1L
     @Volatile private var displayService: IBinder? = null
     private var cpuLock: PowerManager.WakeLock? = null
-    @Volatile private var dexWallpaper: DexWallpaperCompositor? = null
+    private val physicalPanelPolicy = PhysicalPanelPolicy()
     @Volatile private var dexActive = false
     /** 当前 DeX 会话是否运行在系统 OVERLAY 显示 + 镜像方案上（原生任务栏/多任务/通知栏可直通鼠标注入）。 */
     @Volatile private var dexOverlayNative = false
@@ -207,6 +207,7 @@ object CarUiCaster {
         val power = app.getSystemService(PowerManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
         val displays = app.getSystemService(DisplayManager::class.java)
+        physicalPanelPolicy.reset()
         val events = Channel<Pair<String, Long>>(Channel.BUFFERED)
         fun recordScreenChange(): Long {
             val cycle = MapController.advanceScreenCycle()
@@ -265,6 +266,8 @@ object CarUiCaster {
         // The shell dump can outlive cancellation briefly. Keep its wait out of
         // the session monitor's child jobs so it cannot delay reconnect cleanup.
         val activityDiagnostics = scope.launch {
+            val navBarStability = DexLockTaskbarPolicy.NativeNavBarStability()
+            var navBarKey: Pair<Int, Long>? = null
             for (sample in activitySamples) {
                 fun currentDisplay() = isActive && active() && displayId == sample.displayId
                 if (!currentDisplay()) continue
@@ -285,7 +288,13 @@ object CarUiCaster {
                 if (windows.ok && sample.screenCycle == MapController.screenCycle) {
                     val visibleOnHome = ProjectedActivityDiagnostics.visibleWindows(windows.out, sample.displayId)
                     val home = visibleOnHome.firstOrNull()
-                    val nativeNavBarVisible = visibleOnHome.any { it.isNativeNavigationBarPanel }
+                    val key = sample.displayId to sample.screenCycle
+                    if (navBarKey != key) {
+                        navBarKey = key
+                        navBarStability.reset()
+                    }
+                    // 原生底栏必须连续三次采样都确认可见才切换；单帧闪现不收起补位栏。
+                    val nativeNavBarVisible = navBarStability.observe(visibleOnHome.any { it.isNativeNavigationBarPanel })
                     homeWindow.set(
                         HomeWindow(
                             displayId = sample.displayId,
@@ -328,8 +337,13 @@ object CarUiCaster {
         var retryRequest = MapController.mapUnlockRetryRequest
         fun phoneUnlocked() = keyguard?.isKeyguardLocked == false && !keyguard.isDeviceLocked
         var nextMapWindowProbe = 0L
+        var nextNativeNavBarConfirm = 0L
+        var nativeNavBarConfirmsLeft = 0
         var lockProbeUntil = 0L
         var previousKeyguard = false
+        var trueScreenOffApplied: Boolean? = null
+        var physicalPanelPrevUnlocked: Boolean? = null
+        var physicalPanelPrevInteractive: Boolean? = null
         val abrPolicy = VideoBitrateAdaptationPolicy(
             // 720P 固定 3~6.5Mbps：低于 3Mbps 文字/导航细节明显发糊，高于 6.5Mbps 容易挤占 Wi-Fi 上行。
             // 冷启动前几秒 DeX 桌面仍在加载，帧数少且 ACK 统计滞后，连续 3 个低窗口才降档，
@@ -432,6 +446,77 @@ object CarUiCaster {
                 val settledUnlocked = rawUnlocked && (userPresentEvent ||
                     (restoreNow >= wakeGraceUntil && unlockedSinceUptime != 0L &&
                         restoreNow - unlockedSinceUptime >= 800L))
+                // 物理主屏断电：只切面板供电，系统框架保持 interactive，独立显示组的虚拟屏继续全速渲染。
+                // 投屏就绪后默认断电；用户按电源键/解锁时临时点亮，手机熄屏/锁屏后重新断电。
+                val panelProjectionActive = running && id > 0
+                var panelWakeForUser = false
+                var panelSleepQueried = false
+                var panelPowerKeySleep = false
+                if (panelProjectionActive && physicalPanelPolicy.state == PhysicalPanelPolicy.State.IDLE) {
+                    if (physicalPanelPolicy.requestProjectionOff(now) == PhysicalPanelPolicy.Action.POWER_OFF) {
+                        logLockActivitySnapshot("before_panel_off", id)
+                        val ok = SpikeShell.setPhysicalScreenPower(false)
+                        physicalPanelPolicy.onPowerOffResult(ok)
+                        log("event=physical_panel off ok=$ok state=${physicalPanelPolicy.state} " +
+                            "interactive=$interactive keyguard=$keyguardShowing displayId=$id")
+                        logLockActivitySnapshot("after_panel_off", id)
+                    }
+                }
+                val panelInteractiveDropped = physicalPanelPrevInteractive == true && interactive == false
+                // ISS-06: 必须使用稳定解锁态 settledUnlocked，避免 lock_keepalive wake 瞬态 keyguard=false 误判解锁。
+                val panelUnlockedByUser = settledUnlocked && physicalPanelPrevUnlocked == false
+                if (rawUnlocked != settledUnlocked) {
+                    log("event=unlock_settle rawUnlocked=$rawUnlocked settledUnlocked=$settledUnlocked " +
+                        "prevUnlocked=$physicalPanelPrevUnlocked keyguard=$keyguardShowing " +
+                        "interactive=$interactive state=${physicalPanelPolicy.state}")
+                }
+                when (physicalPanelPolicy.state) {
+                    PhysicalPanelPolicy.State.PROJECTION_OFF -> {
+                        if (userPresentEvent || panelUnlockedByUser) {
+                            logLockActivitySnapshot("before_user_unlock", id)
+                            val ok = physicalPanelPolicy.onUserAwake() == PhysicalPanelPolicy.Action.POWER_ON &&
+                                SpikeShell.setPhysicalScreenPower(true)
+                            physicalPanelPolicy.onPowerOnResult(ok, userVisible = true)
+                            log("event=physical_panel on reason=user_unlock ok=$ok " +
+                                "rawUnlocked=$rawUnlocked settledUnlocked=$settledUnlocked " +
+                                "panelUnlockedByUser=$panelUnlockedByUser state=${physicalPanelPolicy.state}")
+                            logLockActivitySnapshot("after_user_unlock", id)
+                        } else if (panelInteractiveDropped && interactive == false && keyguardShowing &&
+                            restoreNow >= wakeGraceUntil) {
+                            panelSleepQueried = true
+                            val sleepDump = runCatching {
+                                ShizukuTools.exec(
+                                    "timeout 1 dumpsys power | grep -iE 'SleepReason|sleep_reason'",
+                                    1_800,
+                                )
+                            }.getOrNull()
+                            panelPowerKeySleep = sleepDump?.ok == true &&
+                                DexScreenPolicy.explicitPowerKeySleep(sleepDump.out)
+                            if (panelPowerKeySleep) {
+                                val ok = physicalPanelPolicy.onUserAwake() == PhysicalPanelPolicy.Action.POWER_ON &&
+                                    SpikeShell.setPhysicalScreenPower(true)
+                                physicalPanelPolicy.onPowerOnResult(ok, userVisible = true)
+                                panelWakeForUser = ok
+                                log("event=physical_panel on reason=user_power ok=$ok state=${physicalPanelPolicy.state}")
+                            } else {
+                                log("event=physical_panel keep_off reason=screen_sleep " +
+                                    "interactive=$interactive keyguard=$keyguardShowing")
+                            }
+                        }
+                    }
+                    PhysicalPanelPolicy.State.USER_VISIBLE -> {
+                        if (panelInteractiveDropped && interactive == false) {
+                            val ok = physicalPanelPolicy.onUserScreenOff() == PhysicalPanelPolicy.Action.POWER_OFF &&
+                                SpikeShell.setPhysicalScreenPower(false)
+                            physicalPanelPolicy.onPowerOffResult(ok)
+                            log("event=physical_panel off reason=user_screen_off ok=$ok " +
+                                "state=${physicalPanelPolicy.state}")
+                        }
+                    }
+                    PhysicalPanelPolicy.State.IDLE -> Unit
+                }
+                physicalPanelPrevUnlocked = settledUnlocked
+                physicalPanelPrevInteractive = interactive
                 // 锁屏时三星会隐藏原生 DeX 底部任务栏：用 DexCar 自己的底部任务栏补齐
                 // 三键导航与运行应用图标。顶部只读状态栏已按用户要求移除，不再显示；
                 // 任务栏可见性与解锁状态独立计算：熄屏/锁屏/设备锁定立即显示，解锁稳定后才收起。
@@ -466,10 +551,38 @@ object CarUiCaster {
                     app, id, lockTaskbarVisible,
                     dexTaskbarHeight.takeIf { it > 0 } ?: 56,
                 )
+                // 锁屏真息屏：不唤醒物理屏、不持 FULL_WAKE_LOCK；先释放可能残留的保活锁并还原亮度设置。
+                // 若因此导致 VirtualDisplay 被系统限流，用户可在设置页关闭“锁屏真息屏”。
+                // 物理屏断电可用时不再走会让系统 Doze 限流的“锁屏真息屏”；
+                // 仅当物理屏断电连续失败回退时才沿用旧实验开关。
+                val trueScreenOff = SettingsStore.lockScreenOff && physicalPanelPolicy.fallbackToSystemSleep()
+                val modeChanged = trueScreenOff != trueScreenOffApplied
+                val justEnabledTrueScreenOff = modeChanged && trueScreenOff
+                if (modeChanged) {
+                    trueScreenOffApplied = trueScreenOff
+                    log("event=lock_keepalive screen_off_mode=$trueScreenOff fullWake=${DexScreen.isLockWakeHeld} " +
+                        "hidden=${DexScreen.isHidden} keyguard=$keyguardShowing interactive=$interactive")
+                }
+                if (trueScreenOff) {
+                    if (DexScreen.isHidden || DexScreen.isLockWakeHeld) {
+                        val released = DexScreen.showForUnlocked()
+                        hiddenReapplyUntil = 0L
+                        nextHiddenReapplyAt = 0L
+                        log("event=lock_keepalive release_for_true_screen_off restored=$released " +
+                            "fullWake=${DexScreen.isLockWakeHeld} hidden=${DexScreen.isHidden}")
+                    }
+                    // 从锁屏保活态切到真息屏时屏幕可能仍亮着；仅在切换瞬间按一次电源键让它立刻熄灭，
+                    // 不做循环唤醒/熄屏，用户主动点亮锁屏输入密码时不会被再次熄灭。
+                    if (justEnabledTrueScreenOff && keyguardShowing && interactive == true && restoreNow >= wakeGraceUntil) {
+                        val sleep = runCatching { ShizukuTools.exec("input keyevent 26", 2_000) }.getOrNull()
+                        wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
+                        log("event=lock_keepalive true_screen_off exit=${sleep?.code} err=${sleep?.err?.take(80)}")
+                    }
+                }
                 if (DexScreenPolicy.shouldRestoreForUse(
                         interactive, keyguardShowing, keyguard?.isDeviceLocked, DexScreen.isHidden,
                         settled = settledUnlocked,
-                    ) && restoreNow >= nextBrightnessRestoreAt) {
+                    ) && !trueScreenOff && restoreNow >= nextBrightnessRestoreAt) {
                     val restored = DexScreen.showForUnlocked()
                     nextBrightnessRestoreAt = SystemClock.uptimeMillis() + if (restored) 0L else 1_500L
                     if (restored) {
@@ -486,14 +599,23 @@ object CarUiCaster {
                 val screenOffEvent = event?.first == Intent.ACTION_SCREEN_OFF
                 val homeDisplayAwakeForWake = id <= 0 || homeDisplayState == Display.STATE_ON
                 val wakeGraceNow = SystemClock.uptimeMillis() < wakeGraceUntil
-                if (ShizukuTools.isReady &&
+                if (panelWakeForUser) {
+                    val shown = DexScreen.showForUnlocked()
+                    wakeGraceUntil = SystemClock.uptimeMillis() + WAKE_POWER_GRACE_MS
+                    val wake = runCatching { ShizukuTools.exec("input keyevent 224", 3_000) }.getOrNull()
+                    lockKeepAlive.noteWake(now, MapController.screenCycle, screenOffEvent)
+                    hiddenReapplyUntil = 0L
+                    nextHiddenReapplyAt = 0L
+                    log("event=physical_panel wake_for_user shown=$shown interactive=$interactive " +
+                        "keyguard=$keyguardShowing wakeExit=${wake?.code} err=${wake?.err?.take(80)}")
+                } else if (!trueScreenOff && ShizukuTools.isReady &&
                     lockKeepAlive.shouldWake(now, MapController.screenCycle, screenOffEvent, running, mainAlive,
                         interactive, homeDisplayAwakeForWake)) {
                     val cycle = MapController.screenCycle
                     // 只有系统休眠原因明确是“电源键”才允许重新显示锁屏；自动息屏/超时/Doze
                     // 仍保持黑屏隐藏并静默 WAKEUP，不能因为车机触摸重置了息屏计时器就把手机点亮。
-                    val powerKeySleep = if (DexScreen.isHidden && keyguardShowing && !wakeGraceNow &&
-                        interactive == false) {
+                    val powerKeySleep = panelPowerKeySleep || if (!panelSleepQueried && DexScreen.isHidden &&
+                        keyguardShowing && !wakeGraceNow && interactive == false) {
                         val sleepDump = runCatching {
                             ShizukuTools.exec(
                                 "timeout 1 dumpsys power | grep -iE 'SleepReason|sleep_reason'",
@@ -506,8 +628,12 @@ object CarUiCaster {
                         screenOffEvent, DexScreen.isHidden, keyguardShowing, interactive, wakeGraceNow,
                         powerKeySleep,
                     )
+                    // ISS-07/08: PhysicalPanelPolicy 已通过 SurfaceControl 断电时跳过冗余 hideForLock 写入，
+                    // 保留 DexScreen 作为物理屏断电未生效/失败时的兜底。
+                    val panelOffActive = physicalPanelPolicy.state == PhysicalPanelPolicy.State.PROJECTION_OFF
                     val ready = when (prepare) {
-                        DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK -> DexScreen.hideForLock()
+                        DexScreenPolicy.BeforeWake.HIDE_FOR_LOCK ->
+                            if (panelOffActive && !DexScreen.isHidden) true else DexScreen.hideForLock()
                         DexScreenPolicy.BeforeWake.SHOW_FOR_UNLOCK -> DexScreen.showForUnlocked()
                     }
                     if (!ready) {
@@ -548,7 +674,7 @@ object CarUiCaster {
                 }
                 // WAKEUP 后把隐藏设置重新压一遍，覆盖系统唤醒时恢复的旧亮度；只持续 2 秒，避免持续拉起 shell。
                 val reapplyNow = SystemClock.uptimeMillis()
-                if (DexScreen.isHidden && reapplyNow >= nextHiddenReapplyAt && reapplyNow <= hiddenReapplyUntil) {
+                if (!trueScreenOff && DexScreen.isHidden && reapplyNow >= nextHiddenReapplyAt && reapplyNow <= hiddenReapplyUntil) {
                     val ok = DexScreen.reapplyHidden()
                     nextHiddenReapplyAt = reapplyNow + 450L
                     if (!ok) {
@@ -683,11 +809,23 @@ object CarUiCaster {
                 val probeMap = output != null && uptime >= nextMapWindowProbe &&
                     (outputChanged || keyguardShowing != MapController.mapPausedForLock ||
                         (lockRecovery.waitingForPower && displays?.getDisplay(output.display.id)?.state == Display.STATE_ON))
-                if (mainAlive && id > 0 && (changed || probeMap)) {
+                val confirmNativeNavBar = nextNativeNavBarConfirm != 0L && uptime >= nextNativeNavBarConfirm
+                if (mainAlive && id > 0 && (changed || probeMap || confirmNativeNavBar)) {
                     previousActivityState = activityKey
                     val quickly = MapController.mapLockState.value != MapController.LockState.RETRY &&
                         (!keyguardShowing || uptime <= lockProbeUntil)
                     nextMapWindowProbe = uptime + if (quickly) 1_500 else 5_000
+                    nextNativeNavBarConfirm = when {
+                        changed -> {
+                            nativeNavBarConfirmsLeft = 2
+                            uptime + 650L
+                        }
+                        confirmNativeNavBar -> {
+                            nativeNavBarConfirmsLeft--
+                            if (nativeNavBarConfirmsLeft > 0) uptime + 650L else 0L
+                        }
+                        else -> nextNativeNavBarConfirm
+                    }
                     activitySamples.trySend(ActivitySample(id, now, uptime, activityState, map, mapState, changed, output, observedCycle))
                 }
                 if (SettingsStore.debugLogEnabled && (lockState != lastLockState || mode != lastMapMode)) {
@@ -750,7 +888,8 @@ object CarUiCaster {
                         if (activeCap != previousCap) {
                             policy.updateMaxFps(SystemClock.uptimeMillis(), activeCap)
                             log("CARUI-FPS: active_cap=$activeCap previous=$previousCap " +
-                                "lowPower=${fpsAppliedLowPower} plan=${plan.fps} screenHidden=$screenHidden")
+                                "lowPower=${fpsAppliedLowPower} plan=${plan.fps} screenHidden=$screenHidden " +
+                                "fpsCap=${SettingsStore.dexFpsCap}")
                         }
                         if (activeCap <= 30 && !fpsIdleDisabled) {
                             fpsIdleDisabled = true
@@ -925,6 +1064,7 @@ object CarUiCaster {
                 event = withTimeoutOrNull(500) { events.receive() }
             }
         } finally {
+            restorePhysicalPanel("monitor_finally")
             if (monitorWake === wakeMonitor) monitorWake = null
             activityDiagnostics.cancel()
             activitySamples.close()
@@ -934,9 +1074,8 @@ object CarUiCaster {
     }
 
     /**
-     * 桌面状态守护：从任务栏点应用、或按返回回到桌面时同步“桌面是否在前”。
-     * 壁纸合成器只有在桌面真正位于最前时才把 DeX 的纯黑背景 key 成透明；
-     * 应用在前台必须是 key=0，否则网易云等黑底播放页会把壁纸透出来。
+     * 桌面状态守护：从任务栏点应用、或按返回回到桌面时同步“桌面是否在前”，
+     * 供任务栏手势和鼠标点击判定使用。
      */
     private fun shortActivity(activity: String?): String? {
         if (activity.isNullOrBlank()) return null
@@ -947,7 +1086,6 @@ object CarUiCaster {
     private suspend fun watchDexDesktop(context: Context, id: Int) {
         var lastStateKey: String? = null
         var geo: Triple<Int, Int, Int>? = null
-        val fittedAt = HashMap<Int, Long>()
         // taskId -> (边界签名, 最近一次尝试时间, 同签名已尝试次数)。resize 后系统可能延迟一拍才刷新
         // mBounds；若任务拒绝 resize，边界永远不变，没有护栏会每 350ms 重复执行 am task resize。
         val fitAttempts = HashMap<Int, Triple<String, Long, Int>>()
@@ -958,13 +1096,11 @@ object CarUiCaster {
         var autoMapNextAttemptAt = 0L
         var autoMapLaunchedAt = 0L
         var autoMapBoundPkg: String? = null
-        var lastWallpaperSig = DexWallpaperCompositor.wallpaperSignature(context)
         // 从手机主屏迁到副屏的旧任务会保留 600dpi 布局（微信只剩标题栏+底栏），
         // 检测到密度失配后冷启动重建；按包记录次数与时间，避免反复重启。
         val staleDensityAttempts = HashMap<String, Int>()
         val staleDensityFixedAt = HashMap<String, Long>()
         var displayDpi: Int? = null
-        var nextWallpaperCheck = 0L
         var nextOverlayCheck = 0L
         var nextTaskCheck = 0L
         var lastTouchSeen = 0L
@@ -986,18 +1122,6 @@ object CarUiCaster {
             // 空闲时不再 1.5s 跑一次过滤 dumpsys（实测单次 300~700ms）：导航/听歌时 4s 一次足够
             // 发现应用切换/桌面状态，触摸后仍保持 350ms 快速跟随，显著降低常驻 CPU 与发热。
             nextTaskCheck = now + if (recentlyTouched) 350L else 4_000L
-            if (now >= nextWallpaperCheck) {
-                nextWallpaperCheck = now + 1500L
-                val sig = DexWallpaperCompositor.wallpaperSignature(context)
-                if (sig != lastWallpaperSig) {
-                    lastWallpaperSig = sig
-                    val updated = DexWallpaperCompositor.loadWallpaper(context)
-                    if (updated != null) {
-                        dexWallpaper?.setWallpaper(updated)
-                        DexCarRepo.log("DEX: 壁纸已刷新 signature=$sig")
-                    }
-                }
-            }
             val fastTask = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
             // 过滤后的 activity dump 已带顶层 Activity；仅在命令失败时回退完整 dump 一次。
             val fallbackTask: DexWindowControl.DeckTask? = if (fastTask == null) {
@@ -1046,7 +1170,6 @@ object CarUiCaster {
             if (!pkg.isNullOrEmpty() && stateKey != lastStateKey) {
                 lastStateKey = stateKey
                 DexDisplayState.setDesktopVisible(desktop)
-                dexWallpaper?.requestRender()
                 DexCarRepo.log(
                     "DEX: 副屏最上层=$pkg activity=${shortActivity(activity) ?: "?"} " +
                         "desktop=$desktop recents=$recents shade=$notificationShade switcher=$taskSwitcher " +
@@ -1127,15 +1250,11 @@ object CarUiCaster {
                         )
                         val result = runCatching { DexWindowControl.relaunchFreshOnDisplay(id, pkg) }.getOrNull()
                         DexCarRepo.log("DEX: ${result ?: "relaunch failed pkg=$pkg"}")
-                        fittedAt.remove(currentTask.taskId)
                         fitAttempts.remove(currentTask.taskId)
                     } else {
-                        // 所有应用（含自动打开的地图）统一走通用窗口适配：
-                        // 全屏任务由 fitTask 直接跳过（系统任务栏 inset 让位），freeform 才按需铺满，
-                        // 不再对地图单独计算固定区域 / 反复 am task resize。
-                        val first = fittedAt[currentTask.taskId]
-                        val allowGrow = first == null || nowTs - first < 2_000
-                        if (first == null) fittedAt[currentTask.taskId] = nowTs
+                        // 全屏任务由 fitTask 直接跳过（系统任务栏 inset 让位）；freeform 新开窗保持
+                        // DeX 初始 bounds，不再启动后二次 `am task resize` 拉满；只有用户主动最大化
+                        // 的窗口才收敛一次到任务栏上方。自己拉起的路径统一 --windowingMode 1 全屏直开。
                         val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
                         val previous = fitAttempts[currentTask.taskId]
                         val sameBounds = previous != null && previous.first == signature
@@ -1144,7 +1263,7 @@ object CarUiCaster {
                         if (!coolingDown && !exhausted) {
                             val tries = if (sameBounds) previous!!.third + 1 else 1
                             fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
-                            runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third, allowGrow) }
+                            runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third) }
                                 .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
                         }
                         if (fitAttempts.size > 16) {
@@ -1180,12 +1299,13 @@ object CarUiCaster {
         // 其次是用户在设置里显式选择的档位；不再按车型写死 720P/60Hz。
         val dexRefresh = SettingsStore.dexRefresh
         val declaredMaxFps = SettingsStore.receiverMaxFps
+        val dexFpsCap = SettingsStore.dexFpsCap
         val baseDexFps = DexStreamPolicy.effectiveDexFps(dexRefresh, declaredMaxFps)
         val lowPower = dex && SettingsStore.lowPowerVideo
-        // 统一帧率：只跟车机 /info 声明的最高帧率与用户手动低功耗选项，不再按温控降档；
+        // 统一帧率：默认 30FPS 稳态（可切 60FPS，仍受车机 /info 上限约束），低功耗 20FPS 优先；
         // 虚拟屏 refresh、编码器 plan.fps 与 Rust 配置使用同一个 dexFps。
         val dexFps = if (dex) {
-            DexStreamPolicy.dexActiveFps(dexRefresh, declaredMaxFps, lowPower)
+            DexStreamPolicy.dexActiveFps(dexRefresh, declaredMaxFps, lowPower, dexFpsCap)
         } else baseDexFps
         val engineRequestedFps = if (dex) dexFps else configuredFps
         val refreshHz = if (dex) dexFps else 60
@@ -1245,6 +1365,9 @@ object CarUiCaster {
                 encoderMode = mode, engineToken = engineToken, projectionTimestamps = true)
             try {
                 encoder = if (support == null) next.startEncoder() else next.startHardwareEncoder(codec, support)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                next.stop()
+                throw e
             } catch (e: Exception) {
                 next.stop()
                 lastError = e
@@ -1259,9 +1382,10 @@ object CarUiCaster {
             break
         }
         val c = caster ?: throw EncoderFallbackExhausted(lastError)
+        DexCarRepo.log("CARUI: ${c.encoderSelfCheckLine()}")
         val trace = MainScreenFirstFrame.home(attempt, engineToken, ticket, reuse = false)
         c.traceFirstFrame(trace)
-        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=$engineRequestedFps declared_max_fps=${SettingsStore.receiverMaxFps} effective_fps=${requested.fps} base_dex_fps=$baseDexFps thermal=off low_power=$lowPower encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
+        DexCarRepo.log("CARUI: dex=$dex refresh=${refreshHz}Hz requested=${requested.width}x${requested.height}@${requested.fps} stream=${width}x${height}@${plan.fps} requested_fps=$engineRequestedFps declared_max_fps=${SettingsStore.receiverMaxFps} fps_cap=$dexFpsCap effective_fps=${requested.fps} base_dex_fps=$baseDexFps thermal=off low_power=$lowPower encoder_fps=${plan.fps} dpi=$DPI bitrate=$chosenBitrate $encoder")
         val surface = c.encoderSurface ?: run {
             c.stop()
             caster = null
@@ -1294,6 +1418,7 @@ object CarUiCaster {
             if (globalPrep.isNotBlank()) {
                 DexCarRepo.log("DEX: Global 预准备 ${globalPrep.replace('\n', ' ').take(240)}")
             }
+            DexCarRepo.log("DEX: 建屏直连 Surface=encoderInput noGl=true size=${width}x${height}@${refreshHz}Hz valid=${surface.isValid}")
             created = SpikeShell.createDisplay(
                 surface, width, height, DPI,
                 SpikeShell.DEX_PUBLIC_FLAG, "dexcar-dex", refreshHz = refreshHz,
@@ -1311,7 +1436,6 @@ object CarUiCaster {
             }
             val id = homeId(created)
             if (id <= 0) {
-                release("dex wallpaper") { dexWallpaper?.release(); dexWallpaper = null }
                 // 建屏失败时 dexActive 仍为 false，stopLocked 不会还原 Global 开关；
                 // 必须在这里立即还原 prepareGlobalSettings 写入的开关，否则手机会一直
                 // 停留在“外接屏强制桌面模式”，直到下一次成功连接的 restoreStale 才兜底。
@@ -1337,7 +1461,7 @@ object CarUiCaster {
             launch = prepared
             // 桌面状态守护在 running=true 后启动：本类 scope 使用 Dispatchers.IO，
             // 若在这里先 launch，IO 线程可能在 running 置 true 前就检查到 false 并直接退出，
-            // 导致 desktopVisible 永远停在 prepare() 的 true，所有应用的黑底都被壁纸 key 抠穿。
+            // 导致 desktopVisible 永远停在 prepare() 的 true。
         } else {
             // Reclaim dead encoder displays without destroying the retained navigation task.
             MapPreview.init(context)
@@ -1442,6 +1566,8 @@ object CarUiCaster {
                         privateHome = it
                         displayId = it.displayId
                     }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
                 } catch (error: Exception) {
                     DexCarRepo.log("CARUI: 私有首页启动失败 ${error.message}")
                     null
@@ -1972,122 +2098,24 @@ object CarUiCaster {
             /**
              * 打开 DexCar 自建最近任务面板。
              *
-             * 三星 Quickstep 的 RecentsActivity 在自建虚拟屏上只显示“N 个正在运行的应用程序”
-             * 空壳（无图标/卡片/无法点击），因此这里完全不走系统 APP_SWITCH 或任务栏 Recents 点击，
-             * 直接在我们的投屏副屏上启动本应用的 CarRecentsActivity。
+             * 以 TYPE_PRESENTATION 顶层窗口直接叠加在 DeX 副屏上（与 DexLockTaskbar 同级），
+             * 完全不启动 Activity、不依赖 DeX 任务栈顺序，也不做 am/move-to-front/focus 轮询：
+             * 之前用 Activity 抢栈顶在全屏/自由窗口应用上持续失败并浪费 3~4.6s shell 时间。
              */
             private suspend fun openCustomRecents(target: Int): Boolean {
-                val component = "io.github.q1029436821.dexcar/" + CarRecentsActivity::class.java.name
-                // 必须在 am start 之前快照：Activity 可能比 shell 命令返回更早显示，watch 轮询
-                // 会先把 desktopVisible 置 false，事后读取会把“从桌面打开”误记成“从应用打开”。
-                val wasDesktop = DexDisplayState.desktopVisible
-                val closeGen = CarRecentsPanel.closeGeneration
-                val launch = runCatching {
-                    SpikeDisplay.amStartComponentOnDisplay(target, component, clearTask = false)
-                }.getOrElse { "exception:${it.javaClass.simpleName}:${it.message}" }
-                val ok = launch.contains(" → exit=0 ")
-                if (ok) {
-                    // 面板启动是异步的：先记住原界面是否桌面，再立刻退出桌面鼠标语义，
-                    // 防止首屏前几百毫秒触摸被误判；原样关闭回桌面时可用它即时恢复。
-                    CarRecentsPanel.noteBeforeOpen(wasDesktop)
-                    DexDisplayState.setOverlays(false, false)
-                    DexDisplayState.markRecentsClosed()
-                    DexDisplayState.setDesktopVisible(false)
-                }
-                DexCarRepo.log(
-                    "DEX: recents panel launch display=$target ok=$ok detail=${launch.take(260)}",
-                )
-                if (!ok) return false
-                val promoted = promoteRecentsPanel(target, closeGen)
-                if (!promoted) {
-                    DexCarRepo.log("DEX: recents panel not promoted display=$target; leave for retry")
-                }
-                return promoted
-            }
-
-            /**
-             * 把刚启动的多任务面板任务提升到全屏应用前方。
-             *
-             * 实测在百度地图/音乐全屏任务之上直接 `am start --display N --windowingMode 1`
-             * 只会创建任务但不会改变任务栈顺序：日志里面板已 onCreate、任务列表也加载完成，
-             * 但 top 仍是 com.baidu.BaiduMap/MapsActivity，用户在车机上完全看不到面板。
-             * 这里复用切换应用时验证过的 `am task move-to-front`（必要时再 `am task focus`），
-             * 每次操作后回读顶层任务，确保面板真正可见后才算完成。
-             */
-            private suspend fun promoteRecentsPanel(target: Int, expectedCloseGen: Long): Boolean {
-                val startedAt = SystemClock.uptimeMillis()
-                var taskId = -1
-                var top: DexWindowControl.DeckTask? = null
-                // 冷启动 Compose 面板在真机上约 1.2~1.6s 才 onCreate，之前只轮询 4×70ms，
-                // 每次都得到 task=missing 并放弃，面板最终画在音乐/地图全屏任务后面看不到。
-                // 持续等到面板任务真正出现（最多 4s），出现后立刻 move-to-front / focus。
-                val deadline = startedAt + 4_000L
-                var attempt = 0
-                while (SystemClock.uptimeMillis() < deadline) {
-                    kotlinx.coroutines.delay(if (attempt == 0) 80 else 110)
-                    attempt++
-                    val dump = runCatching {
-                        ShizukuTools.exec(DexWindowControl.TASK_DUMP_COMMAND, 3_000).out
-                    }.getOrDefault("")
-                    taskId = CarRecentsPanel.findOwnRecentsTaskId(dump, target)
-                    top = DexWindowControl.parseTopTaskFromActivities(dump, target)
-                    if (taskId > 0) break
-                }
-                if (taskId <= 0) {
-                    DexCarRepo.log(
-                        "DEX: recents panel promote display=$target task=missing " +
-                            "top=${topLabel(top)} attempts=$attempt costMs=${SystemClock.uptimeMillis() - startedAt}",
-                    )
+                val context = appCtx
+                if (context == null) {
+                    DexCarRepo.log("DEX: recents overlay open failed display=$target reason=no_context")
                     return false
                 }
-                var via = "already_top"
-                if (!CarRecentsPanel.isRecentsTop(top)) {
-                    // Android 16 DeX 副屏上 am task move-to-front 固定返回 255、focus 不改栈顺序，
-                    // 优先走 FLAG_ACTIVITY_REORDER_TO_FRONT（-f 0x00020000），避免每次白等 1.5~2s。
-                    // 用显式 closeGeneration 代替 isOpen()，避免冷启动尚未回调 onOpened() 时误跳过。
-                    if (CarRecentsPanel.closeGeneration != expectedCloseGen) {
-                        DexCarRepo.log("DEX: recents panel promote reorder skipped display=$target reason=panel_closed")
-                        return false
-                    }
-                    via = "am_start_reorder"
-                    val component = "io.github.q1029436821.dexcar/" + CarRecentsActivity::class.java.name
-                    val reordered = runCatching {
-                        ShizukuTools.exec(DexWindowControl.reorderStartCommand(target, component), 3_500)
-                    }.getOrNull()
-                    DexCarRepo.log(
-                        "DEX: recents panel promote reorder display=$target task=$taskId " +
-                            "exit=${reordered?.code}",
-                    )
-                    for (poll in 0 until 4) {
-                        kotlinx.coroutines.delay(120)
-                        top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
-                        if (CarRecentsPanel.isRecentsTop(top)) break
-                    }
-                    if (!CarRecentsPanel.isRecentsTop(top)) {
-                        via = "am_start_reorder+move_to_front+focus"
-                        val moved = runCatching {
-                            ShizukuTools.exec("am task move-to-front $taskId", 3_500)
-                        }.getOrNull()
-                        val focused = runCatching {
-                            ShizukuTools.exec("am task focus $taskId", 3_500)
-                        }.getOrNull()
-                        DexCarRepo.log(
-                            "DEX: recents panel promote fallback display=$target task=$taskId " +
-                                "moveExit=${moved?.code} focusExit=${focused?.code}",
-                        )
-                        for (poll in 0 until 3) {
-                            kotlinx.coroutines.delay(120)
-                            top = runCatching { DexWindowControl.topTaskFast(target) }.getOrNull()
-                            if (CarRecentsPanel.isRecentsTop(top)) break
-                        }
-                    }
-                }
-                val front = CarRecentsPanel.isRecentsTop(top)
+                val wasDesktop = DexDisplayState.desktopVisible
+                val started = SystemClock.uptimeMillis()
+                val opened = CarRecentsPanel.open(context, target, wasDesktop, taskbarPx())
                 DexCarRepo.log(
-                    "DEX: recents panel promote display=$target task=$taskId via=$via ok=$front " +
-                        "top=${topLabel(top)} attempts=$attempt costMs=${SystemClock.uptimeMillis() - startedAt}",
+                    "DEX: recents panel open display=$target ok=$opened via=presentation " +
+                        "wasDesktop=$wasDesktop costMs=${SystemClock.uptimeMillis() - started}",
                 )
-                return front
+                return opened
             }
 
             /**
@@ -2138,6 +2166,11 @@ object CarUiCaster {
                     val switcherBefore = DexDisplayState.taskSwitcherVisible ||
                         DexDisplayState.recentsLikelyOpen
                     val shadeBefore = DexDisplayState.notificationShadeVisible
+                    DexCarRepo.log(
+                        "DEX-TOUCH-DIAG: taskbarTap display=$target at=$x,$y nav=$nav " +
+                            "lockBarActive=$lockBarActive dexOverlayNative=$dexOverlayNative " +
+                            "shadeBefore=$shadeBefore customBefore=$customBefore switcherBefore=$switcherBefore",
+                    )
                     // 锁屏补位任务栏激活时三键也必须走宿主逻辑（原生任务栏已隐藏，注入只会落空）。
                     if (dexOverlayNative && !lockBarActive) {
                         if (customBefore) {
@@ -2431,8 +2464,8 @@ object CarUiCaster {
                             }
                             val launched = openCustomRecents(target)
                             if (launched) {
-                                // 面板 Activity 会异步 onCreated → onOpened 接管状态，这里不再立即 reconcile，
-                                // 避免面板还没显示时被回读成桌面并短暂恢复桌面鼠标语义。
+                                // Presentation 已同步完成 show 并接管状态，不再回读顶层任务；
+                                // 面板关闭时由 CarRecentsPanel.onPresentationDismissed 统一校准。
                                 return@launch
                             }
                             DexDisplayState.setOverlays(shadeStillOpen, false)
@@ -2443,6 +2476,16 @@ object CarUiCaster {
                             return@launch
                         }
                         null -> Unit
+                    }
+                    if (customBefore) {
+                        // 多任务面板打开时点任务栏右侧图标：先收起顶层 Presentation，再把点击透给原生任务栏，
+                        // 否则面板会继续盖在新切出的应用上。
+                        val closed = CarRecentsPanel.closeAndAwait(target)
+                        DexDisplayState.setOverlays(false, false)
+                        DexDisplayState.markRecentsClosed()
+                        DexCarRepo.log(
+                            "DEX: taskbar icon dismisses recents overlay display=$target closed=$closed",
+                        )
                     }
                     // 图标 / 通知区 / 快捷面板：直接注入鼠标点击，注入后再后台校准状态。
                     val iconAt = android.os.SystemClock.uptimeMillis()
@@ -2535,7 +2578,7 @@ object CarUiCaster {
             main.post {
                 if (retired) return@post
                 if (SettingsStore.dexMode) {
-                    handleDexFrame(frame, ::grantCurrent)
+                    handleDexFrame(frame, engineGeneration, screenGrant, ::grantCurrent)
                     return@post
                 }
                 gesture.dispatch(frame, grant, grantCurrent() && MapController.touchPageStamp() == page) {
@@ -2544,9 +2587,34 @@ object CarUiCaster {
             }
         }
 
-        private fun handleDexFrame(frame: CarTouchFrame, current: () -> Boolean) {
+        private var lastTouchDropLogAt = 0L
+
+        private fun handleDexFrame(
+            frame: CarTouchFrame,
+            engineGeneration: Long,
+            screenGrant: Long,
+            current: () -> Boolean,
+        ) {
             val target = displayId
-            if (target <= 0 || !running || !current()) return
+            val grantOk = target > 0 && running && current()
+            if (!grantOk) {
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastTouchDropLogAt >= 1_000L) {
+                    lastTouchDropLogAt = nowMs
+                    val reason = when {
+                        target <= 0 -> "target_invalid"
+                        !running -> "not_running"
+                        retired -> "retired"
+                        else -> "grant_not_current"
+                    }
+                    DexCarRepo.log(
+                        "DEX-TOUCH-DROP: reason=$reason target=$target running=$running " +
+                            "retired=$retired gen=$engineGeneration grant=$screenGrant " +
+                            "action=${frame.masked} at=${frame.x},${frame.y}",
+                    )
+                }
+                return
+            }
             if (frame.masked == MotionEvent.ACTION_DOWN) {
                 dexDisplay = target
                 lastDexTouchAt = SystemClock.uptimeMillis()
@@ -2585,6 +2653,19 @@ object CarUiCaster {
                 ),
                 overlayContains = false,
             )
+            if (frame.masked == MotionEvent.ACTION_DOWN && inBarY) {
+                val branch = when {
+                    event.inTaskbar -> "TaskbarTap"
+                    event.desktopVisible -> "DesktopMouse"
+                    else -> "NativeTouch"
+                }
+                DexCarRepo.log(
+                    "DEX-TOUCH-DIAG: down target=$target at=${frame.x},${frame.y} " +
+                        "inBarY=$inBarY navAt=$navAt shadeVisible=$shadeVisible " +
+                        "shadeBottomContent=$shadeBottomContent lockBarActive=$lockBarActive " +
+                        "desktopVisible=${event.desktopVisible} branch=$branch",
+                )
+            }
             dexTouch.onFrame(target, event, frame)
         }
 
@@ -2714,6 +2795,32 @@ object CarUiCaster {
         MapPreview.cancelRetiredCardGesture()
     }
 
+    /** ISS-05 诊断：记录锁屏/解锁前后各屏 topResumedActivity 与摘要。 */
+    private suspend fun logLockActivitySnapshot(stage: String, displayId: Int) {
+        if (!ShizukuTools.isReady) return
+        val out = runCatching {
+            ShizukuTools.exec(
+                "timeout 2 dumpsys activity activities | grep -E '^Display #|topResumedActivity=|mResumedActivity:'",
+                2_500,
+            ).out
+        }.getOrNull().orEmpty()
+        val summary = out.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" | ")
+            .take(400)
+        DexCarRepo.log("CARUI-LOCK-DIAG: stage=$stage display=$displayId activities=[$summary]")
+    }
+
+    /** 恢复被投屏会话切断供电的物理主屏；失败时保留状态，交给 monitor finally/服务退出兜底重试。 */
+    private fun restorePhysicalPanel(reason: String): Boolean {
+        if (physicalPanelPolicy.requestRestoreOnStop() != PhysicalPanelPolicy.Action.POWER_ON) return true
+        val ok = SpikeShell.setPhysicalScreenPower(true)
+        physicalPanelPolicy.onRestoreResult(ok)
+        DexCarRepo.log("CARUI: physical_panel on reason=$reason ok=$ok state=${physicalPanelPolicy.state}")
+        return ok
+    }
+
     /** Retire synchronously; all cleanup stays off the UI thread. */
     fun stopAsync(routeInProgress: (() -> Boolean?)? = null) {
         val retired = lifecycle.retire()
@@ -2733,7 +2840,9 @@ object CarUiCaster {
         preserveDesktop: Boolean = false,
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
+        CarRecentsPanel.closeCurrent("session_stop")
         DexLockTaskbar.hide()
+        if (!preserveDesktop) restorePhysicalPanel("stop")
         if (!running && displayId < 0 && caster == null && !dexActive) return
         if (dexActive && !preserveDesktop) {
             runCatching { DexScreen.exit() }
@@ -2754,10 +2863,6 @@ object CarUiCaster {
         privateHome = null
         if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
         shellHomeDisplayId = -1
-        release("dex wallpaper") {
-            dexWallpaper?.release()
-            dexWallpaper = null
-        }
         if (idleDisplay != null && displayService != null && displayService == SpikeShell.userServiceBinder)
             release("parked displays") {
                 MapPreview.parkAfterProjection(idleDisplay) { lifecycle.isCurrent(idleDisplay.ticket + 1) }
