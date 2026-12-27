@@ -34,6 +34,8 @@ class DexCarApp : Application() {
         refreshNotificationChannels()
         // 会话总管：注入 ACL 唤醒 handler + Rust 回调监听（秒连链路的第一环）
         DexCarRepo.init(this)
+        // One UI 9 的 DeX 静态画面只有约 10fps；启动 30Hz 出帧泵，避免车机因帧间隔过大断开。
+        io.github.q1029436821.dexcar.carui.DexFramePump.ensureStarted()
         DexCarRepo.log("DEVICE-NAME: display=${io.github.q1029436821.dexcar.bluetooth.LocalDeviceName.snapshot()}（会话开始时读取，不修改系统蓝牙名）")
         if (SettingsStore.autoConnect) DexCarRepo.startAutomaticListening(this)
         // 触发 RustCoreBridge 类加载（loadLibrary + nativeInitLogger）。

@@ -83,11 +83,11 @@ android {
 
     buildTypes {
         release {
-            // R8 压缩：不开的话 Compose/图标库/Shizuku 全量进 dex（实测 41.9MB、
-            // dex 占 40.3MB），开完通常能砍到一半以下。JNI 回调接口必须配 keep 规则
-            // （见 proguard-rules.pro，否则 Rust 侧按名回调会被 R8 改名/裁掉）。
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // R8 8.5.2 会把 CarUiCaster.monitor 的协程状态机压成 6.6 万条指令/1690 个寄存器，
+            // One UI 9 / Android 17 的 ART 校验直接报 VerifyError 崩溃；先关闭压缩保证可运行。
+            // 需要瘦身时先拆分 monitor 状态机，再恢复 isMinifyEnabled = true。
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (rootProject.file("keystore.properties").exists()) {
                 signingConfig = signingConfigs.getByName("release")
@@ -95,6 +95,10 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // 本地真机覆盖安装与 release 使用同一把 key（临时调试用）。
+            if (rootProject.file("keystore.properties").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
