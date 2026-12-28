@@ -45,7 +45,7 @@ fn pack_nv21(
             output[destination..destination + width].copy_from_slice(copied);
         } else {
             for column in 0..width {
-                output[destination + column] = y.sample(source_row, left + column)?;
+                output[destination + column] = y.sample(source_row, left.checked_add(column)?)?;
             }
         }
         destination += width;
@@ -53,11 +53,12 @@ fn pack_nv21(
 
     let chroma_width = width / 2;
     for row in 0..height / 2 {
-        let source_row = top / 2 + row;
+        let source_row = (top / 2).checked_add(row)?;
         let source_column = left / 2;
         for column in 0..chroma_width {
-            output[destination] = v.sample(source_row, source_column + column)?;
-            output[destination + 1] = u.sample(source_row, source_column + column)?;
+            let chroma_column = source_column.checked_add(column)?;
+            output[destination] = v.sample(source_row, chroma_column)?;
+            output[destination + 1] = u.sample(source_row, chroma_column)?;
             destination += 2;
         }
     }

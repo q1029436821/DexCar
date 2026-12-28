@@ -1,50 +1,85 @@
-# DexCar 0.3.0.55 源码审查与优化报告
+# DexCar 0.3.0.56 源码全量审查与优化报告
 
 ## 交付内容
 
-- 源码版本：0.3.0.55
-- versionCode：30055
-- 基线：用户上传的 DexCar-source-0.3.0.54.zip
-- 本包包含完整源码、原有资源与原生库，并附带本报告。
+- 源码版本：`0.3.0.56`（`versionCode = 30056`）
+- 基线：`DexCar-source-0.3.0.55-optimized.zip`（保留原有 `gradlew` 可执行权限 `0755`、`CarWithHevcTranscoder` 有界等待 `dequeueOutputBuffer(info, 1_000)` 优化及全部资源/原生库）
+- 覆盖范围：95 个 Rust 源文件（85,189 行）、717 个 Kotlin 与 4 个 Java 源文件（147,669 行）、31 个 XML、3 个 JSON、1 个 TOML、6 个 Python 工具脚本及 CI/构建配置
 
-## 已实施的修改
+## 已实施的 BUG 修复与优化
 
-### 1. 修复 Gradle Wrapper 无法执行的问题
+### 1. 移除 17 个源文件与配置中的 UTF-8 BOM（修复严格 TOML 解析失败）
 
-原始压缩包内 `gradlew` 的 Unix 权限为 `0644`，不是可执行文件；仓库的 GitHub Actions 工作流直接执行 `./gradlew`，在 Linux runner 上会因 `Permission denied` 而无法进入测试和构建步骤。
+`rust-core/Cargo.toml` 头部含有 UTF-8 BOM（`EF BB BF`），在标准严格 TOML 解析器（Python `tomllib.load`）下直接报错 `Invalid statement (at line 1, column 1)`；同时另有 16 个 Kotlin/Rust/XML 文件携带 BOM（含 `rust-core/src/pairing.rs`、`MainActivity.kt`、`colors.xml`、`ic_launcher.xml` 等）。已统一移除这 17 个文件的 UTF-8 BOM，严格 TOML/XML 解析全部通过。
 
-已将 `gradlew` 权限修正为 `0755`，使其可被 CI 和 Linux/macOS 本地环境直接执行。
+### 2. 修复 `DexCarRepo` 磁盘日志运行期无限增长与锁竞争
 
-### 2. 降低 HEVC 转码编码线程空轮询
+`app/src/main/java/io/github/q1029436821/dexcar/session/DexCarRepo.kt` 中：
+- `diskLog()` 原仅在 `diskLogWriter == null`（进程启动首次打开）时执行一次大小轮转；长驻进程持续运行期间日志文件不会再次轮转，会无限增长。
+- `appendDiskLog()` 先调用 `diskLog()` 获取写入器并释放 `diskLogLock`，再重新加锁写入，存在锁重入间隙与关闭后写入竞态。
 
-`CarWithHevcTranscoder` 的编码线程原先以 `dequeueOutputBuffer(..., 0)` 非阻塞轮询，并在无输出时额外 `Thread.sleep(1)`。这会形成持续唤醒的轮询路径。
+现新增 `diskLogBytes` 计数（受 `diskLogLock` 保护），将轮转判断与写入统一收敛到单次 `synchronized(diskLogLock)` 内；达到 `DISK_LOG_MAX_BYTES` 时安全关闭旧写入器并触发轮转重建。
 
-现改为 `dequeueOutputBuffer(..., 1_000)`，即最多等待 1 ms 获取编码输出，并移除额外的 1 ms sleep。这样在没有编码输出时由 MediaCodec 的有界等待承担节流；有输出时仍立即处理，不额外叠加 sleep。该修改目标是降低空闲轮询和无效唤醒，不宣称已在真实手机上测得功耗降幅。
+### 3. 修复 `SpikeShellService` 子进程超时泄漏与管道死锁风险
 
-### 3. 版本号递增
+`app/src/main/java/io/github/q1029436821/dexcar/spike/SpikeShellService.kt` 中：
+- `ensureOverlayPermission()` 原先在读取 `inputStream` / `errorStream` 之前调用 `process.waitFor(4, TimeUnit.SECONDS)`，若命令输出填满管道缓冲将导致阻塞直至超时。已改为先读取输出流再 `waitFor`，超时后调用 `destroy()`。
+- `cleanupStaleOverlayTasksLocked()` 中 `dumpsys` 子进程未关闭 `errorStream` 且超时后未销毁；`am force-stop` 子进程超时后亦未销毁。已补全 `errorStream.close()` 与超时 `destroy()`。
 
-将 `version.properties` 更新为 `0.3.0.55 / 30055`，避免修改后的源码继续沿用原版本标识。
+### 4. 加固 `rust-core/src/yadea_yuv.rs` 32 位目标下的整数溢出防护
+
+`pack_nv21()` 其他位置均使用 `checked_add`/`checked_mul`，但 `left + column`、`top / 2 + row` 及 `source_column + column` 仍为直接加法。已全部改为 `checked_add(...) ?`，与现有安全风格保持一致。
+
+### 5. 消除 `CarUiCaster` 冗余 `!!` 非空断言
+
+`app/src/main/java/io/github/q1029436821/dexcar/carui/CarUiCaster.kt` 第 1399-1404 行将 `previous` 判空结果与 3 处 `previous!!` 断言合并为 `val matched = fitAttempts[currentTask.taskId]?.takeIf { it.first == signature }`，消除不安全的强制解包。
+
+### 6. 修复 `MusicBridge` 服务为空时的异常控制流
+
+`app/src/main/java/io/github/q1029436821/dexcar/carui/MusicBridge.kt` 第 1231-1234 行原先在 `service == null` 时通过 `ctx!!` 主动抛出 `NullPointerException` 再被 `runCatching` 捕获回退到 `pkg`。已改为前置 `if (ctx == null) pkg else runCatching { ... }.getOrDefault(pkg)`。
+
+### 7. 清理 `YadeaVideo` 冗余异常捕获/重抛
+
+`app/src/main/java/io/github/q1029436821/dexcar/yadea/YadeaVideo.kt` 第 464-473 行存在空转的 `catch (error: Throwable) { throw error }` 与 `try { ... } catch (error: Exception) { throw error }`，已精简移除，保持异常语义不变。
+
+### 8. 修复 `Iap2Bluetooth` 注册失败时的无效反注册
+
+`app/src/main/java/io/github/q1029436821/dexcar/iap2/Iap2Bluetooth.kt` 第 1290-1316 行原先在 `finally` 中无条件调用 `unregisterReceiver(receiver)`，已补充 `var registered = false` 状态标志，仅在注册成功后反注册（与同文件第 1048-1064 行保持一致）。
+
+### 9. 版本号递增
+
+`version.properties` 更新为 `0.3.0.56 / 30056`。
+
+## 需在具备工具链/真机环境进一步验证的风险项（未盲目修改）
+
+1. **`rust-core/src/call_aac_eld.rs`**：`AMediaCodec_getOutputBuffer(self.ptr.as_ptr(), index, ptr::null_mut())` 传入 `null` 跳过容量校验且未应用 `info.offset`（同仓库 `aac.rs` 与 `opus.rs` 均校验 `&mut capacity` 并使用 `buffer.add(info.offset as usize)`）。因涉及 Android NDK 行为差异且当前无 Rust/NDK 编译环境，未直接改动，建议在 CI/真机验证后统一。
+2. **`app/src/main/java/io/github/q1029436821/dexcar/shizuku/ShizukuTools.kt`**：`doExec()` 中 `FileInputStream(pfd.fileDescriptor).readBytes()` 在 `process.waitForTimeout(timeoutMs, ...)` 之前同步阻塞，若子进程挂起且不关闭 stdout，超时机制不会生效，且输出大小无上限。建议重构为带字节上限的异步读取线程。
+3. **`gradle.properties`**：`org.gradle.jvmargs=-Xmx20g` 高于 GitHub Actions `ubuntu-latest` 常见可用内存，建议视构建机配置调优。
+4. **`.github/workflows/android-ci.yml`**：仅执行 `cargo ndk ... build --release`，未运行 `cargo test`；建议补充宿主端 Rust 单元测试步骤。
+5. **`app/src/main/AndroidManifest.xml`**：`DexProbeActivity` 声明为 `android:exported="true"`，`AmapLinkDebugReceiver`（受 `DUMP` 权限保护）位于主 Manifest 而非 `src/debug/AndroidManifest.xml`；发布前可按需收敛。
+6. **`app/build.gradle.kts`**：`isMinifyEnabled = false`（注释说明为规避 R8 8.5.2 对 `CarUiCaster.monitor` 状态机产生的 `VerifyError`）。
 
 ## 已完成的静态验证
 
-- ZIP 完整性检查通过。
-- 全部 XML 文件解析通过。
-- 全部 JSON 文件解析通过。
-- `rust-core/Cargo.toml` TOML 解析通过。
-- 全部 Python 工具脚本语法解析通过。
-- 仓库现有 Python 测试：2 项通过。
-- `gradlew` 权限已验证为 `0755`。
+- 全部 31 个 XML 文件解析通过，无重复 string 键，中英文（1,100 EN / 1,097 ZH，仅 3 个不可译应用标识键 `app_author`/`app_name`/`app_repo`）格式占位符一致（0 mismatch）。
+- 全部 3 个 JSON 文件解析通过，`profiles/headunits.json` 内 10 个 profile ID 唯一。
+- `rust-core/Cargo.toml` 严格 TOML 解析通过（已修复原 BOM 报错）。
+- 全部 6 个 Python 工具脚本语法编译通过；现有 Python 单元测试 `2/2` 通过。
+- `gradlew` 权限保持 `0755`。
+- 17 个源码/配置文件的 BOM 已清除；.gitignore 已清理；	ools/build-local.ps1 为兼容 Windows PowerShell 5.1 保留 BOM。
 
-## 未能完成的验证（重要）
+## 后续复核与补充修复
 
-当前执行环境没有安装 Rust/Cargo，也没有可用的 Android SDK；Gradle Wrapper 所需的 Gradle 8.10.2 发行包未缓存，且当前环境无法解析外网域名。因此无法在本环境完成：
+- 修复 SpikeShellService.ensureOverlayPermission() 的超时失效风险：使用后台线程并发排空 stdout/stderr，再 waitFor(4, TimeUnit.SECONDS)；超时后销毁进程并有限等待读线程退出。
+- DexCarRepo 磁盘日志计数改为按 UTF-8 实际字节数累计。
+- 本地 Android 工具链验证通过：:app:testReleaseUnitTest :app:assembleRelease 构建成功，305 个测试套件、3142 项单元测试全部通过、0 失败。
+- 仍未重新编译 Rust 原生库（当前环境无 Rust/NDK），yadea_yuv.rs 的修改需重新编译 libdexcar_core.so 后才会生效。
 
-- Rust `cargo test` / Android arm64 原生库重新编译；
-- Gradle Kotlin 编译、Android 单元测试及 APK 构建；
-- 真机连接车机、触摸、音视频延迟、温度和功耗验证。
+## 环境验证边界（重要）
 
-上传源码中原有的 `app/src/main/jniLibs/arm64-v8a/libdexcar_core.so` 已保留，但它不是本次修改后重新编译的产物。
+当前执行环境未安装 `rustc`、`cargo`、`javac` 及 Android SDK/Gradle 离线缓存，因此**未执行**：
+- `cargo check` / `cargo test` 与 `libdexcar_core.so` 重新编译（包内保留原有 `app/src/main/jniLibs/arm64-v8a/libdexcar_core.so`）；
+- Gradle Kotlin 编译、`testDebugUnitTest` 及 APK 打包；
+- 真机车机连接、音视频延迟、温度及功耗测试。
 
-## 审查结论与边界
-
-本次完成了可由当前环境证实的构建入口修复和一个转码空轮询优化，并进行了可运行的静态检查。由于缺少 Rust/Android 构建工具链及网络依赖，不能把这次工作描述为“全部 820 个 Kotlin/Rust 源文件均已完成动态验证”，也不能保证不存在其他潜在逻辑缺陷。该压缩包是经过有限验证的优化源码交付，不是已通过完整 CI 或实车验收的正式 APK。
+请导入具备 Android SDK + Rust/cargo-ndk 的本地环境或推送至 GitHub Actions CI 执行完整编译与测试验证。

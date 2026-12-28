@@ -1287,6 +1287,7 @@ class Iap2Bluetooth internal constructor(
             }
         if (!allowed()) return "cancelled"
         var stage = "register_receiver"
+        var registered = false
         val started =
             runCatching {
                 val filter = IntentFilter(BluetoothDevice.ACTION_UUID)
@@ -1296,6 +1297,7 @@ class Iap2Bluetooth internal constructor(
                     @Suppress("DEPRECATION")
                     appContext.registerReceiver(receiver, filter)
                 }
+                registered = true
                 stage = "fetch_uuids"
                 if (!allowed()) false
                 else {
@@ -1312,7 +1314,7 @@ class Iap2Bluetooth internal constructor(
             Thread.currentThread().interrupt()
             "cancelled"
         } finally {
-            runCatching { appContext.unregisterReceiver(receiver) }
+            if (registered) runCatching { appContext.unregisterReceiver(receiver) }
         }
     }
 

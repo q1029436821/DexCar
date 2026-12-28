@@ -1,4 +1,4 @@
-﻿package io.github.q1029436821.dexcar.bluetooth
+package io.github.q1029436821.dexcar.bluetooth
 
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice

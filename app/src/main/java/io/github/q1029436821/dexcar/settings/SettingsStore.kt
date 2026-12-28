@@ -1,4 +1,4 @@
-﻿package io.github.q1029436821.dexcar.settings
+package io.github.q1029436821.dexcar.settings
 
 import android.content.Context
 import android.content.SharedPreferences

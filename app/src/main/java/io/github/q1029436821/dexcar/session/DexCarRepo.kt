@@ -8908,6 +8908,7 @@ object DexCarRepo {
      * 导出的也只是崩溃前的旧内容。落盘后重启会把上一轮的尾部带回环形缓冲。
      */
     private var diskLogWriter: java.io.BufferedWriter? = null
+    private var diskLogBytes: Long = 0L
     private val diskLogLock = Any()
 
     /** 打开（必要时先把上一份转成 .1）内部日志文件；失败返回 null，不影响界面日志。 */
@@ -8915,6 +8916,7 @@ object DexCarRepo {
         synchronized(diskLogLock) {
             diskLogWriter?.let { return it }
             val dir = appCtx?.filesDir ?: return null
+            var initialBytes = 0L
             val writer = runCatching {
                 val file = java.io.File(dir, DISK_LOG_NAME)
                 if (file.length() > DISK_LOG_MAX_BYTES) {
@@ -8922,21 +8924,28 @@ object DexCarRepo {
                     old.delete()
                     file.renameTo(old)
                 }
+                initialBytes = file.length()
                 java.io.FileOutputStream(file, true).bufferedWriter()
             }.getOrNull() ?: return null
             diskLogWriter = writer
+            diskLogBytes = initialBytes
             return writer
         }
     }
 
     /** 追加一行到磁盘日志并立即 flush：原生崩溃（SIGSEGV/SIGABRT）时最后几行也不会丢。 */
     private fun appendDiskLog(line: String) {
-        val writer = diskLog() ?: return
         synchronized(diskLogLock) {
+            if (diskLogWriter != null && diskLogBytes > DISK_LOG_MAX_BYTES) {
+                runCatching { diskLogWriter?.close() }
+                diskLogWriter = null
+            }
+            val writer = diskLog() ?: return
             runCatching {
                 writer.write(line)
                 writer.newLine()
                 writer.flush()
+                diskLogBytes += line.toByteArray(Charsets.UTF_8).size.toLong() + 1L
             }
         }
     }

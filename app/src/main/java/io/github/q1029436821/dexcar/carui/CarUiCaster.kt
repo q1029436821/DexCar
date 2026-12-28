@@ -1396,12 +1396,11 @@ object CarUiCaster {
                         // DexWindowChrome 自绘标题栏/最大化/拖动，这里不再重复 resize 抢边界。
                         val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
                         if (!DexWindowChrome.isDecorated(currentTask.taskId)) {
-                            val previous = fitAttempts[currentTask.taskId]
-                            val sameBounds = previous != null && previous.first == signature
-                            val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
-                            val exhausted = sameBounds && previous!!.third >= 3
+                            val matched = fitAttempts[currentTask.taskId]?.takeIf { it.first == signature }
+                            val coolingDown = matched != null && nowTs - matched.second < 1_200L
+                            val exhausted = matched != null && matched.third >= 3
                             if (!coolingDown && !exhausted) {
-                                val tries = if (sameBounds) previous!!.third + 1 else 1
+                                val tries = if (matched != null) matched.third + 1 else 1
                                 fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
                                 runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third) }
                                     .getOrNull()?.let { DexCarRepo.log("DEX: $it") }

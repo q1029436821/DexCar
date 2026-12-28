@@ -1,4 +1,4 @@
-﻿package io.github.q1029436821.dexcar.perm
+package io.github.q1029436821.dexcar.perm
 
 import android.Manifest
 import android.app.AppOpsManager

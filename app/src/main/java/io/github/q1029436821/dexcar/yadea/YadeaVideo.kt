@@ -461,15 +461,9 @@ class YadeaVideo(
                 val image = checkNotNull(codec.getOutputImage(latest)) { "Yadea decoder did not provide a YUV image" }
                 image.use { frame = converter.toFrame(it, width, height) }
             }
-        } catch (error: Throwable) {
-            throw error
         } finally {
             if (latest >= 0) {
-                try {
-                    codec.releaseOutputBuffer(latest, false)
-                } catch (error: Exception) {
-                    throw error
-                }
+                codec.releaseOutputBuffer(latest, false)
             }
         }
         return frame

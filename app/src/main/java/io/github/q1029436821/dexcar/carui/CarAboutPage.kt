@@ -1,4 +1,4 @@
-﻿@file:Suppress("DEPRECATION")   // Icons.Rounded.ArrowBack 建议换 AutoMirrored 版，本文件暂保留
+@file:Suppress("DEPRECATION")   // Icons.Rounded.ArrowBack 建议换 AutoMirrored 版，本文件暂保留
 package io.github.q1029436821.dexcar.carui
 
 import android.graphics.Bitmap

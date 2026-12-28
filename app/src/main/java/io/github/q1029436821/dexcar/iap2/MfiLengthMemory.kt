@@ -1,4 +1,4 @@
-﻿package io.github.q1029436821.dexcar.iap2
+package io.github.q1029436821.dexcar.iap2
 
 import android.content.Context
 

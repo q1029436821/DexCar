@@ -1228,8 +1228,8 @@ object MusicBridge {
         val ps = playback
         val pkg = c.packageName
         val ctx = service
-        val label = runCatching {
-            val ai = ctx!!.packageManager.getApplicationInfo(pkg, 0)
+        val label = if (ctx == null) pkg else runCatching {
+            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
             ctx.packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(pkg)
         val track = musicTrackText { md?.getString(it) }

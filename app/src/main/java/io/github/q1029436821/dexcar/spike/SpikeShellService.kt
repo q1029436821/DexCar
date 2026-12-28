@@ -763,13 +763,26 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         for (cmd in commands) {
             val result = runCatching {
                 val process = Runtime.getRuntime().exec(cmd)
+                // 并发排空两路输出，避免管道写满阻塞；子进程卡死时也能按 4 秒超时返回。
+                val outRef = java.util.concurrent.atomic.AtomicReference("")
+                val errRef = java.util.concurrent.atomic.AtomicReference("")
+                fun drain(stream: java.io.InputStream, target: java.util.concurrent.atomic.AtomicReference<String>): Thread =
+                    Thread {
+                        target.set(runCatching { stream.bufferedReader().use { it.readText() } }.getOrDefault(""))
+                    }.apply { isDaemon = true; start() }
+                val outThread = drain(process.inputStream, outRef)
+                val errThread = drain(process.errorStream, errRef)
                 val done = process.waitFor(4, TimeUnit.SECONDS)
                 if (!done) {
                     process.destroy()
+                    runCatching { outThread.join(200) }
+                    runCatching { errThread.join(200) }
                     "ERR appops timeout"
                 } else {
-                    val out = process.inputStream.bufferedReader().use { it.readText() }.trim()
-                    val err = process.errorStream.bufferedReader().use { it.readText() }.trim()
+                    runCatching { outThread.join(1_000) }
+                    runCatching { errThread.join(1_000) }
+                    val out = outRef.get().trim()
+                    val err = errRef.get().trim()
                     if (process.exitValue() == 0) "OK appops allow"
                     else "ERR appops exit=${process.exitValue()} ${(err.ifEmpty { out }).take(120)}"
                 }
@@ -1660,7 +1673,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     ),
                 )
                 val text = process.inputStream.bufferedReader().use { it.readText() }
-                process.waitFor(4, TimeUnit.SECONDS)
+                runCatching { process.errorStream.close() }
+                if (!process.waitFor(4, TimeUnit.SECONDS)) {
+                    process.destroy()
+                }
                 text
             }.getOrNull().orEmpty()
             if (dump.isBlank()) return
@@ -1675,7 +1691,10 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             SpikeReport.add("SHELL", "cleanupStaleOverlayTasks force-stop=$targets")
             for (pkg in targets) {
                 runCatching {
-                    Runtime.getRuntime().exec(arrayOf("am", "force-stop", pkg)).waitFor(3, TimeUnit.SECONDS)
+                    val stopProcess = Runtime.getRuntime().exec(arrayOf("am", "force-stop", pkg))
+                    if (!stopProcess.waitFor(3, TimeUnit.SECONDS)) {
+                        stopProcess.destroy()
+                    }
                 }.onFailure { Log.w(TAG, "force-stop $pkg failed: $it") }
             }
         }
