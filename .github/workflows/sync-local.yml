@@ -1,4 +1,4 @@
-name: One-time DexCar 0.3.0.55 source and release sync
+name: DexCar 0.3.0.56 source and release sync
 
 on:
   push:
@@ -11,19 +11,63 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Apply DexCar 0.3.0.55 source
+      - name: Download and verify release assets
         run: |
           set -euo pipefail
-          curl -fsSL 'https://aka.doubaocdn.com/s/wUNeaJLsHU' -o /tmp/dexcar-source.zip
+          mkdir -p /tmp/release /tmp/parts
+          PIDS=()
+          dl() {
+            curl -sS --fail --location --request POST \
+              --retry 6 --retry-all-errors --retry-delay 4 \
+              --connect-timeout 30 --max-time 420 \
+              "$2" -o "/tmp/parts/$1" &
+            PIDS+=("$!")
+          }
+
+          dl 'src_00.bin' 'https://temp.sh/lealt/src_00.bin'
+          dl 'src_01.bin' 'https://temp.sh/xYnon/src_01.bin'
+
+          APK_URLS=(
+            'https://temp.sh/FoFjw/apk_00.bin'
+            'https://temp.sh/RqCVi/apk_01.bin'
+            'https://temp.sh/qxDjO/apk_02.bin'
+            'https://temp.sh/DtbLz/apk_03.bin'
+            'https://temp.sh/Onvxw/apk_04.bin'
+            'https://temp.sh/mAGnh/apk_05.bin'
+            'https://temp.sh/CMAOW/apk_06.bin'
+            'https://temp.sh/VJFMm/apk_07.bin'
+            'https://temp.sh/kcrek/apk_08.bin'
+            'https://temp.sh/QFnaz/apk_09.bin'
+            'https://temp.sh/WyoAZ/apk_10.bin'
+            'https://temp.sh/scFNk/apk_11.bin'
+            'https://temp.sh/OwIfh/apk_12.bin'
+            'https://temp.sh/XLsgm/apk_13.bin'
+            'https://temp.sh/EqtYf/apk_14.bin'
+            'https://temp.sh/shONw/apk_15.bin'
+          )
+          for i in "${!APK_URLS[@]}"; do
+            idx=$(printf '%02d' "$i")
+            dl "apk_${idx}.bin" "${APK_URLS[$i]}"
+          done
+          for pid in "${PIDS[@]}"; do wait "$pid"; done
+
+          cat /tmp/parts/src_00.bin /tmp/parts/src_01.bin > /tmp/release/DexCar-source-0.3.0.56.zip
+          cat /tmp/parts/apk_*.bin > /tmp/release/DexCar-0.3.0.56.apk
+          echo '03edfe5ba7aeccc7c058a9db6a29e2a172799d6975486a7733826aebfa77b036  /tmp/release/DexCar-source-0.3.0.56.zip' | sha256sum -c -
+          echo '77118bebe0be01df00c4bc3328c5c8e83e0af73f89670d618aa150194b59b509  /tmp/release/DexCar-0.3.0.56.apk' | sha256sum -c -
+
+      - name: Apply DexCar 0.3.0.56 source
+        run: |
+          set -euo pipefail
           rm -rf /tmp/dexcar-src && mkdir -p /tmp/dexcar-src
-          unzip -q /tmp/dexcar-source.zip -d /tmp/dexcar-src
-          cp -a /tmp/dexcar-src/DexCar-0.3.0.55/. .
+          unzip -q /tmp/release/DexCar-source-0.3.0.56.zip -d /tmp/dexcar-src
+          cp -a /tmp/dexcar-src/DexCar-0.3.0.56/. .
           chmod +x gradlew
           git config user.name 'q1029436821'
           git config user.email 'q1029436821@gmail.com'
@@ -31,42 +75,25 @@ jobs:
           if git diff --cached --quiet; then
             echo 'source already up to date'
           else
-            git commit -m 'feat: DexCar 0.3.0.55 optimized HEVC polling and audit report'
+            git commit -m 'feat: DexCar 0.3.0.56 audit fixes, BOM cleanup and disk log hardening'
             git push origin HEAD:main
           fi
 
-      - name: Download and verify release assets
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/release /tmp/apkparts
-          curl -fsSL 'https://aka.doubaocdn.com/s/wUNeaJLsHU' -o /tmp/release/DexCar-source-0.3.0.55.zip
-          curl -fsSL 'https://aka.doubaocdn.com/s/uUVS7EX1U9' -o /tmp/apkparts/part00.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/5fnV6DUBUu' -o /tmp/apkparts/part01.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/Zk4S2GzTdz' -o /tmp/apkparts/part02.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/hVLBA2o5cq' -o /tmp/apkparts/part03.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/Z3XMSzmSFb' -o /tmp/apkparts/part04.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/sFUPD9FuuU' -o /tmp/apkparts/part05.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/pF01BNwBWs' -o /tmp/apkparts/part06.bin
-          curl -fsSL 'https://aka.doubaocdn.com/s/TdNyoPDRlI' -o /tmp/apkparts/part07.bin
-          cat /tmp/apkparts/part00.bin /tmp/apkparts/part01.bin /tmp/apkparts/part02.bin /tmp/apkparts/part03.bin /tmp/apkparts/part04.bin /tmp/apkparts/part05.bin /tmp/apkparts/part06.bin /tmp/apkparts/part07.bin > /tmp/release/DexCar-0.3.0.55.apk
-          echo '95ef047cbb2afa2eabe6d2ea8c1797408db329a512d9f160ad98d3cb800a33cc  /tmp/release/DexCar-0.3.0.55.apk' | sha256sum -c -
-          echo '562f4c605c337bc9bda74ae4cebbf742dfba7ed0c271afff564532897460e026  /tmp/release/DexCar-source-0.3.0.55.zip' | sha256sum -c -
-
-      - name: Publish GitHub Release v0.3.0.55
+      - name: Publish GitHub Release v0.3.0.56
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cat > /tmp/release-notes.md <<'EOF'
-          DexCar 0.3.0.55
+          DexCar 0.3.0.56
 
-          - 修复 Gradle Wrapper（gradlew）可执行权限，Linux/macOS/CI 可直接执行。
-          - 优化 HEVC 转码编码线程：dequeueOutputBuffer 由非阻塞轮询改为最多等待 1ms，并移除额外 Thread.sleep(1)。
-          - 版本号升级到 0.3.0.55（versionCode 30055）。
-          - 发布完整源码包和 APK，APK 可直接覆盖安装 0.3.0.54。
+          - 全量静态审查与修复：清理 UTF-8 BOM、修复磁盘日志轮转字节计数与锁竞争、修复子进程超时泄漏与管道阻塞、加固 Rust YUV 偏移 checked_add 防护等。
+          - 保留 HEVC 转码有界等待与 gradlew 可执行权限，版本号升至 0.3.0.56（versionCode 30056）。
+          - 发布完整源码包和已签名 APK，可覆盖安装 0.3.0.55。
+          - 注：本机无 Rust/NDK 工具链，rust-core 源码改动未重新编译进 libdexcar_core.so。
           EOF
-          if gh -R q1029436821/DexCar release view v0.3.0.55 >/dev/null 2>&1; then
-            gh -R q1029436821/DexCar release upload v0.3.0.55 /tmp/release/DexCar-0.3.0.55.apk /tmp/release/DexCar-source-0.3.0.55.zip --clobber
+          if gh -R q1029436821/DexCar release view v0.3.0.56 >/dev/null 2>&1; then
+            gh -R q1029436821/DexCar release upload v0.3.0.56 /tmp/release/DexCar-0.3.0.56.apk /tmp/release/DexCar-source-0.3.0.56.zip --clobber
           else
-            gh -R q1029436821/DexCar release create v0.3.0.55 --target main --title 'DexCar 0.3.0.55' --notes-file /tmp/release-notes.md /tmp/release/DexCar-0.3.0.55.apk /tmp/release/DexCar-source-0.3.0.55.zip
+            gh -R q1029436821/DexCar release create v0.3.0.56 --target main --title 'DexCar 0.3.0.56' --notes-file /tmp/release-notes.md /tmp/release/DexCar-0.3.0.56.apk /tmp/release/DexCar-source-0.3.0.56.zip
           fi
