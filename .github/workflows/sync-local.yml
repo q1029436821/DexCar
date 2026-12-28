@@ -21,41 +21,40 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/release /tmp/parts
-          PIDS=()
-          dl() {
-            curl -sS --fail --location --request POST \
-              --retry 6 --retry-all-errors --retry-delay 4 \
-              --connect-timeout 30 --max-time 420 \
-              "$2" -o "/tmp/parts/$1" &
-            PIDS+=("$!")
-          }
-
-          dl 'src_00.bin' 'https://temp.sh/lealt/src_00.bin'
-          dl 'src_01.bin' 'https://temp.sh/xYnon/src_01.bin'
-
-          APK_URLS=(
-            'https://temp.sh/FoFjw/apk_00.bin'
-            'https://temp.sh/RqCVi/apk_01.bin'
-            'https://temp.sh/qxDjO/apk_02.bin'
-            'https://temp.sh/DtbLz/apk_03.bin'
-            'https://temp.sh/Onvxw/apk_04.bin'
-            'https://temp.sh/mAGnh/apk_05.bin'
-            'https://temp.sh/CMAOW/apk_06.bin'
-            'https://temp.sh/VJFMm/apk_07.bin'
-            'https://temp.sh/kcrek/apk_08.bin'
-            'https://temp.sh/QFnaz/apk_09.bin'
-            'https://temp.sh/WyoAZ/apk_10.bin'
-            'https://temp.sh/scFNk/apk_11.bin'
-            'https://temp.sh/OwIfh/apk_12.bin'
-            'https://temp.sh/XLsgm/apk_13.bin'
-            'https://temp.sh/EqtYf/apk_14.bin'
-            'https://temp.sh/shONw/apk_15.bin'
-          )
-          for i in "${!APK_URLS[@]}"; do
-            idx=$(printf '%02d' "$i")
-            dl "apk_${idx}.bin" "${APK_URLS[$i]}"
-          done
-          for pid in "${PIDS[@]}"; do wait "$pid"; done
+          cat > /tmp/parts/list.txt <<'EOF'
+          src_00.bin https://temp.sh/lealt/src_00.bin
+          src_01.bin https://temp.sh/xYnon/src_01.bin
+          apk_00.bin https://temp.sh/FoFjw/apk_00.bin
+          apk_01.bin https://temp.sh/RqCVi/apk_01.bin
+          apk_02.bin https://temp.sh/qxDjO/apk_02.bin
+          apk_03.bin https://temp.sh/DtbLz/apk_03.bin
+          apk_04.bin https://temp.sh/Onvxw/apk_04.bin
+          apk_05.bin https://temp.sh/mAGnh/apk_05.bin
+          apk_06.bin https://temp.sh/CMAOW/apk_06.bin
+          apk_07.bin https://temp.sh/VJFMm/apk_07.bin
+          apk_08.bin https://temp.sh/kcrek/apk_08.bin
+          apk_09.bin https://temp.sh/QFnaz/apk_09.bin
+          apk_10.bin https://temp.sh/WyoAZ/apk_10.bin
+          apk_11.bin https://temp.sh/scFNk/apk_11.bin
+          apk_12.bin https://temp.sh/OwIfh/apk_12.bin
+          apk_13.bin https://temp.sh/XLsgm/apk_13.bin
+          apk_14.bin https://temp.sh/EqtYf/apk_14.bin
+          apk_15.bin https://temp.sh/shONw/apk_15.bin
+          EOF
+          xargs -P 3 -n 2 bash -c '
+            name="$1"; url="$2"
+            echo "start $name"
+            if curl -sS --fail --location --request POST \
+                --retry 10 --retry-all-errors --retry-delay 8 \
+                --connect-timeout 30 --max-time 420 \
+                "$url" -o "/tmp/parts/$name.tmp"; then
+              mv "/tmp/parts/$name.tmp" "/tmp/parts/$name"
+              echo "ok $name $(stat -c%s /tmp/parts/$name)"
+            else
+              echo "FAILED $name url=$url"
+              exit 1
+            fi
+          ' _ < /tmp/parts/list.txt
 
           cat /tmp/parts/src_00.bin /tmp/parts/src_01.bin > /tmp/release/DexCar-source-0.3.0.56.zip
           cat /tmp/parts/apk_*.bin > /tmp/release/DexCar-0.3.0.56.apk
