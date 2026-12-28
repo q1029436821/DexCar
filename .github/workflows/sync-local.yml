@@ -22,41 +22,48 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/release /tmp/parts
           cat > /tmp/parts/list.txt <<'EOF'
-          src_00.bin https://temp.sh/lealt/src_00.bin
-          src_01.bin https://temp.sh/xYnon/src_01.bin
-          apk_00.bin https://temp.sh/FoFjw/apk_00.bin
-          apk_01.bin https://temp.sh/RqCVi/apk_01.bin
-          apk_02.bin https://temp.sh/qxDjO/apk_02.bin
-          apk_03.bin https://temp.sh/DtbLz/apk_03.bin
-          apk_04.bin https://temp.sh/Onvxw/apk_04.bin
-          apk_05.bin https://temp.sh/mAGnh/apk_05.bin
-          apk_06.bin https://temp.sh/CMAOW/apk_06.bin
-          apk_07.bin https://temp.sh/VJFMm/apk_07.bin
-          apk_08.bin https://temp.sh/kcrek/apk_08.bin
-          apk_09.bin https://temp.sh/QFnaz/apk_09.bin
-          apk_10.bin https://temp.sh/WyoAZ/apk_10.bin
-          apk_11.bin https://temp.sh/scFNk/apk_11.bin
-          apk_12.bin https://temp.sh/OwIfh/apk_12.bin
-          apk_13.bin https://temp.sh/XLsgm/apk_13.bin
-          apk_14.bin https://temp.sh/EqtYf/apk_14.bin
-          apk_15.bin https://temp.sh/shONw/apk_15.bin
+          src_00.bin 3264506 https://temp.sh/lealt/src_00.bin
+          src_01.bin 3264505 https://temp.sh/xYnon/src_01.bin
+          apk_00.bin 3814668 https://temp.sh/FoFjw/apk_00.bin
+          apk_01.bin 3814668 https://temp.sh/RqCVi/apk_01.bin
+          apk_02.bin 3814668 https://temp.sh/qxDjO/apk_02.bin
+          apk_03.bin 3814668 https://temp.sh/DtbLz/apk_03.bin
+          apk_04.bin 3814668 https://temp.sh/Onvxw/apk_04.bin
+          apk_05.bin 3814668 https://temp.sh/mAGnh/apk_05.bin
+          apk_06.bin 3814668 https://temp.sh/CMAOW/apk_06.bin
+          apk_07.bin 3814668 https://temp.sh/VJFMm/apk_07.bin
+          apk_08.bin 3814668 https://temp.sh/kcrek/apk_08.bin
+          apk_09.bin 3814668 https://temp.sh/QFnaz/apk_09.bin
+          apk_10.bin 3814668 https://temp.sh/WyoAZ/apk_10.bin
+          apk_11.bin 3814668 https://temp.sh/scFNk/apk_11.bin
+          apk_12.bin 3814668 https://temp.sh/OwIfh/apk_12.bin
+          apk_13.bin 3814668 https://temp.sh/XLsgm/apk_13.bin
+          apk_14.bin 3814668 https://temp.sh/EqtYf/apk_14.bin
+          apk_15.bin 3814667 https://temp.sh/shONw/apk_15.bin
           EOF
           set +e
-          xargs -P 3 -n 2 bash -c '
-            name="$1"; url="$2"
-            echo "start $name $url"
-            code=$(curl -sS --location --request POST \
-                --retry 10 --retry-all-errors --retry-delay 8 \
-                --connect-timeout 30 --max-time 420 \
-                -D "/tmp/parts/$name.hdr" -o "/tmp/parts/$name.tmp" \
-                -w "%{http_code}" "$url" 2> "/tmp/parts/$name.err")
-            rc=$?
-            if [ "$rc" = "0" ] && [ "$code" = "200" ] && [ -s "/tmp/parts/$name.tmp" ]; then
-              mv "/tmp/parts/$name.tmp" "/tmp/parts/$name"
-              echo "ok $name $(stat -c%s /tmp/parts/$name)"
-            else
-              echo "FAILED $name rc=$rc code=$code"
-              echo "rc=$rc code=$code" > "/tmp/parts/$name.fail"
+          xargs -P 2 -n 3 bash -c '
+            name="$1"; expected="$2"; url="$3"
+            ok=0
+            for attempt in $(seq 1 15); do
+              rm -f "/tmp/parts/$name.tmp"
+              code=$(curl -sS --location --request POST \
+                  --connect-timeout 30 --max-time 300 \
+                  -o "/tmp/parts/$name.tmp" -w "%{http_code}" "$url" 2> "/tmp/parts/$name.err")
+              rc=$?
+              size=$(stat -c%s "/tmp/parts/$name.tmp" 2>/dev/null || echo 0)
+              if [ "$rc" = "0" ] && [ "$code" = "200" ] && [ "$size" = "$expected" ]; then
+                mv "/tmp/parts/$name.tmp" "/tmp/parts/$name"
+                echo "ok $name size=$size attempt=$attempt"
+                ok=1
+                break
+              fi
+              echo "retry $name attempt=$attempt rc=$rc code=$code size=$size"
+              sleep $((2 + attempt))
+            done
+            if [ "$ok" != "1" ]; then
+              echo "FAILED $name rc=$rc code=$code size=$size expected=$expected" > "/tmp/parts/$name.fail"
+              cat "/tmp/parts/$name.fail"
               exit 1
             fi
           ' _ < /tmp/parts/list.txt
@@ -65,26 +72,16 @@ jobs:
           if [ "$rc" != "0" ]; then
             {
               echo "xargs_rc=$rc"
-              ls -la /tmp/parts || true
               for f in /tmp/parts/*.fail; do
                 [ -e "$f" ] || continue
                 name=$(basename "$f" .fail)
-                echo "---- $name ----"
                 cat "$f" || true
-                echo
-                echo "stderr:"
-                head -c 1200 "/tmp/parts/$name.err" 2>/dev/null || true
-                echo
-                echo "body:"
-                head -c 500 "/tmp/parts/$name.tmp" 2>/dev/null || true
-                echo
-                echo "headers:"
-                head -25 "/tmp/parts/$name.hdr" 2>/dev/null || true
-                echo
+                echo "err: $(head -c 300 /tmp/parts/$name.err 2>/dev/null | tr '\n' ' ')"
+                echo "body: $(head -c 200 /tmp/parts/$name.tmp 2>/dev/null | tr '\n' ' ')"
               done
             } > /tmp/parts/diag.txt 2>&1 || true
-            b64=$(base64 -w0 /tmp/parts/diag.txt 2>/dev/null || true)
-            echo "::error title=Download diagnostics::$b64"
+            head -c 2500 /tmp/parts/diag.txt | base64 -w0 > /tmp/parts/diag.b64 || true
+            echo "::error title=Download diagnostics::$(cat /tmp/parts/diag.b64)"
             exit 1
           fi
 
