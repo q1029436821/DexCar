@@ -22,30 +22,30 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/release /tmp/parts
           cat > /tmp/parts/list.txt <<'EOF'
-          src_00.bin 3264506 https://temp.sh/lealt/src_00.bin
-          src_01.bin 3264505 https://temp.sh/xYnon/src_01.bin
-          apk_00.bin 3814668 https://temp.sh/FoFjw/apk_00.bin
-          apk_01.bin 3814668 https://temp.sh/RqCVi/apk_01.bin
-          apk_02.bin 3814668 https://temp.sh/qxDjO/apk_02.bin
-          apk_03.bin 3814668 https://temp.sh/DtbLz/apk_03.bin
-          apk_04.bin 3814668 https://temp.sh/Onvxw/apk_04.bin
-          apk_05.bin 3814668 https://temp.sh/mAGnh/apk_05.bin
-          apk_06.bin 3814668 https://temp.sh/CMAOW/apk_06.bin
-          apk_07.bin 3814668 https://temp.sh/VJFMm/apk_07.bin
-          apk_08.bin 3814668 https://temp.sh/kcrek/apk_08.bin
-          apk_09.bin 3814668 https://temp.sh/QFnaz/apk_09.bin
-          apk_10.bin 3814668 https://temp.sh/WyoAZ/apk_10.bin
-          apk_11.bin 3814668 https://temp.sh/scFNk/apk_11.bin
-          apk_12.bin 3814668 https://temp.sh/OwIfh/apk_12.bin
-          apk_13.bin 3814668 https://temp.sh/XLsgm/apk_13.bin
-          apk_14.bin 3814668 https://temp.sh/EqtYf/apk_14.bin
-          apk_15.bin 3814667 https://temp.sh/shONw/apk_15.bin
+          src_00.bin 3264506 https://temp.sh/SpwIv/src_00.bin
+          src_01.bin 3264505 https://temp.sh/lnQDw/src_01.bin
+          apk_00.bin 3814668 https://temp.sh/URrJq/apk_00.bin
+          apk_01.bin 3814668 https://temp.sh/itdSC/apk_01.bin
+          apk_02.bin 3814668 https://temp.sh/PidYn/apk_02.bin
+          apk_03.bin 3814668 https://temp.sh/ejEfJ/apk_03.bin
+          apk_04.bin 3814668 https://temp.sh/VOecz/apk_04.bin
+          apk_05.bin 3814668 https://temp.sh/TXEYC/apk_05.bin
+          apk_06.bin 3814668 https://temp.sh/IlPyh/apk_06.bin
+          apk_07.bin 3814668 https://temp.sh/PVDEK/apk_07.bin
+          apk_08.bin 3814668 https://temp.sh/SoNrO/apk_08.bin
+          apk_09.bin 3814668 https://temp.sh/doqtQ/apk_09.bin
+          apk_10.bin 3814668 https://temp.sh/ldhEM/apk_10.bin
+          apk_11.bin 3814668 https://temp.sh/yvEQK/apk_11.bin
+          apk_12.bin 3814668 https://temp.sh/djaST/apk_12.bin
+          apk_13.bin 3814668 https://temp.sh/LhNiC/apk_13.bin
+          apk_14.bin 3814668 https://temp.sh/hkRGf/apk_14.bin
+          apk_15.bin 3814667 https://temp.sh/XZkVx/apk_15.bin
           EOF
           set +e
           xargs -P 2 -n 3 bash -c '
             name="$1"; expected="$2"; url="$3"
             ok=0
-            for attempt in $(seq 1 15); do
+            for attempt in $(seq 1 4); do
               rm -f "/tmp/parts/$name.tmp"
               code=$(curl -sS --location --request POST \
                   --connect-timeout 30 --max-time 300 \
