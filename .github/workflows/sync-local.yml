@@ -1,0 +1,27 @@
+name: One-time local source sync
+
+on:
+  push:
+    paths:
+      - .github/workflows/sync-local.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply bundled 0.3.0.54 source
+        run: |
+          curl -fsSL 'https://aka.doubaocdn.com/s/jUZtuCucEO' -o /tmp/dexcar.zip
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/dexcar.zip').extractall('.')"
+          git config user.name 'q1029436821'
+          git config user.email 'q1029436821@gmail.com'
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'feat: 0.3.0.54 window chrome, lock-screen app drawer and call overlay'
+          git push origin main
