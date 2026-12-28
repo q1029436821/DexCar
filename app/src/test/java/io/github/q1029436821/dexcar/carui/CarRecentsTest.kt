@@ -127,9 +127,9 @@ class CarRecentsTest {
         assertNull(DexWindowControl.parseResolveActivityComponent("com.other/.MainActivity", "com.baidu.BaiduMap"))
     }
 
-    @Test fun resolvedSwitchFallbackLaunchesFullscreenReorder() {
+    @Test fun resolvedSwitchFallbackLaunchesInFreeform() {
         assertEquals(
-            "am start --display 9 --user 0 --windowingMode 1 -n 'com.baidu.BaiduMap/.MapsActivity' -f 0x00020000",
+            "am start --display 9 --user 0 --windowingMode 5 -n 'com.baidu.BaiduMap/.MapsActivity' -f 0x00020000",
             DexWindowControl.reorderStartCommand(9, "com.baidu.BaiduMap/.MapsActivity"),
         )
     }

@@ -346,6 +346,9 @@ object CarUiCaster {
         var trueScreenOffApplied: Boolean? = null
         var physicalPanelPrevUnlocked: Boolean? = null
         var physicalPanelPrevInteractive: Boolean? = null
+        val minStreamBitrate = if (plan.width.toLong() * plan.height <= 1280L * 720L) {
+            DexStreamPolicy.BITRATE_720P_MIN
+        } else 5_000_000
         val abrPolicy = VideoBitrateAdaptationPolicy(
             // 720P 固定 3~6.5Mbps：低于 3Mbps 文字/导航细节明显发糊，高于 6.5Mbps 容易挤占 Wi-Fi 上行。
             // 冷启动前几秒 DeX 桌面仍在加载，帧数少且 ACK 统计滞后，连续 3 个低窗口才降档，
@@ -355,11 +358,11 @@ object CarUiCaster {
             recoveryStableMs = 7_500L,
             recoveryStepFactor = 1.35,
             recoveryHeadroom = 0.70,
-            minBitrate = if (plan.width.toLong() * plan.height <= 1280L * 720L) {
-                DexStreamPolicy.BITRATE_720P_MIN
-            } else 5_000_000,
+            minBitrate = minStreamBitrate,
         )
         var abrCaster: SpikeCaster? = null
+        // 编码器在换场景/恢复主屏的 I 帧瞬间会超出目标码率；测到超限后先降档并静默 ABR 一段时间。
+        var bitrateGuardUntil = 0L
         var keyguardHintCycle = -1L
         var previousUnlocked: Boolean? = null
         var lastLockState: String? = null
@@ -549,6 +552,7 @@ object CarUiCaster {
                         "interactive=$interactive keyguard=$keyguardShowing " +
                         "locked=${keyguard?.isDeviceLocked} settledUnlocked=$settledUnlocked " +
                         "desktopVisible=$desktopVisible nativeNavBarVisible=$nativeNavBarVisible")
+                    if (!lockTaskbarWant) DexLockAppDrawer.closeForDisplay(id, "lock_bar_hidden")
                     DexLockTaskbar.requestRefresh()
                 }
                 DexLockTaskbar.sync(
@@ -886,13 +890,46 @@ object CarUiCaster {
                         val screenHidden = screenReleased || screenNeverGranted
                         if (screenHidden != resourceHiddenApplied) {
                             resourceHiddenApplied = screenHidden
+                            // 不能只把编码器 target 降到 5fps：30Hz 主动出帧泵仍会灌满画面，日志实测
+                            // cap not enforced actual=30fps。这里直接停掉出帧泵/合成器输出并挂起编码器；
+                            // 主屏交回后再恢复并请求 IDR，确保收回期间真正做到 0fps。
+                            val compositionPaused = screenHidden && dexWallpaper != null
+                            if (screenHidden) {
+                                DexFramePump.setPaused(true)
+                                dexWallpaper?.setOutputPaused(true)
+                                if (compositionPaused) {
+                                    c.setSuspended(true)
+                                    c.setPushing(false)
+                                }
+                            } else {
+                                if (dexWallpaper != null) {
+                                    c.setSuspended(false)
+                                    c.setPushing(true)
+                                }
+                                dexWallpaper?.setOutputPaused(false)
+                                DexFramePump.setPaused(false)
+                                if (dexWallpaper != null) {
+                                    // 主屏刚交回时会立刻请求 IDR；先用 4.5Mbps 顶住 6 秒，避免恢复第一秒冲到 9Mbps。
+                                    val resumeCap = 4_500_000
+                                    if (streamBitrate > resumeCap) {
+                                        val previous = streamBitrate
+                                        if (c.updateBitrate(resumeCap)) {
+                                            streamBitrate = resumeCap
+                                            bitrateGuardUntil = now + 6_000L
+                                            log("CARUI-BITCAP: resume-guard bitrate=${previous / 1000}->${resumeCap / 1000}kbps holdMs=6000")
+                                        }
+                                    }
+                                    c.requestSyncFrame()
+                                }
+                            }
                             log("CARUI-RESOURCE: screenOwned=${screenOwned != false} screenHidden=$screenHidden " +
-                                "encoderCap=${if (screenHidden) CarPlayVideoPolicy.SCREEN_RELEASED_FPS else plan.fps}")
+                                "output=${if (compositionPaused) "paused" else if (screenHidden) "encoder" else "active"}")
                         }
-                        // 不再做温控降档：车机声明了多少帧率就输出多少，只保留车机主屏资源释放与用户手动低功耗。
+                        // 屏幕隐藏时已经停帧/暂停编码器；其余时间保持车机声明的帧率上限，
+                        // 不再把编码器降到 5fps（HAL 本来也压不住 30Hz 出帧泵）。
                         val baseCap = minOf(plan.fps,
                             if (fpsAppliedLowPower) LOW_POWER_STREAM_FPS else plan.fps).coerceIn(1, 120)
-                        val activeCap = CarPlayVideoPolicy.encoderFpsCap(baseCap, screenOwned)
+                        val activeCap = baseCap
                         val previousCap = policy.maxFps
                         if (activeCap != previousCap) {
                             policy.updateMaxFps(SystemClock.uptimeMillis(), activeCap)
@@ -962,7 +999,7 @@ object CarUiCaster {
                             abrCaster = c
                             abrPolicy.resetForNewEncoder()
                         }
-                        if (!abrPolicy.unsupported && streamBitrate > 0) {
+                        if (!abrPolicy.unsupported && streamBitrate > 0 && now >= bitrateGuardUntil) {
                             val snapshotAge = now - snapshotAt.get()
                             val target = if (snapshotAge <= 3_000L && pipeline.active &&
                                 pipeline.screenOwned == true && pipeline.videoChannelReady &&
@@ -998,6 +1035,29 @@ object CarUiCaster {
                                     abrPolicy.markUnsupported()
                                     log("CARUI-ABR: runtime bitrate update rejected target=${target / 1000}kbps; " +
                                         "keep ${previous / 1000}kbps")
+                                }
+                            }
+                        }
+                        // 实测 1 秒窗口超过上限时，按超出比例把编码目标压回去并短暂冻结 ABR；
+                        // 主要覆盖换场景/换 App 时编码器自动插入大 I 帧造成的突发。
+                        if (pipeline.active && pipeline.screenOwned == true && pipeline.videoChannelReady &&
+                            pipeline.videoStream == "READY" && now >= bitrateGuardUntil &&
+                            streamInitialBitrate > 0 && c.lastMeasuredKbps > 0.0) {
+                            val ceilingKbps = streamInitialBitrate / 1000.0
+                            val target = DexStreamPolicy.peakGuardTarget(
+                                currentBitrate = streamBitrate,
+                                measuredKbps = c.lastMeasuredKbps,
+                                ceilingKbps = ceilingKbps,
+                                minBitrate = minStreamBitrate,
+                            )
+                            if (target != null) {
+                                val previous = streamBitrate
+                                val ok = c.updateBitrate(target)
+                                if (ok) {
+                                    streamBitrate = target
+                                    bitrateGuardUntil = now + 6_000L
+                                    log("CARUI-BITCAP: measured=${c.lastMeasuredKbps.toInt()}kbps>" +
+                                        "${ceilingKbps.toInt()}kbps bitrate=${previous / 1000}->${target / 1000}kbps holdMs=6000")
                                 }
                             }
                         }
@@ -1117,6 +1177,7 @@ object CarUiCaster {
         var lastWallpaperSig: String? = null
         var lastWallpaperCheckAt = 0L
         var lastWallpaperDesktop: Boolean? = null
+        var lastWallpaperFreeform: DexDisplayState.WindowBounds? = null
         while (running && displayId == id) {
             val now = android.os.SystemClock.uptimeMillis()
             val touchStamp = lastDexTouchAt
@@ -1132,8 +1193,10 @@ object CarUiCaster {
             }
             val recentlyTouched = now - lastDexTouchAt < 4_000L
             // 空闲时不再 1.5s 跑一次过滤 dumpsys（实测单次 300~700ms）：导航/听歌时 4s 一次足够
-            // 发现应用切换/桌面状态，触摸后仍保持 350ms 快速跟随，显著降低常驻 CPU 与发热。
-            nextTaskCheck = now + if (recentlyTouched) 350L else 4_000L
+            // 发现应用切换/桌面状态，触摸后仍保持 350ms 快速跟随。
+            // 12s 空闲间隔进一步减少停在导航/视频页时的 Shizuku shell 唤醒；任何车机触摸都会
+            // 立即把 nextTaskCheck 清零，不会拖慢交互反馈。
+            nextTaskCheck = now + if (recentlyTouched) 350L else 12_000L
             val fastTask = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
             // 过滤后的 activity dump 已带顶层 Activity；仅在命令失败时回退完整 dump 一次。
             val fallbackTask: DexWindowControl.DeckTask? = if (fastTask == null) {
@@ -1189,14 +1252,55 @@ object CarUiCaster {
                 )
             }
             // 桌面/应用切换时立即按新的 key 重绘壁纸合成层；静止画面不会再来帧回调。
+            // 自由窗口拖动/最大化时只把窗口矩形之外的黑底抠透明，窗口内部保持不透明。
+            val rawFreeform = when {
+                desktop || isLauncher -> null
+                fastTask == null -> DexDisplayState.freeformBounds
+                currentTask == null -> null
+                currentTask.mode == "freeform" &&
+                    currentTask.right > currentTask.left && currentTask.bottom > currentTask.top ->
+                    DexDisplayState.WindowBounds(
+                        currentTask.left, currentTask.top, currentTask.right, currentTask.bottom,
+                    )
+                else -> null
+            }
+            // 自由窗口自绘标题栏：先在顶部让出 40px 左右作为拖动条/全屏按钮，再把它画进合成器。
+            // 通知面板/多任务中心盖在最上层时隐藏标题栏，避免画到系统面板上面。
+            var freeform = rawFreeform
+            val chromeAllowed = rawFreeform != null && !notificationShade && !taskSwitcher && !recents
+            if (chromeAllowed && fastTask != null && currentTask != null) {
+                if (geo == null) {
+                    geo = runCatching {
+                        DexWindowControl.geometry(context, id, dexTaskbarHeight)
+                    }.getOrNull()
+                }
+                val g = geo
+                if (g != null) {
+                    freeform = runCatching {
+                        DexWindowChrome.syncTask(context, currentTask, g.first, g.second, g.third)
+                    }.getOrNull() ?: rawFreeform
+                }
+            } else {
+                DexWindowChrome.hide(
+                    when {
+                        desktop || isLauncher -> "desktop"
+                        notificationShade -> "notification_shade"
+                        taskSwitcher || recents -> "recents"
+                        rawFreeform == null -> "not_freeform"
+                        else -> "chrome_unavailable"
+                    },
+                )
+            }
+            DexDisplayState.setFreeformBounds(freeform)
             val wallpaperComp = dexWallpaper
             if (wallpaperComp != null) {
-                if (lastWallpaperDesktop != desktop) {
+                if (lastWallpaperDesktop != desktop || lastWallpaperFreeform != freeform) {
                     lastWallpaperDesktop = desktop
+                    lastWallpaperFreeform = freeform
                     wallpaperComp.requestRender()
                 }
-                // 壁纸被用户在系统 DeX 桌面里改掉后，5 秒内同步一次（签名不变不重新解码）。
-                if (now - lastWallpaperCheckAt >= 5_000L) {
+                // 壁纸被用户在系统 DeX 桌面里改掉后，20 秒内同步一次（签名不变不重新解码）。
+                if (now - lastWallpaperCheckAt >= 20_000L) {
                     lastWallpaperCheckAt = now
                     val sig = runCatching { DexWallpaperCompositor.wallpaperSignature(context) }.getOrNull()
                     if (sig != null && sig != lastWallpaperSig) {
@@ -1247,6 +1351,8 @@ object CarUiCaster {
                             autoMapDone = true
                             autoMapLaunchedAt = now
                             autoMapNextAttemptAt = now + 4_000L
+                            // 刚拉起地图不用等 12s 空闲轮询，下一拍就套上自由窗口和标题栏。
+                            nextTaskCheck = 0L
                         } else if (launched.notInstalled) {
                             autoMapDone = true
                         } else {
@@ -1286,22 +1392,23 @@ object CarUiCaster {
                         DexCarRepo.log("DEX: ${result ?: "relaunch failed pkg=$pkg"}")
                         fitAttempts.remove(currentTask.taskId)
                     } else {
-                        // 全屏任务由 fitTask 直接跳过（系统任务栏 inset 让位）；freeform 新开窗保持
-                        // DeX 初始 bounds，不再启动后二次 `am task resize` 拉满；只有用户主动最大化
-                        // 的窗口才收敛一次到任务栏上方。自己拉起的路径统一 --windowingMode 1 全屏直开。
+                        // 全屏任务由 fitTask 直接跳过（系统任务栏 inset 让位）；freeform 任务已交给
+                        // DexWindowChrome 自绘标题栏/最大化/拖动，这里不再重复 resize 抢边界。
                         val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
-                        val previous = fitAttempts[currentTask.taskId]
-                        val sameBounds = previous != null && previous.first == signature
-                        val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
-                        val exhausted = sameBounds && previous!!.third >= 3
-                        if (!coolingDown && !exhausted) {
-                            val tries = if (sameBounds) previous!!.third + 1 else 1
-                            fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
-                            runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third) }
-                                .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
-                        }
-                        if (fitAttempts.size > 16) {
-                            fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                        if (!DexWindowChrome.isDecorated(currentTask.taskId)) {
+                            val previous = fitAttempts[currentTask.taskId]
+                            val sameBounds = previous != null && previous.first == signature
+                            val coolingDown = sameBounds && nowTs - previous!!.second < 1_200L
+                            val exhausted = sameBounds && previous!!.third >= 3
+                            if (!coolingDown && !exhausted) {
+                                val tries = if (sameBounds) previous!!.third + 1 else 1
+                                fitAttempts[currentTask.taskId] = Triple(signature, nowTs, tries)
+                                runCatching { DexWindowControl.fitTask(currentTask, g.first, g.second, g.third) }
+                                    .getOrNull()?.let { DexCarRepo.log("DEX: $it") }
+                            }
+                            if (fitAttempts.size > 16) {
+                                fitAttempts.keys.retainAll(setOf(currentTask.taskId))
+                            }
                         }
                     }
                 }
@@ -1506,6 +1613,7 @@ object CarUiCaster {
             // 这里绝不能再次 restoreStale，否则会把刚记录/写入的本次会话 Global 开关当成残留立刻还原。
             DexScreen.enter()
             val prepared = DexDisplay.prepare(id)
+            dexWallpaper?.let { comp -> DexCallOverlay.start(context, comp, width, height) }
             dexTaskbarHeight = runCatching { DexWindowControl.taskbarHeight(context, id) }.getOrDefault(0)
             DexCarRepo.log(
                 "DEX: display=$id ${width}x$height dpi=$DPI refresh=${refreshHz}Hz bitrate=$chosenBitrate " +
@@ -2189,6 +2297,20 @@ object CarUiCaster {
                     val lockBarActive = DexLockTaskbar.isActiveFor(target)
                     if (lockBarActive) {
                         DexLockTaskbar.flashTap(target, x)
+                        if (nav == null && DexLockTaskbar.isAppsButtonAt(target, x, width)) {
+                            val ctx = appCtx
+                            if (ctx == null) {
+                                DexCarRepo.log("DEX: app_drawer button ignored display=$target no_context")
+                                return@launch
+                            }
+                            DexLockAppDrawer.toggle(ctx, target, width, height, taskbarPx())
+                            return@launch
+                        }
+                        if (DexLockAppDrawer.isOpenFor(target)) {
+                            DexLockAppDrawer.closeForDisplay(target, if (nav == null) "taskbar_icon" else "taskbar_nav_${nav.name.lowercase()}")
+                            // 锁屏应用抽屉打开时按 BACK 只收抽屉，不再把返回透给后面的应用。
+                            if (nav == DexTaskbarNav.BACK) return@launch
+                        }
                         if (nav == null) {
                             val item = DexLockTaskbar.itemAt(target, x, width)
                             if (item == null) return@launch
@@ -2653,6 +2775,7 @@ object CarUiCaster {
         }
 
         private var lastTouchDropLogAt = 0L
+        private var appDrawerGesture = false
 
         private fun handleDexFrame(
             frame: CarTouchFrame,
@@ -2684,9 +2807,31 @@ object CarUiCaster {
                 dexDisplay = target
                 lastDexTouchAt = SystemClock.uptimeMillis()
             }
+            val inBarY = inTaskbar(frame.y)
+            // 来电浮窗画在合成器最上层，点击必须先由它消费，不能再落到后面的应用/标题栏。
+            if (DexCallOverlay.onTouch(frame) { current() }) return
+            // 锁屏应用抽屉打开时：内容区触摸全部由抽屉消费；底部任务栏仍走原任务栏点击分发。
+            if (DexLockAppDrawer.isOpenFor(target)) {
+                if (frame.masked == MotionEvent.ACTION_DOWN) {
+                    if (!inBarY) {
+                        appDrawerGesture = true
+                        DexLockAppDrawer.onFrame(frame)
+                        return
+                    }
+                    appDrawerGesture = false
+                    DexLockAppDrawer.cancelGesture()
+                } else if (appDrawerGesture) {
+                    DexLockAppDrawer.onFrame(frame)
+                    if (frame.masked == MotionEvent.ACTION_UP || frame.masked == MotionEvent.ACTION_CANCEL) {
+                        appDrawerGesture = false
+                    }
+                    return
+                }
+            }
+            // 自由窗口自绘标题栏：拖动/全屏按钮手势全部由它消费，不再透给应用。
+            if (DexWindowChrome.onTouch(frame)) return
             val lockBarActive = DexLockTaskbar.isActiveFor(target)
             val navAt = dexTaskbarNavAt(frame.x)
-            val inBarY = inTaskbar(frame.y)
             val shadeVisible = DexDisplayState.notificationShadeVisible
             // 通知/媒体面板打开时，底栏右侧是面板内容（媒体控件等），必须原样下发原生触摸；
             // 之前这里仍把它当 DeX 桌面转成 mouseClick，媒体暂停键被鼠标注入误触成下一首。
@@ -2905,7 +3050,11 @@ object CarUiCaster {
         preserveDesktop: Boolean = false,
     ) {
         if (!keepAudio) release("audio") { CarAudioCapture.stop(resetRecovery = !preserveAudioRecovery) }
+        // 会话在“主屏被收回、出帧已暂停”的状态结束时，下一次连接必须从正常出帧开始。
+        DexFramePump.setPaused(false)
         CarRecentsPanel.closeCurrent("session_stop")
+        DexLockAppDrawer.closeAll("session_stop")
+        DexWindowChrome.reset("session_stop")
         DexLockTaskbar.hide()
         if (!preserveDesktop) restorePhysicalPanel("stop")
         if (!running && displayId < 0 && caster == null && !dexActive) return
@@ -2928,6 +3077,7 @@ object CarUiCaster {
         privateHome = null
         if (shellHomeDisplayId > 0) release("display") { SpikeShell.releaseDisplay(shellHomeDisplayId) }
         shellHomeDisplayId = -1
+        DexCallOverlay.stop()
         val wallpaperComp = dexWallpaper
         dexWallpaper = null
         if (wallpaperComp != null) release("wallpaper") { wallpaperComp.release() }

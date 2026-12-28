@@ -302,7 +302,10 @@ class SpikeCaster(
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             // Surface 输入模式限制送入编码器的帧率，超限帧在编码前丢弃。
             setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // 1 秒一个 IDR 会让每次换场景那 1 秒里多背一张大 I 帧，码率窗口容易顶穿 6.5Mbps；
+            // 2 秒→4 秒进一步减少周期性 IDR（编码器/无线发送瞬时功耗和码率尖峰更少）。
+            // 车机切源/断线恢复/隐藏屏恢复都会主动 requestSyncFrame，首帧和恢复速度不受影响。
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 4)
         }
         val format = surfaceFormat().apply {
             // The independent instrument sender paces output and may need to replace an

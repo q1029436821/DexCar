@@ -39,6 +39,8 @@ internal object DexLockTaskbarVisuals {
         0xFFF59E0B.toInt(), 0xFFEF4444.toInt(), 0xFF22C55E.toInt(), 0xFF6366F1.toInt(),
     )
 
+    fun peek(packageName: String): DexLockTaskbarVisual? = cache[packageName]
+
     fun get(context: Context, packageName: String, fallbackLabel: String? = null): DexLockTaskbarVisual {
         cache[packageName]?.let { cached ->
             if (fallbackLabel.isNullOrBlank() || cached.label == fallbackLabel) return cached
@@ -176,13 +178,14 @@ internal class DexLockTaskbarBarView(
         entries: List<DexLockTaskbarBarEntry>,
         active: String?,
         pressedAt: Int = -1,
+        drawerOpen: Boolean = false,
     ) {
         items = entries
         activePackage = active
-        drawBar(canvas, width.toFloat(), height.toFloat(), pressedAt)
+        drawBar(canvas, width.toFloat(), height.toFloat(), pressedAt, drawerOpen)
     }
 
-    private fun drawBar(canvas: Canvas, w: Float, h: Float, pressedAt: Int) {
+    private fun drawBar(canvas: Canvas, w: Float, h: Float, pressedAt: Int, drawerOpen: Boolean = false) {
         if (w <= 0f || h <= 0f) return
         ensureBackground(h)
         canvas.drawRect(0f, 0f, w, h, bgPaint)
@@ -198,6 +201,10 @@ internal class DexLockTaskbarBarView(
                 }
                 val half = 22f * unit
                 drawPill(canvas, cx - half, h / 2f - half, cx + half, h / 2f + half, 12f * unit, 0x38FFFFFF)
+            } else if (DexLockTaskbarLayout.isAppsButtonAt(pressedAt, w.toInt(), barHeight)) {
+                val cx = DexLockTaskbarLayout.appsButtonCenterX(w.toInt(), barHeight).toFloat()
+                val half = 22f * unit
+                drawPill(canvas, cx - half, h / 2f - half, cx + half, h / 2f + half, 12f * unit, 0x48FFFFFF)
             } else {
                 val index = DexLockTaskbarLayout.itemIndexAt(pressedAt, w.toInt(), barHeight, items.size)
                 if (index != null) {
@@ -212,6 +219,7 @@ internal class DexLockTaskbarBarView(
 
         drawNavIcons(canvas, h)
         drawAppIcons(canvas, w, h)
+        drawAppsButton(canvas, w, h, drawerOpen)
     }
 
     private fun ensureBackground(h: Float) {
@@ -288,6 +296,28 @@ internal class DexLockTaskbarBarView(
         navPath.lineTo(cx - tip, cy)
         navPath.lineTo(cx + tip, cy + half)
         canvas.drawPath(navPath, navPaint)
+    }
+
+    private fun drawAppsButton(canvas: Canvas, w: Float, h: Float, drawerOpen: Boolean) {
+        val cx = DexLockTaskbarLayout.appsButtonCenterX(w.toInt(), barHeight)
+        if (cx <= 0) return
+        val cy = h / 2f
+        if (drawerOpen) {
+            val half = 22f * unit
+            drawPill(canvas, cx - half, cy - half, cx + half, cy + half, 12f * unit, 0x2EFFFFFF)
+        }
+        // 3×3 网格：和系统 DeX 任务栏的“所有应用”入口语义一致，锁屏补位栏里也能一眼认出。
+        val dot = 3.2f * unit
+        val step = 7.4f * unit
+        pressPaint.color = if (drawerOpen) 0xFFFFFFFF.toInt() else 0xE6FFFFFF.toInt()
+        for (row in -1..1) {
+            for (col in -1..1) {
+                val x = cx + col * step
+                val y = cy + row * step
+                tempRect.set(x - dot, y - dot, x + dot, y + dot)
+                canvas.drawRoundRect(tempRect, dot * 0.55f, dot * 0.55f, pressPaint)
+            }
+        }
     }
 
     private fun drawAppIcons(canvas: Canvas, w: Float, h: Float) {

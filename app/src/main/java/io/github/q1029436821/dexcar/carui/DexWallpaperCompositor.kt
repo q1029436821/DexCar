@@ -54,9 +54,28 @@ class DexWallpaperCompositor private constructor(
     private var dexTexture = 0
     private var wallpaperTexture = 0
     @Volatile private var wallpaperReady = false
+    @Volatile private var outputPaused = false
     private var lockBarTexture = 0
     @Volatile private var lockBarReady = false
     @Volatile private var lockBarHeightPx = 0
+    /** 锁屏应用抽屉等整块叠加层：从输出画面顶部向下铺，高度 = 屏幕高 - 任务栏高。 */
+    private var overlayTexture = 0
+    @Volatile private var overlayReady = false
+    @Volatile private var overlayHeightPx = 0
+    /** 自由窗口自绘标题栏：贴在窗口顶部的一条窄位图，可只改位置不重传纹理。 */
+    private var chromeTexture = 0
+    private var chromeReady = false
+    private var chromeLeft = 0
+    private var chromeTop = 0
+    private var chromeWidthPx = 0
+    private var chromeHeightPx = 0
+    /** 来电浮窗位图：位置由 MapCallPopup 布局决定，随 DeX 帧一起合成。 */
+    private var callTexture = 0
+    @Volatile private var callReady = false
+    private var callLeft = 0
+    private var callTop = 0
+    private var callWidthPx = 0
+    private var callHeightPx = 0
 
     /** 合成器输出画布尺寸（与虚拟屏/编码器一致）。 */
     val viewportWidth: Int get() = width
@@ -125,7 +144,113 @@ class DexWallpaperCompositor private constructor(
             GLES20.glGenTextures(1, textures, 0)
             lockBarTexture = textures[0]
         }
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lockBarTexture)
+        uploadArgbTexture(bitmap, lockBarTexture)
+    }
+
+    /**
+     * 锁屏应用抽屉叠加层：整张位图顶部对齐贴进输出画面，具体绘制区域由位图自己决定；
+     * null 表示收起。与锁屏任务栏一样走合成器，不创建 Window、不抢焦点。
+     */
+    fun setOverlayBitmap(bitmap: Bitmap?, heightPx: Int) {
+        handler.post {
+            if (eglSurface == null) {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                return@post
+            }
+            if (bitmap == null || heightPx <= 0) {
+                overlayReady = false
+                overlayHeightPx = 0
+            } else {
+                if (overlayTexture == 0) {
+                    val textures = IntArray(1)
+                    GLES20.glGenTextures(1, textures, 0)
+                    overlayTexture = textures[0]
+                }
+                uploadArgbTexture(bitmap, overlayTexture)
+                overlayHeightPx = heightPx
+                overlayReady = true
+            }
+            render()
+        }
+    }
+
+    /**
+     * 来电浮窗位图：按像素矩形贴在合成输出最上层，null 表示收起。
+     * 与锁屏任务栏/自绘标题栏共用一条 GL 合成链，不额外创建 Window。
+     */
+    fun setCallBitmap(bitmap: Bitmap?, left: Int, top: Int) {
+        val w = bitmap?.width ?: 0
+        val h = bitmap?.height ?: 0
+        handler.post {
+            if (eglSurface == null) {
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                return@post
+            }
+            if (bitmap == null || w <= 0 || h <= 0) {
+                callReady = false
+                callWidthPx = 0
+                callHeightPx = 0
+            } else {
+                if (callTexture == 0) {
+                    val textures = IntArray(1)
+                    GLES20.glGenTextures(1, textures, 0)
+                    callTexture = textures[0]
+                }
+                uploadArgbTexture(bitmap, callTexture)
+                callLeft = left
+                callTop = top
+                callWidthPx = w
+                callHeightPx = h
+                callReady = true
+            }
+            render()
+        }
+    }
+
+    /** 自由窗口标题栏整条位图：上传纹理并定位到 (left, top)，null 用 [clearChrome]。 */
+    fun setChromeBitmap(bitmap: Bitmap, left: Int, top: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        handler.post {
+            if (eglSurface == null) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                return@post
+            }
+            if (chromeTexture == 0) {
+                val textures = IntArray(1)
+                GLES20.glGenTextures(1, textures, 0)
+                chromeTexture = textures[0]
+            }
+            uploadArgbTexture(bitmap, chromeTexture)
+            chromeLeft = left
+            chromeTop = top
+            chromeWidthPx = w
+            chromeHeightPx = h
+            chromeReady = true
+            render()
+        }
+    }
+
+    /** 拖动时只移动标题栏位置，不重新生成/上传位图。 */
+    fun setChromePosition(left: Int, top: Int) {
+        handler.post {
+            if (chromeLeft == left && chromeTop == top) return@post
+            chromeLeft = left
+            chromeTop = top
+            if (chromeReady) render()
+        }
+    }
+
+    fun clearChrome() {
+        handler.post {
+            if (!chromeReady) return@post
+            chromeReady = false
+            render()
+        }
+    }
+
+    private fun uploadArgbTexture(bitmap: Bitmap, texture: Int) {
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
@@ -140,9 +265,22 @@ class DexWallpaperCompositor private constructor(
         handler.post { render() }
     }
 
+    /**
+     * 车机收回主屏时暂停向编码器输出画面，但继续 updateTexImage 消费虚拟屏送来的 buffer，
+     * 避免 SurfaceTexture 队列塞满反过来卡住 DeX；恢复时立即补画一帧。
+     */
+    fun setOutputPaused(paused: Boolean) {
+        if (outputPaused == paused) return
+        outputPaused = paused
+        if (!paused) handler.post { render() }
+    }
+
     fun release() {
         if (active === this) active = null
         lockBarReady = false
+        overlayReady = false
+        chromeReady = false
+        callReady = false
         val latch = CountDownLatch(1)
         handler.post {
             runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
@@ -277,6 +415,8 @@ class DexWallpaperCompositor private constructor(
         if (eglSurface == null || surfaceTexture == null) return
         runCatching {
             surfaceTexture?.updateTexImage()
+            // 主屏被车机收回时不往编码器输入 Surface 提交新帧，避免黑屏期间仍满载编码。
+            if (outputPaused) return
             surfaceTexture?.getTransformMatrix(texMatrix)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -285,10 +425,14 @@ class DexWallpaperCompositor private constructor(
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-            val key = if (wallpaperReady && DexDisplayState.desktopVisible) 1f else 0f
+            val freeform = if (!DexDisplayState.desktopVisible) DexDisplayState.freeformBounds else null
+            val key = if (wallpaperReady && (DexDisplayState.desktopVisible || freeform != null)) 1f else 0f
             if (key > 0f) drawWallpaper()
-            drawDex(key)
+            drawDex(key, freeform)
+            if (chromeReady) drawChrome()
+            if (overlayReady) drawOverlayTop()
             if (lockBarReady) drawLockBar()
+            if (callReady) drawCall()
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         }.onFailure {
             DexCarRepo.log("DEX: 壁纸合成帧失败 ${it.javaClass.simpleName}: ${it.message}")
@@ -341,13 +485,111 @@ class DexWallpaperCompositor private constructor(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
 
-    private fun drawDex(key: Float) {
+    /** 来电浮窗：贴在输出画面顶部的圆角卡片，压在所有 DeX 帧/任务栏/抽屉/标题栏之上。 */
+    private fun drawCall() {
+        if (callWidthPx <= 0 || callHeightPx <= 0) return
+        val x0 = -1f + 2f * callLeft.toFloat() / width.toFloat()
+        val x1 = -1f + 2f * (callLeft + callWidthPx).toFloat() / width.toFloat()
+        val yTop = 1f - 2f * callTop.toFloat() / height.toFloat()
+        val yBottom = 1f - 2f * (callTop + callHeightPx).toFloat() / height.toFloat()
+        val quadData = floatArrayOf(x0, yBottom, x1, yBottom, x0, yTop, x1, yTop)
+        val quadBuf = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(quadData); position(0) }
+        GLES20.glUseProgram(wallpaperProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, callTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(wallpaperProgram, "sTexture"), 0)
+        val pos = GLES20.glGetAttribLocation(wallpaperProgram, "aPos")
+        val tex = GLES20.glGetAttribLocation(wallpaperProgram, "aTex")
+        quadBuf.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quadBuf)
+        GLES20.glEnableVertexAttribArray(pos)
+        uv.position(0)
+        GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 0, uv)
+        GLES20.glEnableVertexAttribArray(tex)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDisableVertexAttribArray(pos)
+        GLES20.glDisableVertexAttribArray(tex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    /** 自由窗口标题栏：按像素矩形贴在合成输出上，位置可随拖动实时变化。 */
+    private fun drawChrome() {
+        if (chromeWidthPx <= 0 || chromeHeightPx <= 0) return
+        val x0 = -1f + 2f * chromeLeft.toFloat() / width.toFloat()
+        val x1 = -1f + 2f * (chromeLeft + chromeWidthPx).toFloat() / width.toFloat()
+        val yTop = 1f - 2f * chromeTop.toFloat() / height.toFloat()
+        val yBottom = 1f - 2f * (chromeTop + chromeHeightPx).toFloat() / height.toFloat()
+        val quadData = floatArrayOf(x0, yBottom, x1, yBottom, x0, yTop, x1, yTop)
+        val quadBuf = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(quadData); position(0) }
+        GLES20.glUseProgram(wallpaperProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, chromeTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(wallpaperProgram, "sTexture"), 0)
+        val pos = GLES20.glGetAttribLocation(wallpaperProgram, "aPos")
+        val tex = GLES20.glGetAttribLocation(wallpaperProgram, "aTex")
+        quadBuf.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quadBuf)
+        GLES20.glEnableVertexAttribArray(pos)
+        uv.position(0)
+        GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 0, uv)
+        GLES20.glEnableVertexAttribArray(tex)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDisableVertexAttribArray(pos)
+        GLES20.glDisableVertexAttribArray(tex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    /** 整块叠加层（应用抽屉）：顶部对齐贴进输出画面，高度按 px 换算（NDC y=1 向下）。 */
+    private fun drawOverlayTop() {
+        val h = overlayHeightPx.coerceIn(1, height)
+        val yBottom = 1f - 2f * h.toFloat() / height.toFloat()
+        val quadData = floatArrayOf(-1f, yBottom, 1f, yBottom, -1f, 1f, 1f, 1f)
+        val quadBuf = ByteBuffer.allocateDirect(quadData.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(quadData); position(0) }
+        GLES20.glUseProgram(wallpaperProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTexture)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(wallpaperProgram, "sTexture"), 0)
+        val pos = GLES20.glGetAttribLocation(wallpaperProgram, "aPos")
+        val tex = GLES20.glGetAttribLocation(wallpaperProgram, "aTex")
+        quadBuf.position(0)
+        GLES20.glVertexAttribPointer(pos, 2, GLES20.GL_FLOAT, false, 0, quadBuf)
+        GLES20.glEnableVertexAttribArray(pos)
+        uv.position(0)
+        GLES20.glVertexAttribPointer(tex, 2, GLES20.GL_FLOAT, false, 0, uv)
+        GLES20.glEnableVertexAttribArray(tex)
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDisableVertexAttribArray(pos)
+        GLES20.glDisableVertexAttribArray(tex)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
+    private fun drawDex(key: Float, window: DexDisplayState.WindowBounds?) {
         GLES20.glUseProgram(dexProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, dexTexture)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(dexProgram, "sTexture"), 0)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(dexProgram, "uMatrix"), 1, false, texMatrix, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uKey"), key)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(dexProgram, "uViewport"), width.toFloat(), height.toFloat())
+        if (window != null) {
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uHasWindow"), 1f)
+            GLES20.glUniform4f(
+                GLES20.glGetUniformLocation(dexProgram, "uWindowRect"),
+                window.left.toFloat(), window.top.toFloat(), window.right.toFloat(), window.bottom.toFloat(),
+            )
+        } else {
+            GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uHasWindow"), 0f)
+            GLES20.glUniform4f(GLES20.glGetUniformLocation(dexProgram, "uWindowRect"), 0f, 0f, 0f, 0f)
+        }
         val pos = GLES20.glGetAttribLocation(dexProgram, "aPos")
         val tex = GLES20.glGetAttribLocation(dexProgram, "aTex")
         quad.position(0)
@@ -427,11 +669,22 @@ precision mediump float;
 varying vec2 vTex;
 uniform samplerExternalOES sTexture;
 uniform float uKey;
+uniform vec2 uViewport;
+uniform vec4 uWindowRect;
+uniform float uHasWindow;
 void main() {
     vec4 c = texture2D(sTexture, vTex);
     float m = max(c.r, max(c.g, c.b));
-    float a = mix(1.0, step(0.02, m), uKey);
-    gl_FragColor = vec4(c.rgb, c.a * a);
+    // gl_FragCoord 原点在左下；转成副屏左上原点的像素坐标，判断当前像素是否在自由窗口内。
+    // 自由窗口模式：窗口内强制不透明（应用里的黑色不能被抠穿）；窗口外完全透明直接露壁纸，
+    // 不能再按亮度 key —— 否则叠在后面的其它应用/全屏任务有非黑内容时会从窗口四周漏出来。
+    vec2 p = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y);
+    float inside = step(uWindowRect.x, p.x) * step(p.x, uWindowRect.z) *
+        step(uWindowRect.y, p.y) * step(p.y, uWindowRect.w);
+    float keyAlpha = step(0.02, m);
+    float desktopAlpha = mix(1.0, keyAlpha, uKey);
+    float a = mix(desktopAlpha, inside, uHasWindow);
+    gl_FragColor = vec4(c.rgb, a);
 }
 """
         private const val WALLPAPER_VS = """

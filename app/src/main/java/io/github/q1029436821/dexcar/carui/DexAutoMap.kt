@@ -6,9 +6,9 @@ import io.github.q1029436821.dexcar.shizuku.shellQuote
 /**
  * DeX 连接后的地图可选自动打开（正常版本默认关闭，由用户在设置页选择高德地图/百度地图）。
  *
- * 只负责在副屏以标准全屏方式拉起地图，不再固定到左侧/右侧区域，也不执行 `am task resize`：
- * - 全屏任务由系统任务栏 inset 自动让出底部空间，地图字号/控件保持原生比例；
- * - 用户可正常使用系统返回、主页、多任务键关闭或切换，不会被定时拉回固定区域；
+ * 只负责在副屏按桌面默认窗口方式拉起地图，不指定全屏/固定 bounds，也不执行 `am task resize`：
+ * - 副屏窗口模式为 5（自由窗口），地图默认以带三星 DeX 标题栏的可拖动窗口打开，用户可点最大化看全屏；
+ * - 用户可正常使用标题栏关闭/最大化/还原或系统返回、主页、多任务键，不会被定时拉回固定区域；
  * - 拉起成功后只触发一次，用户关闭地图回到桌面后不会再次自动打开（重新连接或切换地图才会重新拉起）。
  */
 internal object DexAutoMap {
@@ -17,7 +17,6 @@ internal object DexAutoMap {
     const val APP_BAIDU = "baidu"
     const val PACKAGE_AMAP = "com.autonavi.minimap"
     const val PACKAGE_BAIDU = "com.baidu.BaiduMap"
-    private const val WINDOWING_FULLSCREEN = "1"
 
     /** 自动地图选项规范化：支持高德地图（amap）、百度地图（baidu），其余一律视为关闭。 */
     fun normalizeApp(value: String?): String = when (value) {
@@ -39,16 +38,16 @@ internal object DexAutoMap {
 
     data class LaunchResult(val started: Boolean, val notInstalled: Boolean, val detail: String)
 
-    /** 纯逻辑：生成全屏拉起命令（不指定 freeform，不写死窗口位置/大小）。 */
+    /** 纯逻辑：生成桌面默认窗口启动命令（不写死全屏或 freeform，由副屏窗口模式决定）。 */
     internal fun launchCommand(displayId: Int, packageName: String, component: String?): String =
         if (component != null) {
-            "am start --display $displayId --user 0 --windowingMode $WINDOWING_FULLSCREEN -n ${shellQuote(component)}"
+            "am start --display $displayId --user 0 --windowingMode 5 -n ${shellQuote(component)}"
         } else {
-            "am start --display $displayId --user 0 --windowingMode $WINDOWING_FULLSCREEN " +
+            "am start --display $displayId --user 0 --windowingMode 5 " +
                 "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $packageName"
         }
 
-    /** 在副屏以标准全屏方式拉起所选地图。 */
+    /** 在副屏按桌面默认窗口方式拉起所选地图。 */
     suspend fun launch(displayId: Int, packageName: String = PACKAGE_BAIDU): LaunchResult {
         val resolve = runCatching {
             ShizukuTools.exec(

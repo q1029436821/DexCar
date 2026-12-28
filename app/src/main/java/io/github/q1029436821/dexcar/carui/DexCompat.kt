@@ -66,7 +66,9 @@ internal object DexCompat {
         "com.tmri.app.main",
         "com.umetrip.android.msky.app",
         // 社交 / 视频 / 音乐 / 阅读
-        "com.tencent.mm",
+        // 微信故意不在名单里：给它加 FORCE_RESIZE/OVERRIDE_ANY_ORIENTATION_TO_USER 后，
+        // 冷启动会按覆盖后的窗口配置把整个界面放大成「关怀模式」一样的巨型错位布局；
+        // 自由窗口本身就能正常显示它的手机竖屏布局，由 DexWindowProfilePolicy 限制宽度即可。
         "com.tencent.mobileqq",
         "com.ss.android.ugc.aweme",
         "com.ss.android.ugc.aweme.lite",

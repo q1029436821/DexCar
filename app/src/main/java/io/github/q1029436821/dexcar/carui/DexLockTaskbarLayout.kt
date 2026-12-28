@@ -16,6 +16,8 @@ internal object DexLockTaskbarLayout {
     const val NAV_END_X = 182
     const val ICON_START_X = 196
     const val MAX_VISIBLE_ICONS = 10
+    /** 应用抽屉按钮放在右侧预留区中央；太窄的屏（非正常 DeX）不画，避免和三键重叠。 */
+    const val MIN_WIDTH_FOR_APPS_BUTTON = 320
 
     data class IconMetrics(
         val iconSize: Int,
@@ -43,6 +45,19 @@ internal object DexLockTaskbarLayout {
         val usable = screenWidthPx - rightReserve(screenWidthPx, barHeightPx) - ICON_START_X
         if (usable < m.iconSize) return 0
         return (usable / m.cellWidth).coerceIn(0, MAX_VISIBLE_ICONS)
+    }
+
+    fun appsButtonCenterX(screenWidthPx: Int, barHeightPx: Int): Int {
+        if (screenWidthPx < MIN_WIDTH_FOR_APPS_BUTTON) return -1
+        return screenWidthPx - rightReserve(screenWidthPx, barHeightPx) / 2
+    }
+
+    /** 应用抽屉按钮命中区：比图标本体略宽，方便车机触屏点按；不侵占右侧最后图标格。 */
+    fun isAppsButtonAt(x: Int, screenWidthPx: Int, barHeightPx: Int): Boolean {
+        val cx = appsButtonCenterX(screenWidthPx, barHeightPx)
+        if (cx <= 0) return false
+        val half = max(metrics(barHeightPx).iconSize / 2 + 6, 24)
+        return kotlin.math.abs(x - cx) <= half
     }
 
     fun itemLeft(index: Int, barHeightPx: Int): Int {

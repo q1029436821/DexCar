@@ -29,6 +29,8 @@ class DexCarApp : Application() {
         SettingsStore.migrateLegacyListeningMode(this)
         io.github.q1029436821.dexcar.carui.DexSettingsJournal.init(this)
         io.github.q1029436821.dexcar.carui.DexCompat.init(this)
+        io.github.q1029436821.dexcar.carui.DexWindowProfiles.init(this)
+        io.github.q1029436821.dexcar.carui.DexTaskBinder.init(this)
         io.github.q1029436821.dexcar.spike.MapCompat.init(this)
         SettingsStore.dexNativeResolutionMigrated = true
         refreshNotificationChannels()

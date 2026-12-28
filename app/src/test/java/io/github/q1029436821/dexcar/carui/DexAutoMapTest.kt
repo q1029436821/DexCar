@@ -24,28 +24,25 @@ class DexAutoMapTest {
     }
 
     @Test
-    fun `explicit component launches fullscreen on target display`() {
+    fun `explicit component launches in desktop freeform on target display`() {
         val cmd = DexAutoMap.launchCommand(
             7,
             DexAutoMap.PACKAGE_BAIDU,
             "com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0",
         )
         assertTrue(cmd.contains("--display 7"))
-        assertTrue(cmd.contains("--windowingMode 1"))
         assertTrue(cmd.contains("-n 'com.baidu.BaiduMap/com.baidu.baidumaps.WelcomeScreen.Alias0'"))
-        // 不再使用 freeform，也不带任何固定位置/大小参数。
-        assertFalse(cmd.contains("--windowingMode 5"))
+        // 显式指定副屏自由窗口，避免 am start 在部分应用上落回全屏。
+        assertTrue(cmd.contains("--windowingMode 5"))
         assertFalse(cmd.contains("resize"))
         assertFalse(cmd.contains("bounds"))
     }
 
     @Test
-    fun `implicit launch also stays fullscreen without pinning coordinates`() {
+    fun `implicit launch also uses freeform window without pinning coordinates`() {
         val cmd = DexAutoMap.launchCommand(12, DexAutoMap.PACKAGE_AMAP, null)
         assertTrue(cmd.contains("--display 12"))
-        assertTrue(cmd.contains("--windowingMode 1"))
         assertTrue(cmd.contains("-p com.autonavi.minimap"))
-        assertFalse(cmd.contains("--windowingMode 5"))
-        assertFalse(cmd.contains("WINDOWING_MODE_FREEFORM"))
+        assertTrue(cmd.contains("--windowingMode 5"))
     }
 }

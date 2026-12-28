@@ -433,13 +433,22 @@ internal object DexWindowControl {
 
     /**
      * 切换回指定任务：按 `am task focus` → `am task move-to-front` → 按原 Activity
-     * `am start --display ... --windowingMode 1 -f REORDER_TO_FRONT` 逐级兜底，
+     * `am start --display ... --windowingMode 5 -f REORDER_TO_FRONT` 逐级兜底。
+     * 必须显式指定自由窗口：`am start` 在副屏上对部分应用（网易云音乐、抖音、QQ、汽水音乐等）
+     * 会落回 fullscreen，尤其是旧任务记录为全屏时；显式 mode 5 才能稳定以自由窗口打开并带标题栏。
      * 后台任务没有 topResumedActivity 时再解析桌面入口组件重试；每步都回读顶层任务校验。
      * 返回执行结果摘要（写日志用），成功时以 via=... 开头。
      */
     internal fun reorderStartCommand(displayId: Int, component: String): String =
-        "am start --display $displayId --user 0 --windowingMode 1 " +
+        "am start --display $displayId --user 0 --windowingMode 5 " +
             "-n ${io.github.q1029436821.dexcar.shizuku.shellQuote(component)} -f 0x00020000"
+
+    /** 从锁屏应用抽屉启动一个入口组件：走副屏默认自由窗口，返回执行摘要用于日志。 */
+    suspend fun launchComponentOnDisplay(displayId: Int, component: String): String {
+        val r = runCatching { ShizukuTools.exec(reorderStartCommand(displayId, component), 6_000) }.getOrNull()
+        return "exit=${r?.code} out=${r?.out?.trim()?.replace('\n', ' ')?.take(100)} " +
+            "err=${r?.err?.trim()?.replace('\n', ' ')?.take(80)}"
+    }
 
     suspend fun bringTaskToFront(task: DeckTask, displayId: Int): String {
         data class Attempt(val via: String, val command: String, val allowNewTaskId: Boolean)
@@ -626,9 +635,9 @@ internal object DexWindowControl {
         val comp = resolve.lineSequence().map { it.trim() }
             .lastOrNull { it.contains('/') && !it.contains(' ') && it.startsWith(packageName) }
         val cmd = if (comp != null) {
-            "am start --display $displayId --user 0 --windowingMode 1 -n $comp"
+            "am start --display $displayId --user 0 --windowingMode 5 -n $comp"
         } else {
-            "am start --display $displayId --user 0 --windowingMode 1 -a android.intent.action.MAIN " +
+            "am start --display $displayId --user 0 --windowingMode 5 -a android.intent.action.MAIN " +
                 "-c android.intent.category.LAUNCHER -p $packageName"
         }
         val result = runCatching { ShizukuTools.exec(cmd, 8_000) }.getOrNull()
@@ -656,8 +665,8 @@ internal object DexWindowControl {
      * - 用户点放大 → 系统放到整屏高（会压住任务栏）→ 这里收敛一次到任务栏之上
      * - 用户点还原 → 窗口变小 → 完全不动，尊重系统的还原尺寸
      * - 新开的 freeform 窗口 → 保持 DeX 默认 bounds，不再开窗后 `am task resize` 二次拉大，
-     *   避免应用先按小窗排版、再被拉宽导致剧烈缩放；由 CarUiCaster 自己拉起的应用走
-     *   `--windowingMode 1` 全屏直开
+     *   避免应用先按小窗排版、再被拉宽导致剧烈缩放；由 CarUiCaster 自己拉起的应用也不再
+     *   强制 `--windowingMode 1`，统一跟随副屏 mode 5 以自由窗口打开
      */
     suspend fun fitTask(task: DeckTask, w: Int, h: Int, bar: Int): String? {
         // 仅 freeform / multi-window 任务能用 `am task resize` 改变边界；fullscreen 任务
@@ -669,7 +678,7 @@ internal object DexWindowControl {
         // 新开的 freeform 窗口保持 DeX 系统给的初始 bounds：过去启动后再 `am task resize`
         // 拉满到 1280x664，应用先按小窗布局、再二次重排，肉眼就是打开瞬间剧烈缩放。
         // 现在只对用户主动最大化的窗口（bottom 接近整屏高）收敛一次到任务栏之上；
-        // 自己拉起的应用统一用 --windowingMode 1 全屏直开，不再走“先开小窗再拉大”。
+        // 自己拉起的应用统一跟随副屏 mode 5 自由窗口，不再强制全屏直开。
         if (!shouldConvergeMaximizedTask(task.bottom, h)) return null
         val out = runCatching {
             ShizukuTools.exec("am task resize ${task.taskId} 0 0 $w $targetH", 4_000).out

@@ -205,14 +205,14 @@ internal object DexDisplay {
                     }
                 }
             }
-            // One UI 8 会把外接屏强行改成 3120x1440 之类的桌面分辨率，720P 车机
-            // 上桌面会只占左上角。先标记 windowing mode 1（标准全屏）再立刻把显示尺寸
-            // 恢复成物理分辨率（两条 wm 合并成一次 shell），启动桌面后再补一次。
-            // 之前这里写 5（自由窗口）会导致应用打开后是左上角窄浮窗、不铺满也没有放大按钮，
-            // 壁纸设置等弹窗也因此错位点不到；实测 mode 1 下 DeX 桌面/任务栏正常且应用全屏。
+            // One UI 8/9 会把外接屏强行改成 3120x1440 之类的桌面分辨率，720P 车机
+            // 上桌面会只占左上角。先标记 windowing mode 5（三星 DeX 桌面/自由窗口），
+            // 再立刻把显示尺寸恢复成物理分辨率（两条 wm 合并成一次 shell），启动桌面后再补一次。
+            // mode 5 下桌面仍由 SecondaryLauncher 全屏铺底，应用默认以带三星 DeX 标题栏的
+            // 自由窗口打开（可拖动、可点最大化/还原）；不再用 mode 1 把所有应用锁成全屏。
             out.append(
                 run(
-                    "wm set-display-windowing-mode -d $displayId 1; wm size reset -d $displayId",
+                    "wm set-display-windowing-mode -d $displayId 5; wm size reset -d $displayId",
                 ),
             )
             delay(300)

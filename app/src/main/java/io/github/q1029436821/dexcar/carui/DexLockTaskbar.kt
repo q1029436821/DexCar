@@ -139,6 +139,18 @@ internal object DexLockTaskbar {
         return snap.items.getOrNull(index)
     }
 
+    /** 右侧“所有应用”按钮命中：任务栏显示中才有效。 */
+    fun isAppsButtonAt(displayId: Int, x: Int, screenWidthPx: Int): Boolean {
+        if (!isActiveFor(displayId) || !overlayShown || shownDisplayId != displayId) return false
+        return DexLockTaskbarLayout.isAppsButtonAt(x, screenWidthPx, shownHeightPx)
+    }
+
+    /** 应用抽屉开关后只重画任务栏高亮，不重建位图尺寸。 */
+    fun notifyDrawerChanged(displayId: Int) {
+        if (displayId <= 0 || displayId != shownDisplayId) return
+        main.post { if (overlayShown) requestBarRender(-1) }
+    }
+
     /** 图标点击后先乐观高亮，避免等下一次 dumpsys 才有反馈；随后由刷新校准。 */
     fun setActiveOptimistic(displayId: Int, packageName: String) {
         if (!isActiveFor(displayId)) return
@@ -181,7 +193,10 @@ internal object DexLockTaskbar {
                     DexLockTaskbarBarEntry(item.packageName, item.label, item.icon, item.avatarColor)
                 }
                 val view = DexLockTaskbarBarView(app, h)
-                view.drawSnapshot(Canvas(bmp), w, h, entries, snap.activePackage, pressedAt)
+                view.drawSnapshot(
+                    Canvas(bmp), w, h, entries, snap.activePackage, pressedAt,
+                    drawerOpen = DexLockAppDrawer.isOpenFor(shownDisplayId),
+                )
                 bmp
             }.getOrElse {
                 DexCarRepo.log("CARUI: lock_taskbar render failed ${it.javaClass.simpleName}: ${it.message}")
@@ -259,7 +274,9 @@ internal object DexLockTaskbar {
     /** 必须在主线程调用。 */
     private fun dismiss() {
         val wasShown = overlayShown
+        val hideDisplay = shownDisplayId
         dismissState()
+        if (hideDisplay > 0) DexLockAppDrawer.closeForDisplay(hideDisplay, "lock_bar_dismiss")
         runCatching { DexWallpaperCompositor.active?.setLockBarBitmap(null, 0) }
         if (wasShown) DexCarRepo.log("CARUI: lock_taskbar hide")
     }
@@ -302,12 +319,19 @@ internal object DexLockTaskbar {
                     if (refreshJob !== currentJob || !overlayShown || shownDisplayId != displayId) {
                         return@withContext false
                     }
-                    val cached = if (lastGoodDisplayId == displayId) lastGoodItems else emptyList()
-                    val cachedActive = if (lastGoodDisplayId == displayId) lastGoodActive else null
+                    val keepFallback = firstLoad
+                    val cached = if (keepFallback && lastGoodDisplayId == displayId) lastGoodItems else emptyList()
+                    val cachedActive = if (keepFallback && lastGoodDisplayId == displayId) lastGoodActive else null
                     if (items.isNotEmpty()) {
                         lastGoodDisplayId = displayId
                         lastGoodItems = items
                         lastGoodActive = active
+                    } else if (!keepFallback) {
+                        // 首次加载稳定后不再兜底旧快照：最后一个应用被关闭/移除后，
+                        // 必须把旧图标清掉，避免任务已不存在但补位栏还挂着它的图标。
+                        lastGoodDisplayId = -1
+                        lastGoodItems = emptyList()
+                        lastGoodActive = null
                     }
                     val displayItems = if (items.isNotEmpty()) items else cached
                     val displayActive = if (items.isNotEmpty()) active else cachedActive

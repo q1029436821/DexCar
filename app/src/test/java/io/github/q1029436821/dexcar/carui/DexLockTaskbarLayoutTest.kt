@@ -49,6 +49,23 @@ class DexLockTaskbarLayoutTest {
         assertTrue(m.cellWidth > m.iconSize)
     }
 
+    @Test fun appsButtonSitsInRightReserveWithoutStealingIconsOrNav() {
+        val width = 1280
+        val bar = 56
+        val cx = DexLockTaskbarLayout.appsButtonCenterX(width, bar)
+        assertTrue(cx > width - DexLockTaskbarLayout.rightReserve(width, bar))
+        assertTrue(DexLockTaskbarLayout.isAppsButtonAt(cx, width, bar))
+        assertNull(DexLockTaskbarLayout.itemIndexAt(cx, width, bar, 10))
+        // 三键区和应用图标区都不应被判定为“所有应用”按钮。
+        assertFalse(DexLockTaskbarLayout.isAppsButtonAt(103, width, bar))
+        val lastIconCx = DexLockTaskbarLayout.itemLeft(
+            DexLockTaskbarLayout.capacity(width, bar) - 1, bar,
+        ) + DexLockTaskbarLayout.metrics(bar).cellWidth / 2
+        assertFalse(DexLockTaskbarLayout.isAppsButtonAt(lastIconCx, width, bar))
+        // 太窄的屏不画按钮，避免和三键重叠。
+        assertFalse(DexLockTaskbarLayout.isAppsButtonAt(100, 150, bar))
+    }
+
     @Test fun lockTaskbarAlwaysOwnsWholeBottomStrip() {
         // 锁屏补位栏激活时，即使通知面板状态残留或非原生覆盖层，右侧图标区也必须由宿主接管。
         assertTrue(

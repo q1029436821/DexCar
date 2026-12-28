@@ -893,7 +893,9 @@ object DexCarRepo {
             }
             scope.launch {
                 projectionOwner.collectLatest { owner ->
-                    if (owner != null && sessionCarSource == "car_ui") {
+                    if (owner != null && (sessionCarSource == "car_ui" || sessionCarSource == "dex")) {
+                        // 完整 DeX 投屏同样要监听微信来电通知；之前只在 car_ui 自绘桌面下监听，
+                        // 导致 Dex 模式里微信语音/视频来电完全不弹。
                         io.github.q1029436821.dexcar.carui.WechatCalls.observe(app)
                     }
                 }

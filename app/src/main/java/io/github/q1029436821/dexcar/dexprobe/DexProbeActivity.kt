@@ -6,18 +6,30 @@ import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
 import android.widget.TextView
+import io.github.q1029436821.dexcar.carui.CarCallPopup
+import io.github.q1029436821.dexcar.carui.CarTouchFrame
+import io.github.q1029436821.dexcar.carui.DexCallOverlay
 import io.github.q1029436821.dexcar.carui.DexDisplay
+import io.github.q1029436821.dexcar.carui.DexDisplayState
+import io.github.q1029436821.dexcar.carui.DexLockAppDrawer
 import io.github.q1029436821.dexcar.carui.DexLockTaskbar
 import io.github.q1029436821.dexcar.carui.DexWallpaperCompositor
+import io.github.q1029436821.dexcar.carui.DexWindowChrome
+import io.github.q1029436821.dexcar.carui.DexWindowChromeLayout
+import io.github.q1029436821.dexcar.carui.DexWindowControl
 import io.github.q1029436821.dexcar.spike.SpikeShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -35,6 +47,8 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
     private var probeWidth = 1920
     private var probeHeight = 1080
     private var probeDpi = 280
+    private var barHeightPx = 56
+    private var watchJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -116,16 +130,31 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
             setStatus("displayId=$id\n启动 Samsung DeX SecondaryLauncher…\n$created")
             val prepared = runCatching { DexDisplay.prepare(id) }
                 .getOrElse { "ERR ${it.message}" }
+            compositor?.let { comp ->
+                DexCallOverlay.start(applicationContext, comp, probeWidth, probeHeight)
+                probeCall(intent.getStringExtra("call"))
+            }
             setStatus(
                 "displayId=$id\n\n$prepared\n\n" +
                     "如果这里出现 DeX 桌面，就说明 VirtualDisplay→DeX 路径成立。"
             )
             Log.i("DexProbe", "created=$created prepared=$prepared")
             val bar = intent.getIntExtra("bar", 0)
+            barHeightPx = intent.getIntExtra("barh", 56).takeIf { it > 0 } ?: 56
             if (bar > 0) {
-                DexLockTaskbar.sync(applicationContext, id, true, intent.getIntExtra("barh", 56))
+                DexLockTaskbar.sync(applicationContext, id, true, barHeightPx)
                 DexLockTaskbar.requestRefresh()
-                Log.i("DexProbe", "lockTaskbar sync display=$id height=${intent.getIntExtra("barh", 56)}")
+                Log.i("DexProbe", "lockTaskbar sync display=$id height=$barHeightPx")
+            }
+            if (intent.getBooleanExtra("watch", true)) {
+                watchJob?.cancel()
+                watchJob = scope.launch(Dispatchers.IO) {
+                    while (isActive) {
+                        runCatching { pollOnce() }
+                            .onFailure { Log.w("DexProbe", "poll failed: ${it.message}") }
+                        delay(500)
+                    }
+                }
             }
             val mcx = intent.getIntExtra("mcx", -1)
             val mcy = intent.getIntExtra("mcy", -1)
@@ -146,6 +175,98 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                 Log.i("DexProbe", "secondaryClick display=$id at=620,400 result=$result")
             }
         }
+    }
+
+    private suspend fun pollOnce() {
+        val id = displayId
+        if (id <= 0) return
+        val task = DexWindowControl.topTaskFast(id)
+        if (task == null) {
+            if (compositor != null) {
+                DexDisplayState.setDesktopVisible(true)
+                DexWindowChrome.hide("probe_no_task")
+                DexDisplayState.setFreeformBounds(null)
+                compositor?.requestRender()
+            }
+            return
+        }
+        if (DexWindowControl.isLauncherHome(task)) {
+            DexDisplayState.setDesktopVisible(true)
+            DexWindowChrome.hide("probe_desktop")
+            DexDisplayState.setFreeformBounds(null)
+        } else if (DexWindowControl.isRecentsTask(task)) {
+            DexWindowChrome.hide("probe_recents")
+            DexDisplayState.setDesktopVisible(false)
+            DexDisplayState.setFreeformBounds(null)
+        } else if (task.mode == "freeform" && task.right > task.left && task.bottom > task.top) {
+            DexDisplayState.setDesktopVisible(false)
+            val bounds = runCatching {
+                DexWindowChrome.syncTask(applicationContext, task, probeWidth, probeHeight, barHeightPx)
+            }.getOrNull()
+            DexDisplayState.setFreeformBounds(bounds)
+        } else {
+            DexDisplayState.setDesktopVisible(false)
+            DexWindowChrome.hide("probe_not_freeform")
+            DexDisplayState.setFreeformBounds(null)
+        }
+        compositor?.requestRender()
+    }
+
+    private fun probeTap(x: Int, y: Int) {
+        val down = CarTouchFrame.fromNative(MotionEvent.ACTION_DOWN, intArrayOf(0, x, y))
+        val up = CarTouchFrame.fromNative(MotionEvent.ACTION_UP, intArrayOf(0, x, y))
+        val callDown = down != null && DexCallOverlay.onTouch(down)
+        val callUp = up != null && DexCallOverlay.onTouch(up)
+        if (callDown || callUp) {
+            Log.i("DexProbe", "callTap at=$x,$y consumed=$callDown/$callUp")
+            return
+        }
+        val a = down != null && DexWindowChrome.onTouch(down)
+        val b = up != null && DexWindowChrome.onTouch(up)
+        Log.i("DexProbe", "chromeTap at=$x,$y consumed=$a/$b snap=${DexWindowChrome.snapshot()}")
+    }
+
+    private fun probeCall(name: String?) {
+        val popup = name?.takeIf { it.isNotBlank() }?.let {
+            CarCallPopup(null, io.github.q1029436821.dexcar.iap2.Iap2CallState.RINGING, it,
+                controlsAvailable = true)
+        }
+        DexCallOverlay.showPreview(applicationContext, popup)
+        Log.i("DexProbe", "probeCall name=$name")
+    }
+
+    private suspend fun probeDrag(x1: Int, y1: Int, x2: Int, y2: Int) {
+        val down = CarTouchFrame.fromNative(MotionEvent.ACTION_DOWN, intArrayOf(0, x1, y1))
+        val consumed = DexWindowChrome.onTouch(down ?: return)
+        val steps = 10
+        for (i in 1..steps) {
+            val x = x1 + (x2 - x1) * i / steps
+            val y = y1 + (y2 - y1) * i / steps
+            val move = CarTouchFrame.fromNative(MotionEvent.ACTION_MOVE, intArrayOf(0, x, y)) ?: continue
+            DexWindowChrome.onTouch(move)
+            delay(24)
+        }
+        val up = CarTouchFrame.fromNative(MotionEvent.ACTION_UP, intArrayOf(0, x2, y2))
+        if (up != null) DexWindowChrome.onTouch(up)
+        Log.i("DexProbe", "chromeDrag from=$x1,$y1 to=$x2,$y2 consumed=$consumed snap=${DexWindowChrome.snapshot()}")
+    }
+
+    private fun toggleChromeMax() {
+        val snap = DexWindowChrome.snapshot()
+        if (snap == null) {
+            Log.i("DexProbe", "toggleMax skipped: no chrome")
+            return
+        }
+        val b = DexWindowChromeLayout.maxButtonBounds(snap.visual, snap.titleHeight)
+        probeTap((b.left + b.right) / 2, (b.top + b.bottom) / 2)
+    }
+
+    private fun drawerTap(x: Int, y: Int) {
+        val down = CarTouchFrame.fromNative(MotionEvent.ACTION_DOWN, intArrayOf(0, x, y))
+        val up = CarTouchFrame.fromNative(MotionEvent.ACTION_UP, intArrayOf(0, x, y))
+        if (down != null) DexLockAppDrawer.onFrame(down)
+        if (up != null) DexLockAppDrawer.onFrame(up)
+        Log.i("DexProbe", "drawerTap at=$x,$y")
     }
 
     private fun setStatus(text: String) {
@@ -190,13 +311,60 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                 Log.i("DexProbe", "onNewIntent consoleKey display=$id key=$key result=$result")
             }
         }
+        // 锁屏应用抽屉 / 自绘标题栏测试钩子：通过 adb am start 发 Intent 触发。
+        if (cmd.hasExtra("drawer")) {
+            val open = cmd.getIntExtra("drawer", -1)
+            if (open == 1) {
+                if (!DexLockAppDrawer.isOpenFor(id)) {
+                    DexLockAppDrawer.toggle(applicationContext, id, probeWidth, probeHeight, barHeightPx)
+                    DexLockTaskbar.requestRefresh()
+                }
+            } else if (open == 0) {
+                DexLockAppDrawer.closeForDisplay(id, "probe_cmd")
+            }
+        }
+        if (cmd.hasExtra("call")) {
+            probeCall(cmd.getStringExtra("call"))
+        }
+        if (cmd.getBooleanExtra("calloff", false)) {
+            DexCallOverlay.showPreview(applicationContext, null)
+        }
+        val tap = cmd.getStringExtra("tap")
+        if (!tap.isNullOrBlank()) {
+            val p = tap.split(',').map { it.trim().toIntOrNull() }
+            if (p.size == 2 && p[0] != null && p[1] != null) {
+                scope.launch(Dispatchers.Main) { probeTap(p[0]!!, p[1]!!) }
+            }
+        }
+        val drag = cmd.getStringExtra("drag")
+        if (!drag.isNullOrBlank()) {
+            val p = drag.split(',').map { it.trim().toIntOrNull() }
+            if (p.size == 4 && p.all { it != null }) {
+                scope.launch(Dispatchers.Main) { probeDrag(p[0]!!, p[1]!!, p[2]!!, p[3]!!) }
+            }
+        }
+        if (cmd.getBooleanExtra("maxt", false)) {
+            scope.launch(Dispatchers.Main) { toggleChromeMax() }
+        }
+        val dtap = cmd.getStringExtra("dtap")
+        if (!dtap.isNullOrBlank()) {
+            val p = dtap.split(',').map { it.trim().toIntOrNull() }
+            if (p.size == 2 && p[0] != null && p[1] != null) {
+                scope.launch(Dispatchers.Main) { drawerTap(p[0]!!, p[1]!!) }
+            }
+        }
     }
 
     override fun onDestroy() {
+        watchJob?.cancel()
+        watchJob = null
         scope.cancel()
         val id = displayId
         displayId = -1
+        runCatching { DexWindowChrome.reset("probe_destroy") }
+        runCatching { DexLockAppDrawer.closeAll("probe_destroy") }
         runCatching { DexLockTaskbar.hide() }
+        runCatching { DexCallOverlay.stop() }
         val comp = compositor
         compositor = null
         // 释放显示是 binder + 系统窗口服务调用，可能阻塞数秒；放到 IO 并统一收尾，

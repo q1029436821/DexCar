@@ -8,11 +8,22 @@ import io.github.q1029436821.dexcar.session.DexCarRepo
  * [desktopVisible] 表示三星原生 DeX 桌面是否在最前，供壁纸合成与桌面长按手势判断。
  */
 internal object DexDisplayState {
+    /** 顶层自由窗口在副屏像素坐标系里的边界（含三星 DeX 标题栏）。 */
+    data class WindowBounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
     /** 诊断日志出口；纯 JVM 单测可注入空实现，避免触碰未 mock 的 Android SystemClock。 */
     internal var logSink: (String) -> Unit = { DexCarRepo.log(it) }
 
     @Volatile
     var desktopVisible: Boolean = true
+        private set
+
+    /**
+     * 顶层是自由窗口应用时的窗口矩形；壁纸合成层据此只在窗口外把桌面黑底抠透明，
+     * 窗口内部保持原样（避免把应用里的黑色内容也抠出壁纸）。桌面在前时恒为 null。
+     */
+    @Volatile
+    var freeformBounds: WindowBounds? = null
         private set
 
     /** 通知/快捷设置/媒体面板正在副屏最前：此时底部 56px 属于面板内容，不能再被任务栏手势吞掉。 */
@@ -65,8 +76,13 @@ internal object DexDisplayState {
             taskSwitcherVisible = false
             // 多任务中心也确实关掉了：清掉开关记账，下一次点击 Recents 才是“打开”而不是“收起”。
             markRecentsClosed()
+            freeformBounds = null
         }
         desktopVisible = value
+    }
+
+    fun setFreeformBounds(value: WindowBounds?) {
+        if (freeformBounds != value) freeformBounds = value
     }
 
     fun setOverlays(notificationShade: Boolean, taskSwitcher: Boolean) {

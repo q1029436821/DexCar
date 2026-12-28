@@ -16,6 +16,17 @@ object DexFramePump {
 
     @Volatile
     private var started = false
+    @Volatile
+    private var paused = false
+    @Volatile
+    private var pumpHandler: Handler? = null
+
+    /** 车机收回主屏时暂停主动出帧；恢复时立刻补一帧，避免等下一次轮询造成卡顿。 */
+    fun setPaused(value: Boolean) {
+        if (paused == value) return
+        paused = value
+        if (!value) pumpHandler?.post { DexWallpaperCompositor.active?.requestRender() }
+    }
 
     @Synchronized
     fun ensureStarted() {
@@ -23,8 +34,13 @@ object DexFramePump {
         started = true
         val thread = HandlerThread("dex-frame-pump").apply { start() }
         val handler = Handler(thread.looper)
+        pumpHandler = handler
         val tick = object : Runnable {
             override fun run() {
+                if (paused) {
+                    handler.postDelayed(this, IDLE_POLL_MS)
+                    return
+                }
                 val active = DexWallpaperCompositor.active
                 if (active != null) active.requestRender()
                 handler.postDelayed(this, if (active != null) FRAME_INTERVAL_MS else IDLE_POLL_MS)

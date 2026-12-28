@@ -19,6 +19,25 @@ object DexStreamPolicy {
     /** 720P 推流码率范围：最低 3Mbps 保底清晰度，最高 6.5Mbps 防止挤占 Wi-Fi 上行。 */
     const val BITRATE_720P_MIN = 3_000_000
     const val BITRATE_720P_MAX = 6_500_000
+    /** 实测 1 秒窗口超过上限后，至少降 300kbps 才值得重配编码器，避免来回抖动。 */
+    private const val PEAK_GUARD_MIN_STEP_BPS = 300_000
+
+    /**
+     * 编码器 CBR/HRD 在换场景 I 帧时会短暂超出目标码率。按超出比例把下一段目标码率
+     * 下调（但始终不低于下限），让后续同尺寸 I 帧也落回上限内；无需调整返回 null。
+     */
+    fun peakGuardTarget(
+        currentBitrate: Int,
+        measuredKbps: Double,
+        ceilingKbps: Double,
+        minBitrate: Int,
+    ): Int? {
+        if (currentBitrate <= minBitrate || ceilingKbps <= 0.0 || measuredKbps <= ceilingKbps) return null
+        val upper = currentBitrate.toLong() - PEAK_GUARD_MIN_STEP_BPS
+        if (upper < minBitrate) return null
+        val scaled = (currentBitrate.toDouble() * ceilingKbps / measuredKbps).toLong()
+        return scaled.coerceIn(minBitrate.toLong(), upper).toInt()
+    }
 
     fun dexBaseBitrate(width: Int, height: Int, fps: Int): Int {
         val pixels = width.toLong() * height

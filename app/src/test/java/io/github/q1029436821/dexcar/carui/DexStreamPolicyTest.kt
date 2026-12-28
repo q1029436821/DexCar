@@ -43,4 +43,25 @@ class DexStreamPolicyTest {
         assertEquals(60, DexStreamPolicy.dexActiveFps(120, 240, lowPower = false, steadyFpsCap = 60))
         assertEquals(30, DexStreamPolicy.dexActiveFps(120, 240, lowPower = false))
     }
+
+    @Test fun peakGuardScalesBitrateDownWhenEncoderBurstsOverCeiling() {
+        // 11.2Mbps 场景尖峰 -> 6.5×6.5/11.2≈3.77Mbps，给后续 I 帧留余量。
+        assertEquals(
+            3_772_321,
+            DexStreamPolicy.peakGuardTarget(6_500_000, 11_200.0, 6_500.0, 3_000_000),
+        )
+        // 轻微超出只降一档 300kbps，避免因测量抖动过于激进。
+        assertEquals(
+            6_200_000,
+            DexStreamPolicy.peakGuardTarget(6_500_000, 6_600.0, 6_500.0, 3_000_000),
+        )
+        // 不超上限、已到下限或无法再降时不调整。
+        org.junit.Assert.assertNull(DexStreamPolicy.peakGuardTarget(6_500_000, 6_500.0, 6_500.0, 3_000_000))
+        org.junit.Assert.assertNull(DexStreamPolicy.peakGuardTarget(3_000_000, 9_000.0, 6_500.0, 3_000_000))
+        // 最低不低于 3Mbps，也不高于剩余可调空间。
+        assertEquals(
+            3_000_000,
+            DexStreamPolicy.peakGuardTarget(6_500_000, 20_000.0, 6_500.0, 3_000_000),
+        )
+    }
 }
