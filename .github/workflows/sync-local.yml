@@ -90,7 +90,7 @@ jobs:
 
           cat /tmp/parts/src_00.bin /tmp/parts/src_01.bin > /tmp/release/DexCar-source-0.3.0.56.zip
           cat /tmp/parts/apk_*.bin > /tmp/release/DexCar-0.3.0.56.apk
-          echo '03edfe5ba7aeccc7c058a9db6a29e2a172799d6975486a7733826aebfa77b036  /tmp/release/DexCar-source-0.3.0.56.zip' | sha256sum -c -
+          echo '03edfe5ba7aeecc7c058a9db6a29e2a172799d6975486a7733826aebfa77b036  /tmp/release/DexCar-source-0.3.0.56.zip' | sha256sum -c -
           echo '77118bebe0be01df00c4bc3328c5c8e83e0af73f89670d618aa150194b59b509  /tmp/release/DexCar-0.3.0.56.apk' | sha256sum -c -
 
       - name: Apply DexCar 0.3.0.56 source
