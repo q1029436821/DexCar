@@ -1,0 +1,72 @@
+name: One-time DexCar 0.3.0.55 source and release sync
+
+on:
+  push:
+    paths:
+      - .github/workflows/sync-local.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply DexCar 0.3.0.55 source
+        run: |
+          set -euo pipefail
+          curl -fsSL 'https://aka.doubaocdn.com/s/wUNeaJLsHU' -o /tmp/dexcar-source.zip
+          rm -rf /tmp/dexcar-src && mkdir -p /tmp/dexcar-src
+          unzip -q /tmp/dexcar-source.zip -d /tmp/dexcar-src
+          cp -a /tmp/dexcar-src/DexCar-0.3.0.55/. .
+          chmod +x gradlew
+          git config user.name 'q1029436821'
+          git config user.email 'q1029436821@gmail.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'source already up to date'
+          else
+            git commit -m 'feat: DexCar 0.3.0.55 optimized HEVC polling and audit report'
+            git push origin HEAD:main
+          fi
+
+      - name: Download and verify release assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release /tmp/apkparts
+          curl -fsSL 'https://aka.doubaocdn.com/s/wUNeaJLsHU' -o /tmp/release/DexCar-source-0.3.0.55.zip
+          curl -fsSL 'https://aka.doubaocdn.com/s/uUVS7EX1U9' -o /tmp/apkparts/part00.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/5fnV6DUBUu' -o /tmp/apkparts/part01.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/Zk4S2GzTdz' -o /tmp/apkparts/part02.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/hVLBA2o5cq' -o /tmp/apkparts/part03.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/Z3XMSzmSFb' -o /tmp/apkparts/part04.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/sFUPD9FuuU' -o /tmp/apkparts/part05.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/pF01BNwBWs' -o /tmp/apkparts/part06.bin
+          curl -fsSL 'https://aka.doubaocdn.com/s/TdNyoPDRlI' -o /tmp/apkparts/part07.bin
+          cat /tmp/apkparts/part00.bin /tmp/apkparts/part01.bin /tmp/apkparts/part02.bin /tmp/apkparts/part03.bin /tmp/apkparts/part04.bin /tmp/apkparts/part05.bin /tmp/apkparts/part06.bin /tmp/apkparts/part07.bin > /tmp/release/DexCar-0.3.0.55.apk
+          echo '95ef047cbb2afa2eabe6d2ea8c1797408db329a512d9f160ad98d3cb800a33cc  /tmp/release/DexCar-0.3.0.55.apk' | sha256sum -c -
+          echo '562f4c605c337bc9bda74ae4cebbf742dfba7ed0c271afff564532897460e026  /tmp/release/DexCar-source-0.3.0.55.zip' | sha256sum -c -
+
+      - name: Publish GitHub Release v0.3.0.55
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<'EOF'
+          DexCar 0.3.0.55
+
+          - 修复 Gradle Wrapper（gradlew）可执行权限，Linux/macOS/CI 可直接执行。
+          - 优化 HEVC 转码编码线程：dequeueOutputBuffer 由非阻塞轮询改为最多等待 1ms，并移除额外 Thread.sleep(1)。
+          - 版本号升级到 0.3.0.55（versionCode 30055）。
+          - 发布完整源码包和 APK，APK 可直接覆盖安装 0.3.0.54。
+          EOF
+          if gh -R q1029436821/DexCar release view v0.3.0.55 >/dev/null 2>&1; then
+            gh -R q1029436821/DexCar release upload v0.3.0.55 /tmp/release/DexCar-0.3.0.55.apk /tmp/release/DexCar-source-0.3.0.55.zip --clobber
+          else
+            gh -R q1029436821/DexCar release create v0.3.0.55 --target main --title 'DexCar 0.3.0.55' --notes-file /tmp/release-notes.md /tmp/release/DexCar-0.3.0.55.apk /tmp/release/DexCar-source-0.3.0.55.zip
+          fi
