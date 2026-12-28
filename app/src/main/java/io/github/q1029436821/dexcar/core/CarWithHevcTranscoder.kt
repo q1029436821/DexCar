@@ -366,7 +366,7 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
                     if (packet != null && !closed) {
                         encoded++
                         publishEncoded(packet)
-                    } else if (packet == null) Thread.sleep(1)
+                    }
                     if (System.nanoTime() - lastMetrics > 2_000_000_000L) {
                         lastMetrics = System.nanoTime()
                         synchronized(pending) {
@@ -409,7 +409,9 @@ class CarWithHevcTranscoder private constructor(private val inputHevc: Boolean) 
     private fun readEncoded(): ByteArray? {
         val enc = checkNotNull(encoder)
         repeat(16) {
-            val index = enc.dequeueOutputBuffer(info, 0)
+            // A bounded 1 ms wait avoids a hot polling loop when the encoder has
+            // no output, without introducing a frame-scale delay into the pump.
+            val index = enc.dequeueOutputBuffer(info, 1_000)
             when {
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val format = enc.outputFormat
