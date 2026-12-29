@@ -1,0 +1,55 @@
+name: DexCar 0.3.0.56 native rebuild release sync
+on:
+  push:
+    paths:
+      - .github/workflows/sync-local-056.yml
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify rebuilt assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release
+          curl -fsSL --retry 3 --retry-delay 3 --max-time 600 'https://aka.doubaocdn.com/s/u3Sist5dsZ' -o '/tmp/release/DexCar-0.3.0.56.apk'
+          curl -fsSL --retry 3 --retry-delay 3 --max-time 300 'https://aka.doubaocdn.com/s/or42wN2bsh' -o '/tmp/release/DexCar-source-0.3.0.56.zip'
+          ls -l /tmp/release
+          echo 'DF54AA360EF54FDAFCC7B23564CE63FDD1E2D71419D046E4B01F7CF31FD8C787  /tmp/release/DexCar-0.3.0.56.apk' | sha256sum -c -
+          echo 'E6ECA1A6D01A2A4801244BBE679834A03E4171D43DD4514C9446AE7935E647D3  /tmp/release/DexCar-source-0.3.0.56.zip' | sha256sum -c -
+      - name: Apply 0.3.0.56 source
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/dexcar-src && mkdir -p /tmp/dexcar-src
+          unzip -q /tmp/release/DexCar-source-0.3.0.56.zip -d /tmp/dexcar-src
+          cp -a /tmp/dexcar-src/DexCar-0.3.0.56/. .
+          chmod +x gradlew
+          git config user.name 'q1029436821'
+          git config user.email 'q1029436821@gmail.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'source already up to date'
+          else
+            git diff --cached --stat
+            git commit -m 'fix: update 0.3.0.56 report after native core rebuild and APK verification'
+            git push origin HEAD:main
+          fi
+      - name: Publish rebuilt release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<'EOF'
+          DexCar 0.3.0.56
+          - 全量静态审查与修复：清理 UTF-8 BOM、修复磁盘日志轮转字节计数与锁竞争、修复子进程超时泄漏与管道阻塞、加固 Rust YUV 偏移 checked_add 防护等。
+          - 保留 HEVC 转码有界等待与 gradlew 可执行权限，版本号 0.3.0.56（versionCode 30056）。
+          - 已安装 Rust/NDK 工具链并重新编译 libdexcar_core.so，yadea_yuv.rs 的 checked_add 溢出防护已进入原生库；新版 APK 已重签并在真机完成覆盖安装验证。
+          - 发布更新后的完整源码包与已签名 APK，可覆盖安装旧版 0.3.0.56 及 0.3.0.55。
+          EOF
+          gh release edit v0.3.0.56 -R q1029436821/DexCar --notes-file /tmp/release-notes.md
+          gh release upload v0.3.0.56 -R q1029436821/DexCar /tmp/release/DexCar-0.3.0.56.apk /tmp/release/DexCar-source-0.3.0.56.zip --clobber
