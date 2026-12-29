@@ -66,20 +66,21 @@
 - `rust-core/Cargo.toml` 严格 TOML 解析通过（已修复原 BOM 报错）。
 - 全部 6 个 Python 工具脚本语法编译通过；现有 Python 单元测试 `2/2` 通过。
 - `gradlew` 权限保持 `0755`。
-- 17 个源码/配置文件的 BOM 已清除；.gitignore 已清理；	ools/build-local.ps1 为兼容 Windows PowerShell 5.1 保留 BOM。
+- 17 个源码/配置文件的 BOM 已清除；.gitignore 已清理；\tools/build-local.ps1 为兼容 Windows PowerShell 5.1 保留 BOM。
 
 ## 后续复核与补充修复
 
 - 修复 SpikeShellService.ensureOverlayPermission() 的超时失效风险：使用后台线程并发排空 stdout/stderr，再 waitFor(4, TimeUnit.SECONDS)；超时后销毁进程并有限等待读线程退出。
 - DexCarRepo 磁盘日志计数改为按 UTF-8 实际字节数累计。
 - 本地 Android 工具链验证通过：:app:testReleaseUnitTest :app:assembleRelease 构建成功，305 个测试套件、3142 项单元测试全部通过、0 失败。
-- 仍未重新编译 Rust 原生库（当前环境无 Rust/NDK），yadea_yuv.rs 的修改需重新编译 libdexcar_core.so 后才会生效。
+- 补齐 Rust/Android NDK 工具链后重新编译 `rust-core`（arm64-v8a）：`libdexcar_core.so` 新 SHA-256 为 `A95CE6FC9BF012163EE9ECD6CF32A95FB27F0B67AECDD30A9AB3975E99A5E460`（6,594,824 字节），已确认 ELF64 AArch64、64 个 JNI 导出符号与旧库一致，`yadea_yuv.rs` 的 `checked_add(...)?` 溢出防护已编入。
+- 重新打包并签名 `DexCar-0.3.0.56.apk`，通过无线 ADB 覆盖安装到手机（versionCode 30056 / versionName 0.3.0.56），从手机回读 APK 与 `libdexcar_core.so` 校验哈希一致。
+- 本机复编记录：`audiopus_sys` 0.2.2 内置 Opus 的 `CMakeLists.txt` 最低版本为 3.1，在 NDK r27 的 CMake 工具链下触发 `CMP0057` 策略错误；已在本地 Cargo 缓存将该第三方文件最低版本调整为 3.6（未改动项目源码）。
 
 ## 环境验证边界（重要）
 
-当前执行环境未安装 `rustc`、`cargo`、`javac` 及 Android SDK/Gradle 离线缓存，因此**未执行**：
-- `cargo check` / `cargo test` 与 `libdexcar_core.so` 重新编译（包内保留原有 `app/src/main/jniLibs/arm64-v8a/libdexcar_core.so`）；
-- Gradle Kotlin 编译、`testDebugUnitTest` 及 APK 打包；
+本轮已安装工具链并完成 Rust 原生库重编、APK 重打包与手机安装验证（JDK 17、Android SDK 35、NDK r27、Rust stable、cargo-ndk 4.1.2）。仍**未执行**：
+- `rust-core` 宿主端 `cargo test` 全量单元测试；
 - 真机车机连接、音视频延迟、温度及功耗测试。
 
-请导入具备 Android SDK + Rust/cargo-ndk 的本地环境或推送至 GitHub Actions CI 执行完整编译与测试验证。
+后续改动 `rust-core` 时按 `docs/BUILD.md` 执行 `cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release`，并重新打包 APK 与真机安装验证。
