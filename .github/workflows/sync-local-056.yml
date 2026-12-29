@@ -8,7 +8,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,10 +16,56 @@ jobs:
       - name: Download and verify rebuilt assets
         run: |
           set -euo pipefail
-          mkdir -p /tmp/release
-          curl -fsSL --retry 3 --retry-delay 3 --max-time 600 'https://aka.doubaocdn.com/s/u3Sist5dsZ' -o '/tmp/release/DexCar-0.3.0.56.apk'
-          curl -fsSL --retry 3 --retry-delay 3 --max-time 300 'https://aka.doubaocdn.com/s/or42wN2bsh' -o '/tmp/release/DexCar-source-0.3.0.56.zip'
-          ls -l /tmp/release
+          mkdir -p /tmp/release /tmp/parts
+          cat > /tmp/parts/list.txt <<'EOF'
+          apk_00.bin 3813900 https://aka.doubaocdn.com/s/qkZD5BhiV8
+          apk_01.bin 3813900 https://aka.doubaocdn.com/s/pjGTCOtni7
+          apk_02.bin 3813900 https://aka.doubaocdn.com/s/whuzvU8KUd
+          apk_03.bin 3813900 https://aka.doubaocdn.com/s/IyvqmdH9FS
+          apk_04.bin 3813900 https://aka.doubaocdn.com/s/cUa6oUPVBB
+          apk_05.bin 3813900 https://aka.doubaocdn.com/s/nXIVYgTmrR
+          apk_06.bin 3813900 https://aka.doubaocdn.com/s/MylyjFlGtw
+          apk_07.bin 3813900 https://aka.doubaocdn.com/s/TxfaDRsLoh
+          apk_08.bin 3813900 https://aka.doubaocdn.com/s/6yDexHGQ8e
+          apk_09.bin 3813900 https://aka.doubaocdn.com/s/asU6eQGIb6
+          apk_10.bin 3813900 https://aka.doubaocdn.com/s/QeU9jgWfRf
+          apk_11.bin 3813900 https://aka.doubaocdn.com/s/B1UI2KB621
+          apk_12.bin 3813900 https://aka.doubaocdn.com/s/nWyyLmiLtU
+          apk_13.bin 3813900 https://aka.doubaocdn.com/s/MCGL7BrNaH
+          apk_14.bin 3813900 https://aka.doubaocdn.com/s/wcw0G2fRQU
+          apk_15.bin 3813899 https://aka.doubaocdn.com/s/UkJdzfnKSQ
+          src_00.bin 3306729 https://aka.doubaocdn.com/s/YPETXU22Hz
+          src_01.bin 3306728 https://aka.doubaocdn.com/s/Umr3JDCQfv
+          EOF
+          set +e
+          xargs -P 6 -n 3 bash -c '
+            name="$1"; expected="$2"; url="$3"
+            for attempt in 1 2 3; do
+              rm -f "/tmp/parts/$name.tmp"
+              code=$(curl -sS --location --connect-timeout 20 --max-time 180 -o "/tmp/parts/$name.tmp" -w "%{http_code}" "$url" 2> "/tmp/parts/$name.err")
+              rc=$?
+              size=$(stat -c%s "/tmp/parts/$name.tmp" 2>/dev/null || echo 0)
+              if [ "$rc" = "0" ] && [ "$code" = "200" ] && [ "$size" = "$expected" ]; then
+                mv "/tmp/parts/$name.tmp" "/tmp/parts/$name"
+                echo "ok $name size=$size attempt=$attempt"
+                exit 0
+              fi
+              echo "retry $name attempt=$attempt rc=$rc code=$code size=$size expected=$expected"
+              sleep $((attempt*2))
+            done
+            echo "FAILED $name rc=$rc code=$code size=$size expected=$expected" > "/tmp/parts/$name.fail"
+            cat "/tmp/parts/$name.fail"
+            exit 1
+          ' _ < /tmp/parts/list.txt
+          rc=$?
+          set -e
+          if [ "$rc" != "0" ]; then
+            echo 'xargs download failed'
+            for f in /tmp/parts/*.fail; do [ -e "$f" ] && cat "$f"; done
+            exit 1
+          fi
+          cat /tmp/parts/src_00.bin /tmp/parts/src_01.bin > /tmp/release/DexCar-source-0.3.0.56.zip
+          cat /tmp/parts/apk_*.bin > /tmp/release/DexCar-0.3.0.56.apk
           echo 'DF54AA360EF54FDAFCC7B23564CE63FDD1E2D71419D046E4B01F7CF31FD8C787  /tmp/release/DexCar-0.3.0.56.apk' | sha256sum -c -
           echo 'E6ECA1A6D01A2A4801244BBE679834A03E4171D43DD4514C9446AE7935E647D3  /tmp/release/DexCar-source-0.3.0.56.zip' | sha256sum -c -
       - name: Apply 0.3.0.56 source
