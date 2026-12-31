@@ -1,0 +1,64 @@
+name: DexCar 0.3.0.63 source and release sync
+
+on:
+  push:
+    paths:
+      - .github/workflows/sync-local-063.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download and verify release assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release
+          curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 300 -o /tmp/release/DexCar-source-0.3.0.63.zip https://litter.catbox.moe/w0r8rq.zip
+          curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 600 -o /tmp/release/DexCar-0.3.0.63.apk https://litter.catbox.moe/0s0h58.apk
+          echo '668d070f5749131249ef7d395fada2d5d18a50a9e6e3e4395459b74a9200c3ad  /tmp/release/DexCar-source-0.3.0.63.zip' | sha256sum -c -
+          echo '76f827f7288155efddc3f2bd0ce9e7f9728a81d7beb59a4130f08e8572393640  /tmp/release/DexCar-0.3.0.63.apk' | sha256sum -c -
+
+      - name: Apply DexCar 0.3.0.63 source
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/dexcar-src && mkdir -p /tmp/dexcar-src
+          unzip -q /tmp/release/DexCar-source-0.3.0.63.zip -d /tmp/dexcar-src
+          cp -a /tmp/dexcar-src/DexCar-0.3.0.63/. .
+          rm -f .github/workflows/sync-local-063.yml
+          chmod +x gradlew
+          git config user.name 'q1029436821'
+          git config user.email 'q1029436821@gmail.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'source already up to date'
+          else
+            git commit -m 'feat: DexCar 0.3.0.63 audio clock drift pacing and bitrate guard fixes'
+            git push origin HEAD:main
+          fi
+
+      - name: Publish GitHub Release v0.3.0.63
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/release-notes.md <<'EOF'
+          DexCar 0.3.0.63
+
+          - 修复音乐播放周期性卡顿：根据车机音频反馈估算真实消费速率，自适应调整 RTP 发包节拍与音频重采样，避免车机缓冲积累约 1.15 秒后被接收端前跳丢弃约 0.9 秒。
+          - 修复 CARUI-BITCAP 过度降码率且只降不升：增加 2% 容差、连续两个实测样本超限才温和降档、稳定后只回收自身降幅；切屏恢复保护 6 秒后恢复原码率。
+          - 包含 0.3.0.57–0.3.62 的锁屏桌面、桌面小组件、自由窗口最小宽度 320px 与横竖屏自适应修复。
+          - 提供已签名 APK 与完整源码包，可覆盖安装；原生库已重新编译。
+          EOF
+          if gh -R q1029436821/DexCar release view v0.3.0.63 >/dev/null 2>&1; then
+            gh -R q1029436821/DexCar release upload v0.3.0.63 /tmp/release/DexCar-0.3.0.63.apk /tmp/release/DexCar-source-0.3.0.63.zip --clobber
+          else
+            gh -R q1029436821/DexCar release create v0.3.0.63 --target main --title 'DexCar 0.3.0.63' --notes-file /tmp/release-notes.md /tmp/release/DexCar-0.3.0.63.apk /tmp/release/DexCar-source-0.3.0.63.zip
+          fi
