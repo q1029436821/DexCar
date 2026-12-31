@@ -80,7 +80,13 @@ internal class CarPlayBluetoothMarker(
                 lastErrorAt[stage] = now
             }
         },
-        awaitRetry = { try { Thread.sleep(RETRY_MS) } catch (_: InterruptedException) { } },
+        awaitRetry = {
+            try {
+                Thread.sleep(RETRY_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        },
         nowMillis = SystemClock::elapsedRealtime,
     )
     private val thread = Thread({

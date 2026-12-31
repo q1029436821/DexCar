@@ -48,7 +48,7 @@ internal class LinkPayload {
                 val t = transfers.remove(id) ?: return@runCatching null
                 require(json.optString("status") == "success" && t.bytes == t.size && t.chunks.all { it != null })
                 val out = ByteArrayOutputStream(t.size)
-                t.chunks.forEach { out.write(it!!) }
+                t.chunks.forEach { it?.let(out::write) }
                 out.toByteArray().toString(Charsets.UTF_8)
             }
         }

@@ -38,10 +38,33 @@ impl PcmToStereo {
     }
 
     fn select_format(&mut self, rate: u32, channels: u8, output_rate: u32) {
-        if self.format != Some((rate, channels, output_rate)) {
-            self.clear();
-            self.format = Some((rate, channels, output_rate));
+        if output_rate == 0 || rate == 0 || !(1..=2).contains(&channels) {
+            if self.format != Some((rate, channels, output_rate)) {
+                self.clear();
+                self.format = Some((rate, channels, output_rate));
+            }
+            return;
         }
+        if let Some((old_rate, old_channels, old_output)) = self.format {
+            if old_rate == rate && old_channels == channels && old_output > 0 {
+                if old_output == output_rate { return; }
+                // The mixer clock follows the car receiver by a fraction of a
+                // percent. Keep retained samples and retime the fractional
+                // interpolation phase instead of inserting a seam every time
+                // the estimate changes by one hertz.
+                if output_rate == rate {
+                    self.phase = 0;
+                } else {
+                    self.phase = ((u128::from(self.phase) * u128::from(output_rate) + u128::from(old_output) / 2)
+                        / u128::from(old_output)) as u64;
+                    self.phase = self.phase.min(u64::from(output_rate) - 1);
+                }
+                self.format = Some((rate, channels, output_rate));
+                return;
+            }
+        }
+        self.clear();
+        self.format = Some((rate, channels, output_rate));
     }
 
     pub fn skip_input(&mut self, len: usize, rate: u32, channels: u8, output_rate: u32) {
@@ -201,5 +224,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tiny_mixer_rate_changes_keep_pending_samples_and_retime_phase() {
+        let mut converter = PcmToStereo::default();
+        let mut out = VecDeque::new();
+        let bytes: Vec<_> = (0..480i16).flat_map(|i| [i, -i]).flat_map(|n| n.to_le_bytes()).collect();
+        converter.push(&bytes, 48_000, 2, 47_950, &mut out);
+        assert!(!out.is_empty());
+        let retained = converter.bytes.clone();
+        let old_phase = converter.phase;
+        assert!(old_phase > 0);
+        converter.select_format(48_000, 2, 47_960);
+        assert_eq!(converter.bytes, retained);
+        assert_eq!(converter.phase, (old_phase * 47_960 + 47_950 / 2) / 47_950);
+        converter.push(&bytes, 48_000, 2, 47_960, &mut out);
+        // No discontinuity: output still advances smoothly over the next second.
+        assert!(out.len() > 900 * 2 && out.len() < 1000 * 2);
+        converter.select_format(48_000, 2, 48_000);
+        assert_eq!(converter.phase, 0);
     }
 }

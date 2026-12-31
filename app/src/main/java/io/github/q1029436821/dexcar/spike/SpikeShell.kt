@@ -570,6 +570,11 @@ object SpikeShell {
         service?.mouseClick(displayId, x, y) ?: "ERR 未连接"
     }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
 
+    /** 左键按住拖动（虚拟屏诊断：桌面小组件选择器需要鼠标拖放）。 */
+    fun mouseDrag(displayId: Int, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): String = runCatching {
+        service?.mouseDrag(displayId, x1, y1, x2, y2, durationMs) ?: "ERR 未连接"
+    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+
     /** 锁屏补位任务栏：由 shell 进程在副屏上挂 Presentation（App 进程会被 WMS 拒绝）。 */
     fun showLockTaskbar(displayId: Int, heightPx: Int): String = runCatching {
         service?.showLockTaskbar(displayId, heightPx) ?: "ERR 未连接"

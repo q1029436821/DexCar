@@ -26,6 +26,11 @@ internal object ProjectedActivityDiagnostics {
     internal data class OverlayState(
         val taskSwitcher: Boolean = false,
         val notificationShade: Boolean = false,
+        /**
+         * 窗口 Z 序里最上面的应用窗口是不是三星 DeX 桌面：
+         * true=桌面在前，false=其它应用窗口在前，null=窗口列表里没读到应用窗口（保留任务栈判断）。
+         */
+        val desktopInFront: Boolean? = null,
     )
 
     internal data class VisibleWindow(
@@ -121,11 +126,24 @@ internal object ProjectedActivityDiagnostics {
     fun overlayState(dump: String, displayId: Int): OverlayState {
         var taskSwitcher = false
         var shade = false
-        for (window in visibleWindows(dump, displayId)) {
+        val windows = visibleWindows(dump, displayId)
+        for (window in windows) {
             if (window.isTaskSwitcher) taskSwitcher = true
             else if (window.isNotificationShade) shade = true
         }
-        return OverlayState(taskSwitcher, shade)
+        // 窗口列表按 Z 序从顶到底排列。Samsung 多窗口/锁屏后任务栈仍常把旧自由窗口标成
+        // visible=true，单看 Activity 任务栈会把桌面误判成应用；这里以最上面那个
+        // BASE_APPLICATION 窗口的属主为准，桌面窗口在最前才算桌面真正可见。
+        val topAppWindow = windows.firstOrNull {
+            it.type == "BASE_APPLICATION" || it.type == "APPLICATION"
+        }
+        val desktopInFront = when {
+            topAppWindow == null -> null
+            topAppWindow.isTaskSwitcher || topAppWindow.isKeyguard -> false
+            topAppWindow.owner == LAUNCHER_PACKAGE && !topAppWindow.isDexPanel -> true
+            else -> false
+        }
+        return OverlayState(taskSwitcher, shade, desktopInFront)
     }
 
     fun hasVisibleTaskSwitcher(dump: String, displayId: Int): Boolean =

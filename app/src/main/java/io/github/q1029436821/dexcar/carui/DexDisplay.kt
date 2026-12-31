@@ -266,6 +266,17 @@ internal object DexDisplay {
                 "--display $displayId --user 0"
         )
 
+        /**
+     * 手机锁屏后车机仍停留在桌面时，重新向 SecondaryLauncher 发一次桌面启动意图。
+     * 只用于“桌面原本就在最前”的场景：不把正在导航的应用顶掉，只让系统重新 resume
+     * 桌面 Activity 及其 widget 宿主，避免锁屏把小组件视图回收后留下空桌面。
+     */
+    suspend fun refreshDesktopAfterLock(displayId: Int) {
+        if (displayId <= 0 || !ShizukuTools.isReady) return
+        val result = runCatching { launchSamsungDesktop(displayId) }.getOrNull()
+        DexCarRepo.log("DEX: 锁屏后刷新桌面 display=$displayId result=$result")
+    }
+
     /** 设置页切换桌面后立即应用；没有活动车机屏时只保存偏好。 */
     suspend fun applyDesktopMode() = withContext(Dispatchers.IO) {
         val displayId = activeDisplayId

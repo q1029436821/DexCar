@@ -141,6 +141,57 @@ class ProjectedActivityDiagnosticsTest {
         val clean = ProjectedActivityDiagnostics.overlayState(desktopOnly, 137)
         assertFalse(clean.taskSwitcher)
         assertFalse(clean.notificationShade)
+        assertTrue(clean.desktopInFront == true)
+    }
+
+    @Test fun topApplicationWindowOverLauncherMarksDesktopBehind() {
+        // 锁屏/多窗口后即使 activity 任务栈还标着旧自由窗口 visible=true，
+        // 窗口 Z 序最上面的 BASE_APPLICATION 是应用时桌面不算在前。
+        val windows = """
+            Window #0 Window{aaa u0 DexTaskbarWindow}:
+              mDisplayId=137
+              mOwnerUid=10142 package=com.sec.android.app.launcher
+              mAttrs={(0,0)(fillx56) ty=NAVIGATION_BAR_PANEL}
+              isVisible=true
+            Window #1 Window{bbb u0 com.tencent.mm/.ui.LauncherUI}:
+              mDisplayId=137
+              mOwnerUid=10340 package=com.tencent.mm
+              mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+              isVisible=true
+            Window #2 Window{ccc u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}:
+              mDisplayId=137
+              mOwnerUid=10142 package=com.sec.android.app.launcher
+              mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+              isVisible=true
+        """.trimIndent()
+        val state = ProjectedActivityDiagnostics.overlayState(windows, 137)
+        assertFalse(state.taskSwitcher)
+        assertFalse(state.notificationShade)
+        assertFalse(state.desktopInFront == true)
+    }
+
+    @Test fun launcherAboveVisibleFreeformWindowMarksDesktopInFront() {
+        // 点 HOME 后桌面已切到最前，但旧自由窗口任务仍 visible=true 且窗口还在下方：
+        // Activity 任务栈优先返回可见应用会误判，必须由窗口 Z 序确认桌面真的在前。
+        val windows = """
+            Window #0 Window{aaa u0 DexTaskbarWindow}:
+              mDisplayId=137
+              mOwnerUid=10142 package=com.sec.android.app.launcher
+              mAttrs={(0,0)(fillx56) ty=NAVIGATION_BAR_PANEL}
+              isVisible=true
+            Window #1 Window{ccc u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher}:
+              mDisplayId=137
+              mOwnerUid=10142 package=com.sec.android.app.launcher
+              mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+              isVisible=true
+            Window #2 Window{bbb u0 com.baidu.naviauto/com.baidu.naviauto.MapsActivity}:
+              mDisplayId=137
+              mOwnerUid=10234 package=com.baidu.naviauto
+              mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION}
+              isVisible=true
+        """.trimIndent()
+        val state = ProjectedActivityDiagnostics.overlayState(windows, 137)
+        assertTrue(state.desktopInFront == true)
     }
 
     @Test fun detectsLauncherDexNotificationPotPanelOnProjectedDisplay() {

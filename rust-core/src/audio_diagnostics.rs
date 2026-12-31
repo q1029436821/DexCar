@@ -2,7 +2,7 @@
 use crate::{bplist::{self, Value}, buffered_ownership::Ownership, emit_log, timing::monotonic_nanos};
 use parking_lot::Mutex;
 use std::os::fd::AsRawFd;
-use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, sync::{Arc, Weak, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{collections::VecDeque, io, net::{IpAddr, SocketAddr}, sync::{Arc, Weak, atomic::{AtomicU32, AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tokio::{net::UdpSocket, sync::{mpsc, watch}};
 
 const CACHE_PACKETS: usize = 32;
@@ -501,6 +501,17 @@ pub(crate) struct RtpPosition {
     written:AtomicU64,
     pub(crate) box_sync: std::sync::OnceLock<Mutex<Option<BoxSync>>>,
     receiver:Mutex<Option<(u64,u64,crate::audio_clock::ReceiverReading)>>,
+    receiver_clock:Mutex<ReceiverClock>,
+    // Smoothed receiver playback rate in milli-frames per phone monotonic second.
+    // Zero means no valid estimate yet; the mixer then keeps the negotiated rate.
+    receiver_rate_milli:AtomicU32,
+}
+
+#[derive(Debug, Default)]
+struct ReceiverClock {
+    generation:Option<u64>,
+    baseline_sample:u32,
+    baseline_ns:u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -512,7 +523,10 @@ pub(crate) struct BoxSync {
 }
 
 impl Default for RtpPosition {
-    fn default() -> Self { Self {written:AtomicU64::new(u64::MAX),box_sync:Default::default(),receiver:Mutex::new(None)} }
+    fn default() -> Self { Self {
+        written:AtomicU64::new(u64::MAX),box_sync:Default::default(),receiver:Mutex::new(None),
+        receiver_clock:Mutex::new(ReceiverClock::default()),receiver_rate_milli:AtomicU32::new(0),
+    } }
 }
 
 impl RtpPosition {
@@ -530,6 +544,42 @@ impl RtpPosition {
     pub(crate) fn receiver_reading(&self, losses:u64)->Option<crate::audio_clock::ReceiverReading> {
         // This is diagnostic only. A busy feedback writer must not delay the audio pump.
         self.receiver.try_lock()?.as_ref().filter(|(generation,_,_)| *generation==losses).map(|(_,_,reading)| *reading)
+    }
+
+    /// Measure how many receiver sample units the car consumes per phone
+    /// monotonic second. The car's own feedback timestamp uses its local clock,
+    /// so only the phone receive time exposes clock drift between the two ends.
+    /// Consecutive feedback samples are ~1 s apart; a receiver pause, a
+    /// playhead jump (buffer shed), or a delayed feedback falls outside the
+    /// plausible band and only restarts the baseline without touching the
+    /// smoothed estimate.
+    fn observe_receiver_clock(&self, generation:u64, sample:u32, now_ns:u64, nominal_rate:u32) {
+        if nominal_rate == 0 { return; }
+        let mut clock = self.receiver_clock.lock();
+        if clock.generation != Some(generation) {
+            *clock = ReceiverClock { generation:Some(generation), baseline_sample:sample, baseline_ns:now_ns };
+            return;
+        }
+        let elapsed_ns = now_ns.saturating_sub(clock.baseline_ns);
+        let frames = i64::from(sample.wrapping_sub(clock.baseline_sample));
+        clock.baseline_sample = sample;
+        clock.baseline_ns = now_ns;
+        if frames <= 0 || !(200_000_000..=3_000_000_000).contains(&elapsed_ns) { return; }
+        let hz = frames as f64 * 1e9 / elapsed_ns as f64;
+        let nominal = f64::from(nominal_rate);
+        let target_milli = (hz * 1000.0).round() as u32;
+        let low = (nominal * 0.97 * 1000.0) as u32;
+        let high = (nominal * 1.03 * 1000.0) as u32;
+        if !(low..=high).contains(&target_milli) { return; }
+        let previous = self.receiver_rate_milli.load(Ordering::Relaxed);
+        let next = if previous == 0 { target_milli } else {
+            ((u64::from(previous) * 7 + u64::from(target_milli)) / 8) as u32
+        };
+        self.receiver_rate_milli.store(next, Ordering::Relaxed);
+    }
+
+    pub(crate) fn receiver_rate_milli(&self) -> u32 {
+        self.receiver_rate_milli.load(Ordering::Acquire)
     }
 }
 
@@ -760,10 +810,14 @@ impl FeedbackTrace {
                             let rate=feedback_rate(stream);
                             if rate.is_none_or(|rate| (0.95*f64::from(target.rate)..=1.05*f64::from(target.rate)).contains(&rate)) {
                                 if let (Some(position),Some(sample))=(position.upgrade(),feedback_sample_time(stream)) {
+                                    let received_ns=monotonic_nanos();
+                                    if matches!(target.stream_type,100|102) {
+                                        position.observe_receiver_clock(*generation,sample,received_ns,target.rate);
+                                    }
                                     // Feedback processing runs on the control worker, never the media pump.
                                     let mut latest=position.receiver.lock();
                                     if latest.as_ref().is_none_or(|(old_generation,old_request,_)| *old_generation<*generation || *old_generation==*generation && *old_request<*request_ns) {
-                                        *latest=Some((*generation,*request_ns,crate::audio_clock::ReceiverReading {sample,mono_ns:monotonic_nanos(),request_ns:*request_ns}));
+                                        *latest=Some((*generation,*request_ns,crate::audio_clock::ReceiverReading {sample,mono_ns:received_ns,request_ns:*request_ns}));
                                     }
                                 }
                             }
@@ -1456,5 +1510,30 @@ mod tests {
         assert_eq!(clock.estimate(&stream(96_000, 31_000_000_000), 48_000), Some((48_000.0, 0)));
         assert_eq!(clock.estimate(&stream(0, 1_000_000_000), 48_000), None);
         assert_eq!(clock.estimate(&stream(48_000, 2_000_000_000), 48_000), Some((48_000.0, 0)));
+    }
+
+    #[test]
+    fn receiver_consumption_rate_ignores_playhead_jumps_and_follows_drift() {
+        let position = RtpPosition::default();
+        let second = 1_000_000_000u64;
+        position.observe_receiver_clock(1, 0, 10 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), 0);
+        // 47,800 frames per phone second: receiver runs ~0.42% slow.
+        position.observe_receiver_clock(1, 47_800, 11 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), 47_800_000);
+        // Receiver sheds its buffer and jumps the playhead by ~0.9 s: ignore it.
+        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000, 12 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), 47_800_000);
+        // Next normal sample keeps estimating; EMA moves only 1/8 of the way.
+        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000 + 47_700, 13 * second, 48_000);
+        assert!(position.receiver_rate_milli() < 47_800_000);
+        assert!(position.receiver_rate_milli() > 47_780_000);
+        // Paused playback (unchanged sample) must not corrupt the estimate.
+        let frozen = position.receiver_rate_milli();
+        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000 + 47_700, 14 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), frozen);
+        // A new ownership generation restarts the baseline, not the estimate.
+        position.observe_receiver_clock(2, 1_000, 15 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), frozen);
     }
 }

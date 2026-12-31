@@ -1169,6 +1169,62 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
         // 更短意味着车机上点任务栏几乎立即响应（每次点击晚 120ms 是用户能明显感知的延迟）。
         mouseGesture(displayId, x, y, MotionEvent.BUTTON_PRIMARY, holdMs = 40)
 
+    /** 鼠标左键拖放：DeX 桌面小组件列表只接受鼠标按住拖动，触摸长按会被忽略。 */
+    override fun mouseDrag(displayId: Int, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int): String {
+        if (displayId <= 0 || !displays.containsKey(displayId)) return "ERR display missing"
+        if (!ensureInput()) return "ERR $inputError"
+        val hover = synchronized(lock) { injectMouseHover(displayId, x1, y1) }
+        if (!hover.ok) return MouseHoverSequence.reply(hover, inputError)
+        val downTime = SystemClock.uptimeMillis()
+        fun setActionButton(ev: MotionEvent, button: Int): String? = runCatching {
+            MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType).invoke(ev, button)
+            null
+        }.getOrElse { it.message ?: "setActionButton failed" }
+        fun sendMouse(action: Int, x: Int, y: Int, buttons: Int, actionButton: Int? = null): String? {
+            val ev = mouseEvent(x, y, downTime, action, buttons)
+            if (actionButton != null) {
+                val err = setActionButton(ev, actionButton)
+                if (err != null) {
+                    ev.recycle()
+                    return err
+                }
+            }
+            return if (sendAsync(displayId, ev)) null else inputError.ifBlank { "inject failed" }
+        }
+        var error: String? = synchronized(lock) {
+            sendMouse(MotionEvent.ACTION_DOWN, x1, y1, MotionEvent.BUTTON_PRIMARY)
+                ?: sendMouse(MotionEvent.ACTION_BUTTON_PRESS, x1, y1, MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_PRIMARY)
+        }
+        if (error == null) {
+            // Launcher 小组件选择器先要按住约 300ms 进入拖拽，再移动；立刻移动会被当成普通滑动。
+            SystemClock.sleep(400)
+            val steps = (durationMs.coerceIn(100, 5000) / 20).coerceIn(4, 120)
+            for (i in 1..steps) {
+                val f = i.toFloat() / steps
+                val x = kotlin.math.round(x1 + (x2 - x1) * f).toInt()
+                val y = kotlin.math.round(y1 + (y2 - y1) * f).toInt()
+                val moveErr = synchronized(lock) {
+                    sendMouse(MotionEvent.ACTION_MOVE, x, y, MotionEvent.BUTTON_PRIMARY)
+                }
+                if (moveErr != null) {
+                    error = moveErr
+                    break
+                }
+                SystemClock.sleep(16)
+            }
+        }
+        val endError = synchronized(lock) {
+            if (error == null) {
+                sendMouse(MotionEvent.ACTION_BUTTON_RELEASE, x2, y2, 0, MotionEvent.BUTTON_PRIMARY)
+                    ?: sendMouse(MotionEvent.ACTION_UP, x2, y2, 0)
+            } else {
+                sendMouse(MotionEvent.ACTION_UP, x2, y2, 0)
+                error
+            }
+        }
+        return if (endError == null) "OK" else "ERR $endError"
+    }
+
     /**
      * 普通 App 进程在 Android 14+ 调 WallpaperManager.getWallpaperFile 会直接
      * SecurityException（没有 READ_WALLPAPER_INTERNAL）。本服务运行在 shell UID，
@@ -1672,12 +1728,16 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                             "grep -E '^Display #|\\* Task\\{|^ *CurrentConfiguration=\\{'",
                     ),
                 )
-                val text = process.inputStream.bufferedReader().use { it.readText() }
-                runCatching { process.errorStream.close() }
-                if (!process.waitFor(4, TimeUnit.SECONDS)) {
-                    process.destroy()
+                try {
+                    val text = process.inputStream.bufferedReader().use { it.readText() }
+                    if (!process.waitFor(4, TimeUnit.SECONDS)) {
+                        process.destroy()
+                    }
+                    text
+                } finally {
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.errorStream.close() }
                 }
-                text
             }.getOrNull().orEmpty()
             if (dump.isBlank()) return
             val selfPkg = staticAppContext?.packageName
@@ -1692,8 +1752,13 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
             for (pkg in targets) {
                 runCatching {
                     val stopProcess = Runtime.getRuntime().exec(arrayOf("am", "force-stop", pkg))
-                    if (!stopProcess.waitFor(3, TimeUnit.SECONDS)) {
-                        stopProcess.destroy()
+                    try {
+                        if (!stopProcess.waitFor(3, TimeUnit.SECONDS)) {
+                            stopProcess.destroy()
+                        }
+                    } finally {
+                        runCatching { stopProcess.inputStream.close() }
+                        runCatching { stopProcess.errorStream.close() }
                     }
                 }.onFailure { Log.w(TAG, "force-stop $pkg failed: $it") }
             }
@@ -1719,9 +1784,14 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
                     arrayOf("settings", "put", "global", OVERLAY_SETTING_KEY, value)
                 }
                 val process = Runtime.getRuntime().exec(cmd)
-                val done = process.waitFor(3, TimeUnit.SECONDS)
-                if (!done) { process.destroy(); "ERR settings timeout" }
-                else if (process.exitValue() == 0) "exec" else "ERR settings exit=${process.exitValue()}"
+                try {
+                    val done = process.waitFor(3, TimeUnit.SECONDS)
+                    if (!done) { process.destroy(); "ERR settings timeout" }
+                    else if (process.exitValue() == 0) "exec" else "ERR settings exit=${process.exitValue()}"
+                } finally {
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.errorStream.close() }
+                }
             }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
         }
 

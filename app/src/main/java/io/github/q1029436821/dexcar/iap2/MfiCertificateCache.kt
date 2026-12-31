@@ -42,7 +42,8 @@ internal object MfiCertificateCache {
     private fun prefs(context: Context?) = context?.getSharedPreferences(FILE,Context.MODE_PRIVATE)
     private fun entries(context: Context?): Map<String,String> = prefs(context)?.all?.mapNotNull { (k,v) -> (v as? String)?.let { k to it } }?.toMap() ?: memory.toMap()
     private fun remove(context: Context?, key: String) {
-        if (context==null) memory.remove(key) else prefs(context)!!.edit().remove(key).apply()
+        val store = prefs(context)
+        if (store == null) memory.remove(key) else store.edit().remove(key).apply()
     }
     @Synchronized fun load(context: Context?, peer: String?, serial: ByteArray, now: Long = System.currentTimeMillis()): ByteArray? {
         val key=key(peer) ?: return null
@@ -68,8 +69,9 @@ internal object MfiCertificateCache {
         val all=entries(context).toMutableMap().also { it[key]=encoded }
         val evicted=all.entries.sortedBy { it.value.substringBefore('|').toLongOrNull() ?: Long.MIN_VALUE }
             .take((all.size-MAX_ENTRIES).coerceAtLeast(0)).map { it.key }
-        if (context==null) { memory[key]=encoded;evicted.forEach(memory::remove) }
-        else prefs(context)!!.edit().putString(key,encoded).also { edit -> evicted.forEach(edit::remove) }.apply()
+        val store = prefs(context)
+        if (store == null) { memory[key]=encoded;evicted.forEach(memory::remove) }
+        else store.edit().putString(key,encoded).also { edit -> evicted.forEach(edit::remove) }.apply()
         return true
     }
     @Synchronized fun forget(context: Context?, peer: String?) { key(peer)?.let { remove(context,it) } }

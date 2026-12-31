@@ -46,7 +46,7 @@ object CarUiSettings {
         ).toSet()
         recentProjectionPackage = p.getString("recent_projection_package", "").orEmpty()
         themeMode = runCatching {
-            CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name)!!)
+            CarThemeMode.valueOf(p.getString("theme_mode", CarThemeMode.AUTO.name) ?: CarThemeMode.AUTO.name)
         }.getOrDefault(CarThemeMode.AUTO)
         drivingMode = CarDrivingMode.fromPreference(p.getString("driving_mode", null))
         wallpaper = CarWallpapers.fromId(p.getString("wallpaper", CarWallpaper.GUANGYING.id))

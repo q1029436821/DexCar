@@ -1027,7 +1027,12 @@ async fn audio_pump(
     let mut gain: f32 = 1.0;
     // Skip elapsed send slots. Queued music is consumed one block per tick.
     let mut mix_rate = TARGET_RATE;
-    let mut tick = crate::audio_pacing::interval(mix_rate);
+    // Actual pacing clock. It starts at the negotiated rate and follows the
+    // car receiver's measured consumption rate (a fraction of a percent) so
+    // the receiver never accumulates a large buffer and sheds it as an
+    // audible jump.
+    let mut pace_rate = mix_rate;
+    let mut tick_due = tokio::time::Instant::now();
     let mut sync_tick = tokio::time::interval(Duration::from_secs(1));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // 发包速率自测：每秒记一行，联调时能直接看出节拍对不对。
@@ -1076,14 +1081,27 @@ async fn audio_pump(
         }
         if let Some(rate) = out.as_ref().map(AudioOut::sample_rate).filter(|&rate| rate != mix_rate) {
             mix_rate = rate;
+            pace_rate = rate;
+            tick_due = tokio::time::Instant::now();
             emit_log(&format!("AUDIO: mixer clock set to negotiated {rate}Hz"));
-            tick = crate::audio_pacing::interval(rate);
             // Samples prepared before SETUP belong to the previous clock.
             clear_media_pcm(&mut media_mix, &mut media_remain, &mut media_queue_trace);
             tts_mix.clear(); tts_remain.clear();
             voice.mix.clear(); voice.remain.clear();
             if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
             duck_hold = 0;
+        }
+        if let Some(milli) = out.as_ref().and_then(AudioOut::receiver_rate_milli) {
+            let desired = ((u64::from(milli) + 500) / 1000) as u32;
+            let low = (u64::from(mix_rate) * 97 / 100) as u32;
+            let high = (u64::from(mix_rate) * 103 / 100) as u32;
+            let desired = desired.clamp(low, high);
+            if desired.abs_diff(pace_rate) >= 2 {
+                pace_rate = desired;
+                emit_log(&format!("AUDIO-CLOCK: paceRate={}Hz receiverRate={}.{:03}Hz", pace_rate, milli / 1000, milli % 1000));
+            }
+        } else if pace_rate != mix_rate {
+            pace_rate = mix_rate;
         }
         if std::mem::take(&mut inherit_startup_media) {
             if out.as_ref().is_some_and(AudioOut::supports_main_recovery) {
@@ -1270,10 +1288,10 @@ async fn audio_pump(
                     };
                     let queue=if kind==crate::aux_setup::Kind::Speech {&mut voice.mix} else {&mut tts_mix};
                     // A failed independent setup hands us one buffered 48 kHz stereo clip.
-                    if mix_rate == 48000 { queue.extend(samples); }
+                    if pace_rate == 48000 { queue.extend(samples); }
                     else {
                         let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
-                        PcmToStereo::default().push(&pcm,48000,2,mix_rate,queue);
+                        PcmToStereo::default().push(&pcm,48000,2,pace_rate,queue);
                     }
                     let overflow = trim_mixed_pcm(queue, limit);
                     if overflow != 0 {
@@ -1293,7 +1311,7 @@ async fn audio_pump(
                 Some(SourceEvent::VoiceAudioData {rate,channels,data}) => {
                     let accepted=match auxiliary.push(crate::aux_setup::Kind::Speech,rate,channels,&data) {
                         crate::aux_audio::Route::Mix => {
-                            let overflow = voice.push(rate, channels, &data, mix_rate, hold_mixed_voice);
+                            let overflow = voice.push(rate, channels, &data, pace_rate, hold_mixed_voice);
                             if overflow.is_some_and(|frames| frames != 0) {
                                 if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
                             }
@@ -1432,7 +1450,7 @@ async fn audio_pump(
                         select_audio_clock(&mut clock_window, out.as_ref(), paused, clock_source_epoch, &mut clock_source_frames,
                             crate::audio_clock::MediaQueue { generation: mixed_generation, rate: mix_rate, frames: media_mix.len()/2 });
                         if clock_window.scope().is_none_or(|scope| scope.owned && mixed_generation == Some(scope.generation)) {
-                            clock_source_frames.observe_pcm(data.len(), incoming_fmt, mix_rate);
+                            clock_source_frames.observe_pcm(data.len(), incoming_fmt, pace_rate);
                         }
                         let dispatch_age = intake.saturating_duration_since(received_at);
                         pacing.costs.pcm_dispatch.observe(crate::audio_pacing::StageSpan::from_end(
@@ -1454,7 +1472,7 @@ async fn audio_pump(
                                 ownership.map(|grant| grant.losses), incoming_fmt, data.len());
                             if !data.is_empty() && (1..=2).contains(&source_channels) {
                                 media_fmt = incoming_fmt;
-                                media_remain.skip_input(data.len(), source_rate, source_channels, mix_rate);
+                                media_remain.skip_input(data.len(), source_rate, source_channels, pace_rate);
                                 media_queue_trace.clear_resampler_history();
                                 media_queue_trace.note_splice();
                             }
@@ -1481,9 +1499,9 @@ async fn audio_pump(
                     let queued_before = mix.len();
                     let mut converted_frames = 0;
                     if tts {
-                        remain.push(&data, fmt.0, fmt.1, mix_rate, mix);
+                        remain.push(&data, fmt.0, fmt.1, pace_rate, mix);
                     } else {
-                        remain.push_timed(&data, fmt.0, fmt.1, mix_rate, mix, received_at, &mut media_source_spans);
+                        remain.push_timed(&data, fmt.0, fmt.1, pace_rate, mix, received_at, &mut media_source_spans);
                         converted_frames = (mix.len() - queued_before) / 2;
                         // Retain resampler phase across SETUP. Drop any later output that
                         // still depends on a source fragment expired at installation.
@@ -1527,7 +1545,8 @@ async fn audio_pump(
                     pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
                 }
             }
-            scheduled = tick.tick() => {
+            _ = tokio::time::sleep_until(tick_due) => {
+                let scheduled = tick_due;
                 if let Some(sender) = out.as_mut().filter(|sender|
                     initial_output && sender.suppresses_buffered_player_flush() && sender.packets_sent() == 0) {
                     // A cut can arrive after sender installation, while the mixer event
@@ -1559,11 +1578,15 @@ async fn audio_pump(
                     if let Some(sender) = out.as_mut() { sender.invalidate_pcm_auxiliary_retry(); }
                 }
                 let wake_ns = crate::timing::monotonic_nanos();
-                let missed=crate::audio_pacing::missed_source_frames(scheduled,now,mix_rate);
+                let missed=crate::audio_pacing::missed_source_frames(scheduled,now,pace_rate);
+                // Advance the pacing clock before any await or early continue in
+                // this branch so the next tick keeps the negotiated period.
+                let missed_slots = (missed / SPF as u64).min(1_000_000) as u32;
+                tick_due = scheduled + crate::audio_pacing::period(pace_rate) * (missed_slots + 1);
                 let late = now.saturating_duration_since(scheduled);
                 let realtime = out.as_ref().is_some_and(|a| matches!(a.stream_type(), 100 | 102));
                 let mut ready_media = media_mix.len() / 2;
-                let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, mix_rate);
+                let current_due = crate::audio_pacing::current_pcm_due(scheduled.into_std(), missed, pace_rate);
                 let nbt_handover_gap = ownership.and_then(|state| out.as_ref()?.nbt_regained_at(state))
                     .is_some_and(|regained| scheduled.into_std() < regained);
                 let (recovered, skipped, discard, first_due) = if missed > 0 && nbt_handover_gap {
@@ -1575,7 +1598,7 @@ async fn audio_pump(
                     let recent = if late >= crate::audio_pacing::RECOVERY_DEADLINE {
                         media_queue_trace.recent_frames(ready_media, now.into_std())
                     } else { 0 };
-                    let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), mix_rate, ready_media, recent);
+                    let plan = crate::audio_pacing::plan_recovery(scheduled.into_std(), now.into_std(), pace_rate, ready_media, recent);
                     (plan.recovered, plan.skipped, plan.discard, plan.first_due)
                 } else { (0, missed, missed.min(ready_media as u64) as usize, current_due) };
                 let recovery_deadline = (recovered != 0).then(|| first_due + crate::audio_pacing::RECOVERY_DEADLINE);
@@ -1606,11 +1629,11 @@ async fn audio_pump(
                 let navigation_independent = auxiliary.independent(crate::aux_setup::Kind::Navigation);
                 let (clear_mixed_voice, tail) = auxiliary.speech_mix_tick();
                 if let Some(mut tail) = tail.filter(|_| !voice.discarded_reply) {
-                    if mix_rate == 48000 {
+                    if pace_rate == 48000 {
                         voice.mix.append(&mut tail);
                     } else {
                         let pcm: Vec<_> = tail.into_iter().flat_map(i16::to_le_bytes).collect();
-                        PcmToStereo::default().push(&pcm, 48000, 2, mix_rate, &mut voice.mix);
+                        PcmToStereo::default().push(&pcm, 48000, 2, pace_rate, &mut voice.mix);
                     }
                     let limit = voice.queue_limit(mix_rate, hold_mixed_voice);
                     pacing.dropped.voice_overflow += trim_mixed_pcm(&mut voice.mix, limit) as u64;

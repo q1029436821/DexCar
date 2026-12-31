@@ -643,7 +643,7 @@ internal class CarHfpAudio(context: Context, private val address: String, privat
     }
 
     override fun close() {
-        if (registered) app.unregisterReceiver(receiver)
+        if (registered) runCatching { app.unregisterReceiver(receiver) }
         val release = synchronized(lock) {
             closed = true
             headset?.proxy.also { headset = null }

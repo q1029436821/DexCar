@@ -255,13 +255,18 @@ class DexWindowControlParseTest {
                   mBounds=Rect(0, 0 - 1280, 720)
                   topResumedActivity=ActivityRecord{83329166 u0 com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher t7774}
         """.trimIndent()
-        val task = DexWindowControl.parseTopTaskFromActivities(dump, 9)
+        val snapshot = DexWindowControl.parseTaskSnapshotFromActivities(dump, 9)
+        val task = snapshot.top
         assertEquals(7778, task?.taskId)
         assertEquals("com.ss.android.ugc.aweme", task?.packageName)
         assertEquals("freeform", task?.mode)
         assertEquals(1280, task?.right)
         assertEquals(664, task?.bottom)
         assertFalse(DexWindowControl.isLauncherHome(task))
+        // 第二个仍可见的自由窗口也必须保留，并且顺序按 Z 序（顶层在前）。
+        assertEquals(listOf(7778, 7777), snapshot.visibleFreeforms.map { it.taskId })
+        assertEquals(listOf(1280, 1165), snapshot.visibleFreeforms.map { it.right })
+        assertEquals(listOf(664, 635), snapshot.visibleFreeforms.map { it.bottom })
     }
 
     @Test

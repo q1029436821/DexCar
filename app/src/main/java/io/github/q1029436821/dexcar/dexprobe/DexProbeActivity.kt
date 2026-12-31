@@ -49,6 +49,7 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
     private var probeDpi = 280
     private var barHeightPx = 56
     private var watchJob: Job? = null
+    private var lastTopTaskId: Int? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -180,34 +181,50 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
     private suspend fun pollOnce() {
         val id = displayId
         if (id <= 0) return
-        val task = DexWindowControl.topTaskFast(id)
+        val snapshot = DexWindowControl.taskSnapshotFast(id)
+        val task = snapshot?.top
         if (task == null) {
             if (compositor != null) {
                 DexDisplayState.setDesktopVisible(true)
                 DexWindowChrome.hide("probe_no_task")
-                DexDisplayState.setFreeformBounds(null)
+                DexDisplayState.setFreeformWindows(emptyList())
                 compositor?.requestRender()
             }
             return
         }
+        if (lastTopTaskId != task.taskId) {
+            lastTopTaskId = task.taskId
+            DexDisplayState.bumpMaskTransition()
+        }
         if (DexWindowControl.isLauncherHome(task)) {
             DexDisplayState.setDesktopVisible(true)
             DexWindowChrome.hide("probe_desktop")
-            DexDisplayState.setFreeformBounds(null)
+            DexDisplayState.setFreeformWindows(emptyList())
         } else if (DexWindowControl.isRecentsTask(task)) {
             DexWindowChrome.hide("probe_recents")
             DexDisplayState.setDesktopVisible(false)
-            DexDisplayState.setFreeformBounds(null)
+            DexDisplayState.setFreeformWindows(emptyList())
         } else if (task.mode == "freeform" && task.right > task.left && task.bottom > task.top) {
             DexDisplayState.setDesktopVisible(false)
             val bounds = runCatching {
                 DexWindowChrome.syncTask(applicationContext, task, probeWidth, probeHeight, barHeightPx)
             }.getOrNull()
-            DexDisplayState.setFreeformBounds(bounds)
+            val others = snapshot.visibleFreeforms
+                .filter {
+                    it.taskId != task.taskId && it.mode == "freeform" &&
+                        it.right > it.left && it.bottom > it.top
+                }
+                .map { DexDisplayState.WindowBounds(it.left, it.top, it.right, it.bottom) }
+            val masks = if (bounds != null && bounds.right > bounds.left && bounds.bottom > bounds.top) {
+                (listOf(bounds) + others).distinct()
+            } else {
+                others
+            }
+            DexDisplayState.setFreeformWindows(masks)
         } else {
             DexDisplayState.setDesktopVisible(false)
             DexWindowChrome.hide("probe_not_freeform")
-            DexDisplayState.setFreeformBounds(null)
+            DexDisplayState.setFreeformWindows(emptyList())
         }
         compositor?.requestRender()
     }
@@ -309,6 +326,28 @@ class DexProbeActivity : Activity(), SurfaceHolder.Callback {
                 val result = runCatching { SpikeShell.consoleKey(id, key, 0) }
                     .getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
                 Log.i("DexProbe", "onNewIntent consoleKey display=$id key=$key result=$result")
+            }
+        }
+        if (cmd.getBooleanExtra("rc", false)) {
+            val x = cmd.getIntExtra("rcx", 500)
+            val y = cmd.getIntExtra("rcy", 300)
+            scope.launch(Dispatchers.IO) {
+                val result = runCatching { SpikeShell.secondaryClick(id, x, y) }
+                    .getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+                Log.i("DexProbe", "onNewIntent secondaryClick display=$id at=$x,$y result=$result")
+            }
+        }
+        val mdrag = cmd.getStringExtra("mdrag")
+        if (!mdrag.isNullOrBlank()) {
+            val p = mdrag.split(',').map { it.trim().toIntOrNull() }
+            if (p.size >= 4 && p[0] != null && p[1] != null && p[2] != null && p[3] != null) {
+                val duration = p.getOrNull(4) ?: 800
+                scope.launch(Dispatchers.IO) {
+                    val result = runCatching {
+                        SpikeShell.mouseDrag(id, p[0]!!, p[1]!!, p[2]!!, p[3]!!, duration)
+                    }.getOrElse { "ERR ${it.javaClass.simpleName}: ${it.message}" }
+                    Log.i("DexProbe", "onNewIntent mouseDrag display=$id $mdrag result=$result")
+                }
             }
         }
         // 锁屏应用抽屉 / 自绘标题栏测试钩子：通过 adb am start 发 Intent 触发。

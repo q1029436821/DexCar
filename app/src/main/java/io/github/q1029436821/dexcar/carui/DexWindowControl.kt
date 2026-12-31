@@ -83,6 +83,18 @@ internal object DexWindowControl {
         /** 任务窗口左上角；与 right/bottom 一起用于判断自由窗口是否真的落在目标区域。 */
         val left: Int = 0,
         val top: Int = 0,
+        /** dumpsys 任务类型：standard / home / recents / undefined（容器）。 */
+        val taskType: String? = null,
+    )
+
+    /**
+     * 一次任务 dump 解析出的窗口快照：顶层任务 + 该副屏上所有可见自由窗口（按 Z 序）。
+     * 顶层用于决定桌面/应用模式与自绘标题栏；自由窗口列表用于壁纸合成器按并集抠黑，
+     * 不能只抠顶层一个矩形，否则下层仍可见的第二个应用会被整窗抠透明。
+     */
+    data class TaskSnapshot(
+        val top: DeckTask? = null,
+        val visibleFreeforms: List<DeckTask> = emptyList(),
     )
 
     private val stackTaskPattern = Regex(
@@ -118,6 +130,7 @@ internal object DexWindowControl {
     private val dumpTaskIntent = Regex("""\bI=([A-Za-z0-9_.]+)/([^\s}]+)""")
     private val dumpTaskApp = Regex("""\bA=\d+:([A-Za-z0-9_.]+)\b""")
     private val dumpTaskMode = Regex("""\bmode=(\w+)\b""")
+    private val dumpTaskTypePattern = Regex("""\btype=(\w+)\b""")
     private val dumpResumedActivity = Regex(
         """(?:topResumedActivity=|mResumedActivity:)\s*ActivityRecord\{[^}]*?\s([A-Za-z0-9_.$]+)/([^\s}]+)""",
     )
@@ -136,13 +149,21 @@ internal object DexWindowControl {
      * 同一 display 下可能存在多个任务，按 Display 段内顺序返回第一个 visible=true 的任务，
      * 并带上顶层 Resumed Activity 与 taskBounds，兼容 Android 16 三星真机格式。
      */
-    internal fun parseTopTaskFromActivities(out: String, displayId: Int): DeckTask? {
+    internal fun parseTopTaskFromActivities(out: String, displayId: Int): DeckTask? =
+        parseTaskSnapshotFromActivities(out, displayId).top
+
+    /**
+     * 单次解析目标副屏的顶层任务与全部可见自由窗口。除顶层外，Samsung DeX 多窗口下
+     * 其它仍显示在屏幕上的自由窗口也会标成 visible=true；壁纸合成器需要它们的完整矩形。
+     */
+    internal fun parseTaskSnapshotFromActivities(out: String, displayId: Int): TaskSnapshot {
         class Builder(
             val taskId: Int,
             var packageName: String,
             var activity: String?,
             val visible: Boolean,
             val mode: String?,
+            val taskType: String?,
         ) {
             var left: Int = 0
             var right: Int = 0
@@ -150,7 +171,7 @@ internal object DexWindowControl {
             var bottom: Int = 0
             var hasMBounds: Boolean = false
             var densityDpi: Int? = null
-            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi, left, top)
+            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi, left, top, taskType)
         }
 
         var display = -1
@@ -159,6 +180,7 @@ internal object DexWindowControl {
         var visibleApp: DeckTask? = null
         var visibleLauncher: DeckTask? = null
         var fallback: DeckTask? = null
+        val visibleFreeforms = mutableListOf<DeckTask>()
         fun flush() {
             val b = current ?: return
             current = null
@@ -176,8 +198,15 @@ internal object DexWindowControl {
                 } else if (visibleLauncher == null) {
                     visibleLauncher = task
                 }
-            } else if (visibleApp == null) {
-                visibleApp = task
+            } else {
+                if (visibleApp == null) visibleApp = task
+                val container = task.taskType == "undefined" || task.taskType == "home" || task.taskType == "recents"
+                if (!container && task.mode == "freeform" &&
+                    task.right > task.left && task.bottom > task.top &&
+                    task.packageName != SELF_PACKAGE &&
+                    visibleFreeforms.none { it.taskId == task.taskId }) {
+                    visibleFreeforms += task
+                }
             }
         }
         for (raw in out.lineSequence()) {
@@ -199,7 +228,8 @@ internal object DexWindowControl {
                     ?: ""
                 val visible = dumpTaskVisible.find(raw)?.groupValues?.get(1) != "false"
                 val mode = dumpTaskMode.find(raw)?.groupValues?.get(1)
-                current = Builder(id, pkg, intent?.groupValues?.get(2), visible, mode)
+                val type = dumpTaskTypePattern.find(raw)?.groupValues?.get(1)
+                current = Builder(id, pkg, intent?.groupValues?.get(2), visible, mode, type)
                 continue
             }
             val builder = current ?: continue
@@ -231,7 +261,19 @@ internal object DexWindowControl {
             }
         }
         flush()
-        return visibleRecents ?: visibleApp ?: visibleLauncher ?: fallback
+        val top = visibleRecents ?: visibleApp ?: visibleLauncher ?: fallback
+        val topIsAppFreeform = top != null &&
+            top.packageName != LAUNCHER_PACKAGE &&
+            top.packageName != SELF_PACKAGE &&
+            top.mode == "freeform" &&
+            top.right > top.left && top.bottom > top.top &&
+            top.taskType != "undefined" && top.taskType != "home" && top.taskType != "recents"
+        val freeforms = if (topIsAppFreeform) {
+            listOf(top) + visibleFreeforms.filter { it.taskId != top!!.taskId }
+        } else {
+            visibleFreeforms
+        }
+        return TaskSnapshot(top, freeforms)
     }
 
     private const val SELF_PACKAGE = "io.github.q1029436821.dexcar"
@@ -499,12 +541,15 @@ internal object DexWindowControl {
         return false
     }
 
-    /** 用过滤后的 `dumpsys activity activities` 轻量读取副屏最上层任务，含 taskId 和真实 bounds。 */
-    suspend fun topTaskFast(displayId: Int): DeckTask? {
+    /** 一次过滤 dump 同时拿到顶层任务和全部可见自由窗口，供轮询循环做多窗口蒙版。 */
+    suspend fun taskSnapshotFast(displayId: Int): TaskSnapshot? {
         val out = runCatching { ShizukuTools.exec(TASK_DUMP_COMMAND, 4_000).out }.getOrNull()
             ?: return null
-        return parseTopTaskFromActivities(out, displayId)
+        return parseTaskSnapshotFromActivities(out, displayId)
     }
+
+    /** 用过滤后的 `dumpsys activity activities` 轻量读取副屏最上层任务，含 taskId 和真实 bounds。 */
+    suspend fun topTaskFast(displayId: Int): DeckTask? = taskSnapshotFast(displayId)?.top
 
     /**
      * `am stack list` 中同一 displayId 可能出现多个 RootTask：顶部可见任务在前，

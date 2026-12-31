@@ -10,7 +10,7 @@ import org.junit.Test
 class DexWindowProfilePolicyTest {
     @Test
     fun wechat_defaultsToPortraitWindowAndClampsNormalWidth() {
-        assertEquals(422, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.WECHAT_PACKAGE, 1280))
+        assertEquals(320, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.WECHAT_PACKAGE, 1280))
         assertEquals(640, DexWindowProfilePolicy.maxNormalWidthPx(DexWindowProfilePolicy.WECHAT_PACKAGE, 1280))
 
         // 即使系统给出几乎铺满的任务边界，微信首次也直接给 480 宽的竖向窗口（居中）。
@@ -37,29 +37,36 @@ class DexWindowProfilePolicyTest {
         )
         assertEquals(640, DexWindowChromeLayout.width(clampedWide))
 
-        // 存得太窄（300px）会被撑回最小宽度 422。
+        // 存得太窄（300px）会被撑回全局最小宽度 320，而不是旧版微信专有的 422。
         val tooNarrowSaved = WindowBounds(0, 0, 300, 500)
         val clampedNarrow = DexWindowProfilePolicy.targetVisual(
             DexWindowProfilePolicy.WECHAT_PACKAGE, task, 1280, 720, 56, 40, tooNarrowSaved,
         )
-        assertEquals(422, DexWindowChromeLayout.width(clampedNarrow))
+        assertEquals(320, DexWindowChromeLayout.width(clampedNarrow))
         assertTrue(clampedNarrow.left >= 0 && clampedNarrow.right <= 1280)
     }
 
     @Test
-    fun neteaseAndDouyin_haveMinWidthsAndOtherAppsUseGlobalDefault() {
-        assertEquals(666, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.NETEASE_PACKAGE, 1280))
+    fun neteaseAndDouyin_allowPhonePortraitMinWidthAndOtherAppsUseGlobalDefault() {
+        assertEquals(320, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.NETEASE_PACKAGE, 1280))
         assertEquals(1280, DexWindowProfilePolicy.maxNormalWidthPx(DexWindowProfilePolicy.NETEASE_PACKAGE, 1280))
-        assertEquals(640, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.DOUYIN_PACKAGE, 1280))
+        assertEquals(320, DexWindowProfilePolicy.minWidthPx(DexWindowProfilePolicy.DOUYIN_PACKAGE, 1280))
         assertEquals(320, DexWindowProfilePolicy.minWidthPx("com.example.other", 1280))
         assertEquals(1280, DexWindowProfilePolicy.maxNormalWidthPx("com.example.other", 1280))
 
-        // 网易云系统默认给 600 宽也不允许缩到 666 以下。
+        // 网易云系统默认给 600 宽保持 600，不再被旧版 666 最小宽度撑大。
         val task = WindowBounds(40, 40, 640, 640)
         val visual = DexWindowProfilePolicy.targetVisual(
             DexWindowProfilePolicy.NETEASE_PACKAGE, task, 1280, 720, 56, 40, null,
         )
-        assertEquals(666, DexWindowChromeLayout.width(visual))
+        assertEquals(600, DexWindowChromeLayout.width(visual))
+
+        // 已保存的手机竖屏窗口（320×660，宽高比约 9:18.6）可以原样恢复，不会被最小宽度撑宽。
+        val portrait = WindowBounds(40, 0, 360, 660)
+        val restored = DexWindowProfilePolicy.targetVisual(
+            DexWindowProfilePolicy.NETEASE_PACKAGE, task, 1280, 720, 56, 40, portrait,
+        )
+        assertEquals(portrait, restored)
     }
 
     @Test
@@ -82,7 +89,7 @@ class DexWindowProfilePolicyTest {
         assertEquals(640, DexWindowChromeLayout.width(wide))
         assertTrue(wide.right <= 1280)
         val narrow = DexWindowProfilePolicy.sanitizeForSave(pkg, WindowBounds(0, 0, 100, 400), 1280, 720)
-        assertEquals(422, DexWindowChromeLayout.width(narrow))
+        assertEquals(320, DexWindowChromeLayout.width(narrow))
         val negative = DexWindowProfilePolicy.sanitizeForSave(pkg, WindowBounds(-200, -50, 500, 900), 1280, 720)
         assertEquals(0, negative.left)
         assertEquals(0, negative.top)

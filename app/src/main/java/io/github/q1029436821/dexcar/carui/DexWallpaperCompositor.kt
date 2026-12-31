@@ -35,7 +35,8 @@ import java.util.concurrent.TimeUnit
  * 系统 WMS 不会给虚拟屏创建壁纸窗口（`setBitmap` 能成功但永远不画），所以壁纸只能由 DexCar
  * 自己垫在 DeX 画面下面：VirtualDisplay 画到 SurfaceTexture，GL 里先铺壁纸，再把 DeX 帧
  * 叠上去；桌面模式下把 DeX 的纯黑背景 key 成透明，壁纸就会从桌面后面透出来。
- * 应用在前台时 key=0，画面保持原样（不会把应用里的黑色内容也抠掉）。
+ * 打开自由窗口时窗口内保持原样不透明，窗口外仍按桌面模式 key 黑底，这样桌面上的小组件和图标
+ * 不会被静态壁纸盖掉；只有没有壁纸或画面过渡时才整帧不透明输出。
  */
 class DexWallpaperCompositor private constructor(
     private val output: Surface,
@@ -44,6 +45,11 @@ class DexWallpaperCompositor private constructor(
 ) {
     private val thread = HandlerThread("dex-wallpaper").apply { start() }
     private val handler = Handler(thread.looper)
+    /** 顶层窗口结构切换（开第二个应用/切窗）时短暂关闭抠黑，等新窗口帧稳定后再按蒙版合成。 */
+    private var lastMaskTransitionSerial = 0L
+    private var maskSuppressUntilNs = 0L
+    private val maskRestore = Runnable { render() }
+    private val maskRects = FloatArray(MAX_MASKS * 4)
 
     private var eglDisplay: EGLDisplay? = null
     private var eglContext: EGLContext? = null
@@ -283,6 +289,7 @@ class DexWallpaperCompositor private constructor(
         callReady = false
         val latch = CountDownLatch(1)
         handler.post {
+            runCatching { handler.removeCallbacks(maskRestore) }
             runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
             runCatching { surfaceTexture?.release() }
             runCatching { inputSurface?.release() }
@@ -425,10 +432,25 @@ class DexWallpaperCompositor private constructor(
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-            val freeform = if (!DexDisplayState.desktopVisible) DexDisplayState.freeformBounds else null
-            val key = if (wallpaperReady && (DexDisplayState.desktopVisible || freeform != null)) 1f else 0f
+            val nowNs = System.nanoTime()
+            val transitionSerial = DexDisplayState.maskTransitionSerial
+            if (transitionSerial != lastMaskTransitionSerial) {
+                lastMaskTransitionSerial = transitionSerial
+                maskSuppressUntilNs = nowNs + MASK_TRANSITION_HOLD_MS * 1_000_000L
+                handler.removeCallbacks(maskRestore)
+                handler.postDelayed(maskRestore, MASK_TRANSITION_HOLD_MS + 20L)
+            }
+            val desktopVisible = DexDisplayState.desktopVisible
+            val hasFreeform = !desktopVisible && DexDisplayState.freeformMaskBounds.isNotEmpty()
+            // 过渡期间暂时不抠黑：整帧按原样不透明输出，避免旧帧/新帧交接时重叠区被蒙版挖黑。
+            val masks = if (hasFreeform && nowNs >= maskSuppressUntilNs) {
+                DexDisplayState.freeformMaskBounds.take(MAX_MASKS)
+            } else {
+                emptyList()
+            }
+            val key = if (wallpaperReady && (desktopVisible || masks.isNotEmpty())) 1f else 0f
             if (key > 0f) drawWallpaper()
-            drawDex(key, freeform)
+            drawDex(key, masks)
             if (chromeReady) drawChrome()
             if (overlayReady) drawOverlayTop()
             if (lockBarReady) drawLockBar()
@@ -572,7 +594,7 @@ class DexWallpaperCompositor private constructor(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
 
-    private fun drawDex(key: Float, window: DexDisplayState.WindowBounds?) {
+    private fun drawDex(key: Float, windows: List<DexDisplayState.WindowBounds>) {
         GLES20.glUseProgram(dexProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, dexTexture)
@@ -580,16 +602,21 @@ class DexWallpaperCompositor private constructor(
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(dexProgram, "uMatrix"), 1, false, texMatrix, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uKey"), key)
         GLES20.glUniform2f(GLES20.glGetUniformLocation(dexProgram, "uViewport"), width.toFloat(), height.toFloat())
-        if (window != null) {
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uHasWindow"), 1f)
-            GLES20.glUniform4f(
-                GLES20.glGetUniformLocation(dexProgram, "uWindowRect"),
-                window.left.toFloat(), window.top.toFloat(), window.right.toFloat(), window.bottom.toFloat(),
-            )
-        } else {
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(dexProgram, "uHasWindow"), 0f)
-            GLES20.glUniform4f(GLES20.glGetUniformLocation(dexProgram, "uWindowRect"), 0f, 0f, 0f, 0f)
+        val count = windows.size.coerceAtMost(MAX_MASKS)
+        maskRects.fill(0f)
+        for (i in 0 until count) {
+            val window = windows[i]
+            val base = i * 4
+            maskRects[base] = window.left.toFloat()
+            maskRects[base + 1] = window.top.toFloat()
+            maskRects[base + 2] = window.right.toFloat()
+            maskRects[base + 3] = window.bottom.toFloat()
         }
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(dexProgram, "uWindowCount"), count)
+        val rectsLoc = GLES20.glGetUniformLocation(dexProgram, "uWindowRects[0]").let {
+            if (it >= 0) it else GLES20.glGetUniformLocation(dexProgram, "uWindowRects")
+        }
+        GLES20.glUniform4fv(rectsLoc, MAX_MASKS, maskRects, 0)
         val pos = GLES20.glGetAttribLocation(dexProgram, "aPos")
         val tex = GLES20.glGetAttribLocation(dexProgram, "aTex")
         quad.position(0)
@@ -649,6 +676,10 @@ class DexWallpaperCompositor private constructor(
 
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        /** 同时保持不透明的自由窗口数量上限（One UI DeX 多窗口实际远低于此值）。 */
+        private const val MAX_MASKS = 8
+        /** 顶层窗口结构变化后的防闪黑过渡时长：等 SurfaceTexture 收到新窗口布局帧再恢复抠黑。 */
+        private const val MASK_TRANSITION_HOLD_MS = 300L
         private val QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
         private val UV = floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
         private val UV_DEX = floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
@@ -663,27 +694,37 @@ void main() {
     vTex = (uMatrix * vec4(aTex, 0.0, 1.0)).xy;
 }
 """
-        private const val DEX_FS = """
+        internal const val DEX_FS = """
 #extension GL_OES_EGL_image_external : require
 precision mediump float;
 varying vec2 vTex;
 uniform samplerExternalOES sTexture;
 uniform float uKey;
 uniform vec2 uViewport;
-uniform vec4 uWindowRect;
-uniform float uHasWindow;
+uniform vec4 uWindowRects[8];
+uniform int uWindowCount;
 void main() {
     vec4 c = texture2D(sTexture, vTex);
     float m = max(c.r, max(c.g, c.b));
-    // gl_FragCoord 原点在左下；转成副屏左上原点的像素坐标，判断当前像素是否在自由窗口内。
-    // 自由窗口模式：窗口内强制不透明（应用里的黑色不能被抠穿）；窗口外完全透明直接露壁纸，
-    // 不能再按亮度 key —— 否则叠在后面的其它应用/全屏任务有非黑内容时会从窗口四周漏出来。
+    // gl_FragCoord 原点在左下；转成副屏左上原点的像素坐标，判断当前像素是否在任一自由窗口内。
+    // 自由窗口模式：所有可见窗口内都强制不透明（应用里的黑色不能被抠穿）；只有所有窗口外
+    // 才透明露壁纸，这样同时开多个应用时下层窗口不会被单矩形蒙版抠没，重叠区也不会闪黑。
     vec2 p = vec2(gl_FragCoord.x, uViewport.y - gl_FragCoord.y);
-    float inside = step(uWindowRect.x, p.x) * step(p.x, uWindowRect.z) *
-        step(uWindowRect.y, p.y) * step(p.y, uWindowRect.w);
+    float inside = 0.0;
+    for (int i = 0; i < 8; i++) {
+        vec4 r = uWindowRects[i];
+        float hit = step(r.x, p.x) * step(p.x, r.z) *
+            step(r.y, p.y) * step(p.y, r.w);
+        float active = step(float(i) + 0.5, float(uWindowCount));
+        inside = max(inside, hit * active);
+    }
     float keyAlpha = step(0.02, m);
     float desktopAlpha = mix(1.0, keyAlpha, uKey);
-    float a = mix(desktopAlpha, inside, uHasWindow);
+    // 锁屏/多窗口下即使打开了自由窗口，桌面仍会画在窗口外；窗口外必须继续按桌面模式抠黑，
+    // 保留小组件和图标等非黑像素，不能直接把窗口外全部透明掉只露静态壁纸。
+    // 旧写法在存在自由窗口时直接用 inside 覆盖透明度，窗口外的小组件/图标被一起丢掉，
+    // 看起来就是打开应用后桌面小组件藏到了壁纸后面，点一下触发重绘才闪出来又消失。
+    float a = max(desktopAlpha, inside);
     gl_FragColor = vec4(c.rgb, a);
 }
 """

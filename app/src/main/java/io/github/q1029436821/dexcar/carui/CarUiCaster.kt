@@ -363,6 +363,10 @@ object CarUiCaster {
         var abrCaster: SpikeCaster? = null
         // 编码器在换场景/恢复主屏的 I 帧瞬间会超出目标码率；测到超限后先降档并静默 ABR 一段时间。
         var bitrateGuardUntil = 0L
+        // 切屏恢复保护只是 6 秒临时限速，到时要恢复到原目标码率；否则一次借屏就会把 6.5M 永久压到 4.5M。
+        var resumeRestoreBitrate = 0
+        var peakGuard: DexStreamPolicy.PeakBitrateGuard? = null
+        var lastPeakMeasureAt = 0L
         var keyguardHintCycle = -1L
         var previousUnlocked: Boolean? = null
         var lastLockState: String? = null
@@ -736,6 +740,13 @@ object CarUiCaster {
                     if (keyguardShowing) lockProbeUntil = uptime + 3_000
                     nextMapWindowProbe = 0L
                     previousKeyguard = keyguardShowing
+                    // 锁屏/解锁后任务栈里的 visible 标记会短暂保留旧值，立刻让 DeX 轮询按窗口
+                    // Z 序重算桌面状态；桌面原本就在最前时顺手刷新一次 launcher，避免小组件宿主被回收。
+                    DexDisplayState.requestTaskRefresh()
+                    if (keyguardShowing && dexActive && privateHome == null && id > 0 &&
+                        DexDisplayState.desktopVisible) {
+                        scope.launch { DexDisplay.refreshDesktopAfterLock(id) }
+                    }
                 }
                 MapController.updateMapPhoneLock(!unlocked, screenCycleChanged)
                 val homeDisplayStateNow = displays?.getDisplay(id)?.state
@@ -916,7 +927,9 @@ object CarUiCaster {
                                         if (c.updateBitrate(resumeCap)) {
                                             streamBitrate = resumeCap
                                             bitrateGuardUntil = now + 6_000L
-                                            log("CARUI-BITCAP: resume-guard bitrate=${previous / 1000}->${resumeCap / 1000}kbps holdMs=6000")
+                                            resumeRestoreBitrate = previous
+                                            peakGuard?.resetRecovery()
+                                            log("CARUI-BITCAP: resume-guard bitrate=${previous / 1000}->${resumeCap / 1000}kbps holdMs=6000 restoreTo=${previous / 1000}kbps")
                                         }
                                     }
                                     c.requestSyncFrame()
@@ -998,6 +1011,22 @@ object CarUiCaster {
                         if (abrCaster !== c) {
                             abrCaster = c
                             abrPolicy.resetForNewEncoder()
+                            peakGuard = null
+                            lastPeakMeasureAt = 0L
+                            resumeRestoreBitrate = 0
+                        }
+                        // 切屏恢复保护到期后恢复到临时限速前的目标码率。
+                        if (resumeRestoreBitrate > streamBitrate && now >= bitrateGuardUntil &&
+                            pipeline.active && pipeline.screenOwned == true && pipeline.videoChannelReady &&
+                            pipeline.videoStream == "READY") {
+                            val target = minOf(resumeRestoreBitrate, streamInitialBitrate)
+                            val previous = streamBitrate
+                            resumeRestoreBitrate = 0
+                            if (c.updateBitrate(target)) {
+                                streamBitrate = target
+                                bitrateGuardUntil = now + 1_000L
+                                log("CARUI-BITCAP: resume-restore bitrate=${previous / 1000}->${target / 1000}kbps")
+                            }
                         }
                         if (!abrPolicy.unsupported && streamBitrate > 0 && now >= bitrateGuardUntil) {
                             val snapshotAge = now - snapshotAt.get()
@@ -1023,6 +1052,9 @@ object CarUiCaster {
                                 val ok = c.updateBitrate(target)
                                 if (ok) {
                                     streamBitrate = target
+                                    resumeRestoreBitrate = 0
+                                    peakGuard?.resetRecovery()
+                                    lastPeakMeasureAt = c.lastMeasureAtMs
                                     log("CARUI-ABR: bitrate=${previous / 1000}->${target / 1000}kbps " +
                                         "trigger=${abrPolicy.lastTrigger} " +
                                         "delivery=${abrPolicy.lastDeliveryBps / 1000}kbps " +
@@ -1038,26 +1070,32 @@ object CarUiCaster {
                                 }
                             }
                         }
-                        // 实测 1 秒窗口超过上限时，按超出比例把编码目标压回去并短暂冻结 ABR；
-                        // 主要覆盖换场景/换 App 时编码器自动插入大 I 帧造成的突发。
-                        if (pipeline.active && pipeline.screenOwned == true && pipeline.videoChannelReady &&
-                            pipeline.videoStream == "READY" && now >= bitrateGuardUntil &&
-                            streamInitialBitrate > 0 && c.lastMeasuredKbps > 0.0) {
-                            val ceilingKbps = streamInitialBitrate / 1000.0
-                            val target = DexStreamPolicy.peakGuardTarget(
-                                currentBitrate = streamBitrate,
-                                measuredKbps = c.lastMeasuredKbps,
-                                ceilingKbps = ceilingKbps,
-                                minBitrate = minStreamBitrate,
-                            )
-                            if (target != null) {
-                                val previous = streamBitrate
-                                val ok = c.updateBitrate(target)
-                                if (ok) {
-                                    streamBitrate = target
-                                    bitrateGuardUntil = now + 6_000L
-                                    log("CARUI-BITCAP: measured=${c.lastMeasuredKbps.toInt()}kbps>" +
-                                        "${ceilingKbps.toInt()}kbps bitrate=${previous / 1000}->${target / 1000}kbps holdMs=6000")
+                        // 实测 1 秒窗口超过上限时，对新产生的统计样本做带容差的连续判定：
+                        // 启动首秒 I 帧突发/正常抖动不会触发降档；连续两个样本真正越界才小幅
+                        // 下调，并在稳定一段时间后只回收保护自己砍掉的额度。
+                        val measureAt = c.lastMeasureAtMs
+                        if (measureAt != 0L && measureAt != lastPeakMeasureAt) {
+                            lastPeakMeasureAt = measureAt
+                            if (pipeline.active && pipeline.screenOwned == true && pipeline.videoChannelReady &&
+                                pipeline.videoStream == "READY" && now >= bitrateGuardUntil &&
+                                streamInitialBitrate > 0 && streamBitrate > 0 && c.lastMeasuredKbps > 0.0) {
+                                val guard = peakGuard ?: DexStreamPolicy.PeakBitrateGuard(
+                                    ceilingKbps = streamInitialBitrate / 1000.0,
+                                    minBitrate = minStreamBitrate,
+                                ).also { peakGuard = it }
+                                val target = guard.onMeasure(now, streamBitrate, c.lastMeasuredKbps)
+                                if (target != null && target != streamBitrate) {
+                                    val previous = streamBitrate
+                                    val ok = c.updateBitrate(target)
+                                    if (ok) {
+                                        streamBitrate = target
+                                        resumeRestoreBitrate = 0
+                                        bitrateGuardUntil = now + 6_000L
+                                        val reason = if (target > previous) "recover" else "peak"
+                                        log("CARUI-BITCAP: reason=$reason measured=${c.lastMeasuredKbps.toInt()}kbps " +
+                                            "ceiling=${(streamInitialBitrate / 1000)}kbps " +
+                                            "bitrate=${previous / 1000}->${target / 1000}kbps holdMs=6000")
+                                    }
                                 }
                             }
                         }
@@ -1138,7 +1176,7 @@ object CarUiCaster {
             activityDiagnostics.cancel()
             activitySamples.close()
             recovery?.cancel()
-            if (registered) app.unregisterReceiver(receiver)
+            if (registered) runCatching { app.unregisterReceiver(receiver) }
         }
     }
 
@@ -1173,13 +1211,25 @@ object CarUiCaster {
         var nextOverlayCheck = 0L
         var nextTaskCheck = 0L
         var lastTouchSeen = 0L
+        var lastOverlayRefreshAt = 0L
+        var seenRefreshSerial = DexDisplayState.taskRefreshSerial
+        var manualRefreshUntil = 0L
+        var lastFreeformMaskKey = ""
         var overlay = ProjectedActivityDiagnostics.OverlayState()
         var lastWallpaperSig: String? = null
         var lastWallpaperCheckAt = 0L
         var lastWallpaperDesktop: Boolean? = null
-        var lastWallpaperFreeform: DexDisplayState.WindowBounds? = null
+        var lastWallpaperFreeformMasks: List<DexDisplayState.WindowBounds> = emptyList()
         while (running && displayId == id) {
             val now = android.os.SystemClock.uptimeMillis()
+            val refreshSerial = DexDisplayState.taskRefreshSerial
+            if (refreshSerial != seenRefreshSerial) {
+                // 锁屏/解锁等外部状态变化：不等 12s 空闲间隔，立刻重新读任务栈和窗口 Z 序。
+                seenRefreshSerial = refreshSerial
+                manualRefreshUntil = now + 4_000L
+                nextTaskCheck = 0L
+                nextOverlayCheck = 0L
+            }
             val touchStamp = lastDexTouchAt
             if (touchStamp != lastTouchSeen) {
                 lastTouchSeen = touchStamp
@@ -1191,13 +1241,14 @@ object CarUiCaster {
                 kotlinx.coroutines.delay(120)
                 continue
             }
-            val recentlyTouched = now - lastDexTouchAt < 4_000L
+            val recentlyTouched = now - lastDexTouchAt < 4_000L || now < manualRefreshUntil
             // 空闲时不再 1.5s 跑一次过滤 dumpsys（实测单次 300~700ms）：导航/听歌时 4s 一次足够
             // 发现应用切换/桌面状态，触摸后仍保持 350ms 快速跟随。
             // 12s 空闲间隔进一步减少停在导航/视频页时的 Shizuku shell 唤醒；任何车机触摸都会
             // 立即把 nextTaskCheck 清零，不会拖慢交互反馈。
             nextTaskCheck = now + if (recentlyTouched) 350L else 12_000L
-            val fastTask = runCatching { DexWindowControl.topTaskFast(id) }.getOrNull()
+            val snapshot = runCatching { DexWindowControl.taskSnapshotFast(id) }.getOrNull()
+            val fastTask = snapshot?.top
             // 过滤后的 activity dump 已带顶层 Activity；仅在命令失败时回退完整 dump 一次。
             val fallbackTask: DexWindowControl.DeckTask? = if (fastTask == null) {
                 runCatching { DexWindowControl.topTask(id) }.getOrNull()?.let { top ->
@@ -1220,12 +1271,13 @@ object CarUiCaster {
             // 误当任务栏、多任务中心状态也会被清掉。空闲时不轮询，避免每 650ms 扫 180KB dump。
             if (recentlyTouched && now >= nextOverlayCheck) {
                 nextOverlayCheck = now + 450L
-                overlay = try {
-                    DexWindowControl.overlayState(id)
+                try {
+                    overlay = DexWindowControl.overlayState(id)
+                    lastOverlayRefreshAt = android.os.SystemClock.uptimeMillis()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
-                    overlay
+                    // 保留上一次面板/窗口状态，下一拍再试。
                 }
             }
             val taskSwitcher = overlay.taskSwitcher
@@ -1240,19 +1292,29 @@ object CarUiCaster {
             } else if (DexDisplayState.recentsOpenedForMs > 1_200L) {
                 DexDisplayState.markRecentsClosed()
             }
-            val stateKey = "$pkg|${activity.orEmpty()}|shade=$notificationShade|switcher=$taskSwitcher"
-            val desktop = isLauncher && !recents && !notificationShade
+            val desktopByActivity = isLauncher && !recents && !notificationShade
+            // 锁屏/多窗口后任务栈里旧应用可能仍标 visible=true；窗口列表按真实 Z 序给出
+            // 最上面的应用窗口是不是桌面。只在窗口列表刚刷新过时采用，避免旧值覆盖新状态。
+            val desktopFromWindow = overlay.desktopInFront.takeIf {
+                lastOverlayRefreshAt > 0L && now - lastOverlayRefreshAt <= 1_500L
+            }
+            // 多任务中心/通知面板盖在最上层时，无论底下窗口是谁都不能按桌面抠黑，
+            // 也不能让 setDesktopVisible(true) 把面板状态提前清掉。
+            val desktop = if (recents || notificationShade) false else (desktopFromWindow ?: desktopByActivity)
+            val stateKey = "$pkg|${activity.orEmpty()}|desktop=$desktop|winDesktop=${desktopFromWindow ?: "?"}|" +
+                "shade=$notificationShade|switcher=$taskSwitcher"
             if (!pkg.isNullOrEmpty() && stateKey != lastStateKey) {
                 lastStateKey = stateKey
                 DexDisplayState.setDesktopVisible(desktop)
                 DexCarRepo.log(
                     "DEX: 副屏最上层=$pkg activity=${shortActivity(activity) ?: "?"} " +
-                        "desktop=$desktop recents=$recents shade=$notificationShade switcher=$taskSwitcher " +
+                        "desktop=$desktop winDesktop=${desktopFromWindow ?: "?"} " +
+                        "recents=$recents shade=$notificationShade switcher=$taskSwitcher " +
                         "fallback=${fastTask == null}",
                 )
             }
             // 桌面/应用切换时立即按新的 key 重绘壁纸合成层；静止画面不会再来帧回调。
-            // 自由窗口拖动/最大化时只把窗口矩形之外的黑底抠透明，窗口内部保持不透明。
+            // 自由窗口拖动/最大化时只把所有可见窗口矩形之外的黑底抠透明，窗口内部保持不透明。
             val rawFreeform = when {
                 desktop || isLauncher -> null
                 fastTask == null -> DexDisplayState.freeformBounds
@@ -1264,9 +1326,39 @@ object CarUiCaster {
                     )
                 else -> null
             }
+            // 除了顶层自由窗口，DeX 里仍可见的其它自由窗口也必须保留不透明，
+            // 否则壁纸合成器会把下层窗口当桌面黑底一起抠掉（看起来像被切后台）。
+            val rawMasks: List<DexDisplayState.WindowBounds> = when {
+                desktop || isLauncher || currentTask == null || rawFreeform == null -> emptyList()
+                fastTask == null -> listOf(rawFreeform)
+                else -> {
+                    val others = snapshot?.visibleFreeforms.orEmpty()
+                        .filter {
+                            it.taskId != currentTask.taskId && it.mode == "freeform" &&
+                                it.right > it.left && it.bottom > it.top
+                        }
+                        .map { DexDisplayState.WindowBounds(it.left, it.top, it.right, it.bottom) }
+                    (listOf(rawFreeform) + others).distinct()
+                }
+            }
+            val maskKey = if (rawFreeform == null || currentTask == null) {
+                ""
+            } else {
+                buildString {
+                    append(currentTask.taskId)
+                    snapshot?.visibleFreeforms.orEmpty().forEach {
+                        if (it.taskId != currentTask.taskId) append(',').append(it.taskId)
+                    }
+                }
+            }
+            val maskStructureChanged = maskKey.isNotEmpty() && maskKey != lastFreeformMaskKey
+            if (maskStructureChanged) {
+                DexDisplayState.bumpMaskTransition()
+            }
+            lastFreeformMaskKey = maskKey
             // 自由窗口自绘标题栏：先在顶部让出 40px 左右作为拖动条/全屏按钮，再把它画进合成器。
             // 通知面板/多任务中心盖在最上层时隐藏标题栏，避免画到系统面板上面。
-            var freeform = rawFreeform
+            var masks = rawMasks
             val chromeAllowed = rawFreeform != null && !notificationShade && !taskSwitcher && !recents
             if (chromeAllowed && fastTask != null && currentTask != null) {
                 if (geo == null) {
@@ -1275,10 +1367,15 @@ object CarUiCaster {
                     }.getOrNull()
                 }
                 val g = geo
-                if (g != null) {
-                    freeform = runCatching {
+                val synced = if (g != null) {
+                    runCatching {
                         DexWindowChrome.syncTask(context, currentTask, g.first, g.second, g.third)
                     }.getOrNull() ?: rawFreeform
+                } else {
+                    rawFreeform
+                }
+                if (synced.right > synced.left && synced.bottom > synced.top) {
+                    masks = listOf(synced) + rawMasks.drop(1)
                 }
             } else {
                 DexWindowChrome.hide(
@@ -1291,12 +1388,13 @@ object CarUiCaster {
                     },
                 )
             }
-            DexDisplayState.setFreeformBounds(freeform)
+            DexDisplayState.setFreeformWindows(masks)
             val wallpaperComp = dexWallpaper
             if (wallpaperComp != null) {
-                if (lastWallpaperDesktop != desktop || lastWallpaperFreeform != freeform) {
+                if (lastWallpaperDesktop != desktop || lastWallpaperFreeformMasks != masks ||
+                    maskStructureChanged) {
                     lastWallpaperDesktop = desktop
-                    lastWallpaperFreeform = freeform
+                    lastWallpaperFreeformMasks = masks
                     wallpaperComp.requestRender()
                 }
                 // 壁纸被用户在系统 DeX 桌面里改掉后，20 秒内同步一次（签名不变不重新解码）。
@@ -1967,9 +2065,33 @@ object CarUiCaster {
              * 回读并二次确认桌面真正在前。
              * 三星多任务切换有转场动画，单次 dump 可能恰好读到旧的 launcher 任务或过渡态，
              * 旧实现把这种“一瞬间 home=true”当成成功，随后音乐/地图又回到前台，用户以为主页键失效。
+             *
+             * 锁屏/多窗口下 Activity 任务栈会同时把自由窗口和桌面任务标成 visible=true，而
+             * `parseTaskSnapshotFromActivities` 为避免桌面排在应用前面误判，固定优先返回可见应用；
+             * 因此“桌面已回来但旧自由窗口仍 visible”时这里永远等不到 launcher，旧流程会把所有
+             * 兜底全跑一遍（4 秒多），最后甚至用 `am stack remove` 把正在导航的应用任务删掉。
+             * 窗口 Z 序最上面的 BASE_APPLICATION 是桌面时才是桌面真的在前，优先用它确认，任务栈仅作兜底。
              */
+            private suspend fun desktopInFront(target: Int): Boolean? = runCatching {
+                DexWindowControl.overlayState(target).desktopInFront
+            }.getOrNull()
+
+            private fun launcherPlaceholder() = DexWindowControl.DeckTask(
+                taskId = -1,
+                packageName = DexWindowControl.LAUNCHER_PACKAGE,
+                right = 0,
+                bottom = 0,
+                activity = "SecondaryLauncher",
+                mode = "fullscreen",
+                taskType = "home",
+            )
+
             private suspend fun confirmHome(target: Int, initialWaitMs: Long = 140L): Pair<DexWindowControl.DeckTask?, Boolean> {
                 kotlinx.coroutines.delay(initialWaitMs)
+                if (desktopInFront(target) == true) {
+                    kotlinx.coroutines.delay(180)
+                    if (desktopInFront(target) == true) return launcherPlaceholder() to true
+                }
                 var last = currentTop(target)
                 if (!DexWindowControl.isLauncherHome(last)) return last to false
                 kotlinx.coroutines.delay(180)
@@ -2423,7 +2545,7 @@ object CarUiCaster {
                             // 贴近任务栏下沿会导致原生点击不命中（RECENTS 用固定中心点一直有效）。
                             // 这里统一改点任务栏三键中心 (103, height - taskbarPx/2)，随后按
                             // 原生点击 → display 级 HOME 键 → input HOME → am SecondaryLauncher
-                            // → 带 NEW_TASK|RESET_TASK flag 的桌面启动 → 聚焦副屏 Home 任务 → 移除挡路任务
+                            // → 带 NEW_TASK|RESET_TASK flag 的桌面启动 → 聚焦副屏 Home 任务
                             // 逐级回读校验，避免某一步在 ROM 上只返回成功但不切换前台。
                             var customClosed: Boolean? = null
                             if (customBefore) {
@@ -2485,16 +2607,6 @@ object CarUiCaster {
                                         top = checked.first
                                         home = checked.second
                                         via = "focus_home_task"
-                                        if (!home) {
-                                            val mr = runCatching {
-                                                ShizukuTools.exec("am task move-to-front $homeTaskId", 4_000)
-                                            }.getOrNull()
-                                            homeFocus += "/move(exit=${mr?.code})"
-                                            val checkedMove = confirmHome(target, 100L)
-                                            top = checkedMove.first
-                                            home = checkedMove.second
-                                            via = "move_home_task"
-                                        }
                                     }
                                 }
                                 if (!home) {
@@ -2558,32 +2670,19 @@ object CarUiCaster {
                                         top = checked.first
                                         home = checked.second
                                         via = "focus_home_task"
-                                        if (!home) {
-                                            val mr = runCatching {
-                                                ShizukuTools.exec("am task move-to-front $homeTaskId", 4_000)
-                                            }.getOrNull()
-                                            homeFocus += "/move(exit=${mr?.code})"
-                                            val checkedMove = confirmHome(target, 100L)
-                                            top = checkedMove.first
-                                            home = checkedMove.second
-                                            via = "move_home_task"
-                                        }
                                     }
                                 }
                                 if (!home) {
-                                    // 最后的兜底 C：把挡在 Home 前面的应用任务从任务栈移除，露出桌面。
-                                    // 仅在系统 HOME 键、SecondaryLauncher、聚焦桌面任务都失败时执行。
-                                    val topId = top?.taskId ?: -1
-                                    if (topId > 0 && top?.packageName != DexWindowControl.LAUNCHER_PACKAGE) {
-                                        val rr = runCatching {
-                                            ShizukuTools.exec("am stack remove $topId", 5_000)
-                                        }.getOrNull()
-                                        removedTop = if (rr != null && rr.code == 0) topId else -1
-                                        val checked = confirmHome(target, 160L)
-                                        top = checked.first
-                                        home = checked.second
-                                        via = "remove_top_task"
-                                    }
+                                    // 不再用 `am stack remove <topTask>` 兜底：实测锁屏补位任务栏点 HOME
+                                    // 时前面几步已经把桌面切到前台，只是任务栈里旧自由窗口仍标 visible=true
+                                    // 导致回读误判；继续跑兜底会把正在导航的百度地图任务直接删掉。
+                                    // 现在桌面确认改看窗口 Z 序，正常在 focus 后立即成功；若仍失败只如实记录，
+                                    // 宁可这次不切桌面，也不能为了切桌面杀掉用户正在用的应用。
+                                    DexCarRepo.log(
+                                        "DEX: taskbar nav=home display=$target home=false top=${topLabel(top)} " +
+                                            "fx=$homeFocus console=$consoleResult inputExit=$inputExit " +
+                                            "fallbackAm=$launched amFlags=$amFlags",
+                                    )
                                 }
                                 // 已回读确认桌面在前：立即把触摸语义切回桌面/鼠标，不再等
                                 // reconcileTaskbar 的 200ms 延时 + 又一轮 dumpsys。否则用户点完

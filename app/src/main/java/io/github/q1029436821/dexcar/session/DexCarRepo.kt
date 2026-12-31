@@ -8946,6 +8946,10 @@ object DexCarRepo {
                 writer.newLine()
                 writer.flush()
                 diskLogBytes += line.toByteArray(Charsets.UTF_8).size.toLong() + 1L
+            }.onFailure {
+                runCatching { diskLogWriter?.close() }
+                diskLogWriter = null
+                diskLogBytes = 0L
             }
         }
     }
@@ -8955,7 +8959,16 @@ object DexCarRepo {
         val dir = appCtx?.filesDir ?: return
         val file = java.io.File(dir, DISK_LOG_NAME)
         if (!file.exists() || file.length() == 0L) return
-        val tail = runCatching { file.readLines().takeLast(DISK_LOG_TAIL_LINES) }.getOrDefault(emptyList())
+        val tail = runCatching {
+            file.useLines { lines ->
+                val ring = ArrayDeque<String>(DISK_LOG_TAIL_LINES)
+                for (line in lines) {
+                    if (ring.size == DISK_LOG_TAIL_LINES) ring.removeFirst()
+                    ring.addLast(line)
+                }
+                ring.toList()
+            }
+        }.getOrDefault(emptyList())
         if (tail.isEmpty()) return
         _snapshots.update { s ->
             val header = "===== 上次运行（进程重启/崩溃前）最后 ${tail.size} 行 ====="

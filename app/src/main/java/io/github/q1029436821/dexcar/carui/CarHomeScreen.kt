@@ -545,10 +545,13 @@ private fun CarDockStatus() {
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
         }
-        ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-            ?.takeIf { it.action == Intent.ACTION_BATTERY_CHANGED }
-            ?.let(::updateBattery)
-        onDispose { context.unregisterReceiver(receiver) }
+        var registered = false
+        runCatching {
+            val sticky = ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            registered = true
+            sticky?.takeIf { it.action == Intent.ACTION_BATTERY_CHANGED }?.let(::updateBattery)
+        }
+        onDispose { if (registered) runCatching { context.unregisterReceiver(receiver) } }
     }
     // **蜂窝信号**（2026-10-31）：Dock 顶部只显示「信号柱 + 制式(4G/5G)」，不显示 Wi-Fi。
     // 电平与制式都靠 Shizuku 读 telephony.registry，避开 READ_PHONE_STATE 权限。

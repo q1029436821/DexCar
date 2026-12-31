@@ -374,17 +374,21 @@ mod platform {
                 .ok()
                 .filter(|size| *size <= limit)
                 .ok_or("AAC-ELD invalid MediaCodec output size")?;
-            if info.offset < 0 {
-                return Err("AAC-ELD invalid MediaCodec output offset".into());
-            }
-            // The NDK returns a pointer to the payload already advanced to its offset.
-            // BufferInfo.size is authoritative on all supported APIs, including API <= 35.
+            let offset = usize::try_from(info.offset)
+                .map_err(|_| "AAC-ELD invalid MediaCodec output offset")?;
+            let mut capacity = 0usize;
             let buffer =
-                unsafe { AMediaCodec_getOutputBuffer(self.ptr.as_ptr(), index, ptr::null_mut()) };
+                unsafe { AMediaCodec_getOutputBuffer(self.ptr.as_ptr(), index, &mut capacity) };
             if buffer.is_null() {
                 return Err("AAC-ELD missing MediaCodec output buffer".into());
             }
-            let payload = unsafe { slice::from_raw_parts(buffer, size) }.to_vec();
+            if offset
+                .checked_add(size)
+                .is_none_or(|end| end > capacity)
+            {
+                return Err("AAC-ELD invalid MediaCodec output bounds".into());
+            }
+            let payload = unsafe { slice::from_raw_parts(buffer.add(offset), size) }.to_vec();
             if config {
                 return Ok(Output::Config(payload));
             }

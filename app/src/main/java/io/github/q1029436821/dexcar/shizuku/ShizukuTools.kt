@@ -12,7 +12,8 @@ import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import moe.shizuku.server.IShizukuService
-import java.io.FileInputStream
+import java.io.ByteArrayOutputStream
+import android.os.ParcelFileDescriptor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -200,6 +201,24 @@ object ShizukuTools {
         return doExec(command, 2_000)
     }
 
+    private const val MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+
+    private fun readBounded(pfd: ParcelFileDescriptor): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                val remaining = MAX_OUTPUT_BYTES - out.size()
+                if (remaining > 0) {
+                    out.write(buf, 0, minOf(n, remaining))
+                }
+            }
+        }
+        return out.toByteArray()
+    }
+
     private fun doExec(command: String, timeoutMs: Long, canStart: (() -> Boolean)? = null): ExecResult {
         val binder = rikka.shizuku.Shizuku.getBinder()
             ?: return ExecResult(-1, "", "Shizuku 未连接")
@@ -207,25 +226,20 @@ object ShizukuTools {
             val service = IShizukuService.Stub.asInterface(binder)
             if (canStart?.invoke() == false) return ExecResult(-1, "", "启动请求已失效")
             val process = service.newProcess(arrayOf("sh", "-c", command), null, null)
-            // stderr 独立线程排空：否则 stderr 填满管道会让进程阻塞在写端、stdout 永远读不完
+            // stdout/stderr 并发异步排空并限制内存上限，避免管道写满死锁或长阻塞导致 timeoutMs 失效
+            val outRef = AtomicReference<ByteArray?>(null)
             val errRef = AtomicReference<ByteArray?>(null)
-            val errThread = Thread {
-                try {
-                    process.errorStream.use { pfd ->
-                        errRef.set(FileInputStream(pfd.fileDescriptor).readBytes())
-                    }
-                } catch (_: Throwable) {
-                }
+            val outThread = Thread {
+                runCatching { outRef.set(readBounded(process.inputStream)) }
             }.apply {
                 isDaemon = true
                 start()
             }
-            val out = try {
-                process.inputStream.use { pfd ->
-                    FileInputStream(pfd.fileDescriptor).readBytes().decodeToString().trim()
-                }
-            } catch (_: Throwable) {
-                ""
+            val errThread = Thread {
+                runCatching { errRef.set(readBounded(process.errorStream)) }
+            }.apply {
+                isDaemon = true
+                start()
             }
             val finished = try {
                 process.waitForTimeout(timeoutMs, TimeUnit.MILLISECONDS.toString())
@@ -233,13 +247,16 @@ object ShizukuTools {
                 false
             }
             if (!finished) runCatching { process.destroy() }
+            runCatching { outThread.join(1_000) }
             runCatching { errThread.join(1_000) }
             val code = try {
                 process.exitValue()
             } catch (_: Throwable) {
                 -1
             }
-            ExecResult(code, out, errRef.get()?.decodeToString()?.trim() ?: "")
+            val out = outRef.get()?.decodeToString()?.trim() ?: ""
+            val err = errRef.get()?.decodeToString()?.trim() ?: ""
+            ExecResult(code, out, err)
         } catch (t: Throwable) {
             ExecResult(-1, "", "命令执行失败：${t.message ?: t.javaClass.simpleName}")
         }

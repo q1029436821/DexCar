@@ -75,6 +75,9 @@ impl AacTiming {
         self.live_until.is_some_and(|deadline| now >= deadline)
     }
 
+    /// 编码前/部分片段裁剪用：取实时年龄与追赶块截止的较早值，过期块会被静音或裁掉。
+    /// 已编码的完整 AAC AU 是否还能发送只看 [Self::live_expired]，避免追赶块在编码期间
+    /// 跨过 60ms 截止线时把整帧正常音乐也丢掉。
     pub fn deadline(self) -> Option<Instant> {
         match (self.live_until, self.recover_until) {
             (Some(live), Some(recovery)) => Some(live.min(recovery)),

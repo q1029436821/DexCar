@@ -18,6 +18,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 internal data class Iap2Communications(
@@ -34,6 +35,7 @@ internal data class Iap2Communications(
 
 internal object Iap2CommunicationsSource {
     private val simChanges = AtomicLong()
+    private val receiverRegistered = AtomicBoolean(false)
     val simRevision get() = simChanges.get()
     @Volatile private var lastVoiceSim: Int? = null
     @Volatile private var settings: ContentResolver? = null
@@ -49,14 +51,16 @@ internal object Iap2CommunicationsSource {
         telephonyManager = app.getSystemService(TelephonyManager::class.java)
         audioManager = app.getSystemService(AudioManager::class.java)
         packageManager = app.packageManager
-        runCatching {
-            ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
-                override fun onReceive(context: Context, intent: Intent) { simChanges.incrementAndGet() }
-            }, IntentFilter().apply {
-                addAction("android.intent.action.SIM_STATE_CHANGED")
-                addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED")
-                addAction(SubscriptionManager.ACTION_DEFAULT_SUBSCRIPTION_CHANGED)
-            }, ContextCompat.RECEIVER_EXPORTED)
+        if (receiverRegistered.compareAndSet(false, true)) {
+            runCatching {
+                ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) { simChanges.incrementAndGet() }
+                }, IntentFilter().apply {
+                    addAction("android.intent.action.SIM_STATE_CHANGED")
+                    addAction("android.intent.action.ACTION_DEFAULT_VOICE_SUBSCRIPTION_CHANGED")
+                    addAction(SubscriptionManager.ACTION_DEFAULT_SUBSCRIPTION_CHANGED)
+                }, ContextCompat.RECEIVER_EXPORTED)
+            }.onFailure { receiverRegistered.set(false) }
         }
     }
 

@@ -40,6 +40,8 @@ use tokio::net::{TcpStream, UdpSocket};
 pub const SAMPLES_PER_PACKET: usize = 352;
 /** 立体声。 */
 pub const CHANNELS: usize = 2;
+/// 已编码 AAC AU 从本轮实时 tick 起允许等待排队的最大时长；只用于输出阶段的新鲜度判断。
+pub(crate) const AAC_OUTPUT_TTL: Duration = Duration::from_millis(100);
 
 /** RTP 头定长（无 CSRC/扩展）。 */
 const RTP_HEADER_LEN: usize = 12;
@@ -724,6 +726,14 @@ impl AudioOut {
         }
     }
     pub fn sample_rate(&self) -> u32 { self.sample_rate }
+    /// Smoothed receiver consumption rate (milli-frames per phone second) from
+    /// feedback on the main audio stream; None until a valid estimate exists.
+    pub(crate) fn receiver_rate_milli(&self) -> Option<u32> {
+        if !matches!(self.pt, 100 | 102) { return None; }
+        let (position, _) = self.rtp_position.as_ref()?;
+        let rate = position.receiver_rate_milli();
+        (rate > 0).then_some(rate)
+    }
     pub(crate) fn observe_id9_resume(&mut self, unborrow: Arc<AtomicU64>) {
         if self.pt != 102 { return; }
         let Some(id) = self.pacing_id else { return; };
@@ -1471,7 +1481,10 @@ impl AudioOut {
                 let mut flush_resync = false;
                 if let Some(timing) = output.timing {
                     let now = Instant::now();
-                    if timing.deadline().is_some_and(|deadline| now >= deadline) {
+                    // 输出阶段只看实时队列年龄（live_until）。recover_until 用于编码前裁剪
+                    // 已过期的追赶块；一旦整个 AAC Access Unit 编码完成，只因其中的追赶块
+                    // 超过 60ms 就把整帧（连同后面的正常实时音频）丢掉会造成播放卡顿。
+                    if timing.live_expired(now) {
                         self.retire_aac_output(timing, generation);
                         continue;
                     }
@@ -1503,7 +1516,7 @@ impl AudioOut {
                 if self.aac_worker.as_ref().unwrap().generation() != Some(generation) { return Ok(false); }
                 let written = if let Some(timing) = output.timing.filter(|_| self.pt == 102) {
                     let result = self.send_payload_checked(&payload, crate::aac::FRAMES as u32,
-                        prepared_generation, None, timing.deadline(), timing.schedule.map(|schedule| schedule.nanos)).await;
+                        prepared_generation, None, timing.live_until, timing.schedule.map(|schedule| schedule.nanos)).await;
                     if matches!(result, Ok(false)) {
                         self.retire_aac_output(timing, generation);
                         continue;
@@ -1588,7 +1601,7 @@ impl AudioOut {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
             // Queue age is separate from the existing catch-up block deadline.
-            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(100)),
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + AAC_OUTPUT_TTL),
             schedule: current_due.filter(|_| self.pt == 102 &&
                 (self.scheduled_main_clock || self.nbt_synced_generation.is_some())).map(|due| {
                 let blocks = if recover_until.is_some() {
@@ -2427,6 +2440,10 @@ mod ownership_tests {
         marked[100] = 0.0;
         let mut navigation = VecDeque::new();
         let now = Instant::now();
+        let deadline = now + crate::audio_out::AAC_OUTPUT_TTL;
+        sender.before_rtp_write = Some(Box::new(move || {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1))
+        }));
         sender.send_main_tick_with_recovery(&pcm, None, Some(now), now, None,
             Some(MainAudioMix { navigation: &mut navigation, speech: None, media_gain: 1.0,
                 media_splice_gains: &marked, navigation_levels: None })).await.unwrap();
@@ -2584,7 +2601,19 @@ mod ownership_tests {
         }).unwrap());
         let frames = crate::aac::FRAMES;
         let now = Instant::now();
+        let deadline = now + crate::audio_out::AAC_OUTPUT_TTL;
+        audio.before_rtp_write = Some(Box::new(move || {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1))
+        }));
         audio.send_main_tick(&vec![11; frames * CHANNELS], None, Some(now), now, None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.expired_aac_frames == 0 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, now, None).await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(audio.expired_aac_frames, frames as u64);
+        let now = Instant::now();
         audio.send_main_tick(&vec![22; frames * CHANNELS], None, None, now, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while audio.packets_sent() == 0 {
@@ -2592,7 +2621,6 @@ mod ownership_tests {
                 audio.send_main_tick(&[], None, None, now, None).await.unwrap();
             }
         }).await.unwrap();
-        assert_eq!(audio.expired_aac_frames, frames as u64);
         assert_eq!(audio.packets_sent(), 1);
         let mut wire = [0; 128];
         let n = peer.recv(&mut wire).await.unwrap();
@@ -2619,7 +2647,7 @@ mod ownership_tests {
         }).unwrap());
         let frames = crate::aac::FRAMES;
         let due = Instant::now();
-        let deadline = due + crate::audio_pacing::RECOVERY_DEADLINE;
+        let deadline = due + crate::audio_out::AAC_OUTPUT_TTL;
         audio.before_rtp_write = Some(Box::new(move || {
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
         }));
@@ -2650,6 +2678,48 @@ mod ownership_tests {
     }
 
     #[tokio::test]
+    async fn realtime_aac_recovered_unit_survives_recovery_deadline_during_encoding() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        data.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ownership = crate::buffered_ownership::BufferedOwnership::default();
+        ownership.publish(true);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut audio = AudioOut::new(data, None, [7; 32], 102);
+        audio.aac_worker = Some(aac_worker::AacWorker::spawn(ownership.subscribe(), move |_, pcm| {
+            if !pcm.is_empty() {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            Ok(pcm.chunks_exact(crate::aac::FRAMES * CHANNELS)
+                .map(|au| au[0].to_be_bytes().to_vec()).collect())
+        }).unwrap());
+        let frames = crate::aac::FRAMES;
+        let due = Instant::now();
+        let recover_until = due + Duration::from_millis(30);
+        audio.send_main_tick_with_recovery(&vec![77; frames * CHANNELS], None,
+            Some(recover_until), due, None, None).await.unwrap();
+        // 等编码线程真的拿到输入（已通过提交时的追赶裁剪）后再让 recover_until 过期，
+        // 模拟 MediaCodec 编码耗时跨过追赶截止线的场景。
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        std::thread::sleep(recover_until.saturating_duration_since(Instant::now()) + Duration::from_millis(5));
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while audio.packets_sent() == 0 && audio.expired_aac_frames == 0 {
+                tokio::task::yield_now().await;
+                audio.send_main_tick(&[], None, None, due, None).await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(audio.expired_aac_frames, 0, "recovery deadline must not discard an already encoded live AU");
+        assert_eq!(audio.packets_sent(), 1);
+        let mut wire = [0; 128];
+        let n = peer.recv(&mut wire).await.unwrap();
+        let payload = crate::crypto::chacha_open(&[7; 32], &nonce64(0), &wire[12..n-8], &wire[4..12]).unwrap();
+        assert_eq!(payload, 77i16.to_be_bytes());
+    }
+
+    #[tokio::test]
     async fn aac_fade_is_retried_until_a_faded_access_unit_is_sent() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2666,6 +2736,12 @@ mod ownership_tests {
             let old = audio.expired_aac_frames;
             let now = Instant::now();
             let deadline = expired.then_some(now);
+            if expired {
+                let expire_at = now + crate::audio_out::AAC_OUTPUT_TTL;
+                audio.before_rtp_write = Some(Box::new(move || {
+                    std::thread::sleep(expire_at.saturating_duration_since(Instant::now()) + Duration::from_millis(1))
+                }));
+            }
             audio.send_main_tick_with_recovery(&pcm, None, deadline, now, None,
                 Some(MainAudioMix { navigation: &mut navigation, speech: None, media_gain: 1.0,
                     media_splice_gains: &gains, navigation_levels: None })).await.unwrap();

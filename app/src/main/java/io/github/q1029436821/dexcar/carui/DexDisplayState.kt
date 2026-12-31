@@ -26,6 +26,30 @@ internal object DexDisplayState {
     var freeformBounds: WindowBounds? = null
         private set
 
+    /**
+     * 副屏上**所有**可见自由窗口的矩形（按 Z 序从顶层到底层，顶层为去掉自绘标题栏后的内容区）。
+     *
+     * DeX 可以同时保留多个自由窗口；旧实现只传顶层一个矩形，会直接把下方另一个窗口
+     * 抠成透明（看起来像被切后台），切窗瞬间还会漏出壁纸/黑底。壁纸合成器必须按全部
+     * 可见窗口的并集保留内容。
+     */
+    @Volatile
+    var freeformMaskBounds: List<WindowBounds> = emptyList()
+        private set
+
+    /**
+     * 顶层任务/窗口数量发生结构变化时递增；合成器据此短暂关闭抠黑，等切换帧稳定后
+     * 再恢复按窗口矩形抠图，避免切换瞬间旧帧被新蒙版抠出黑块。
+     */
+    @Volatile
+    var maskTransitionSerial: Long = 0L
+        private set
+
+    /** 锁屏/解锁等外部状态变化时递增，让轮询循环立即刷新顶层与窗口状态。 */
+    @Volatile
+    var taskRefreshSerial: Long = 0L
+        private set
+
     /** 通知/快捷设置/媒体面板正在副屏最前：此时底部 56px 属于面板内容，不能再被任务栏手势吞掉。 */
     @Volatile
     var notificationShadeVisible: Boolean = false
@@ -77,12 +101,47 @@ internal object DexDisplayState {
             // 多任务中心也确实关掉了：清掉开关记账，下一次点击 Recents 才是“打开”而不是“收起”。
             markRecentsClosed()
             freeformBounds = null
+            freeformMaskBounds = emptyList()
         }
         desktopVisible = value
     }
 
+    /**
+     * 自绘标题栏拖动/缩放时只更新顶层窗口的内容矩形；其它仍可见的自由窗口矩形保留，
+     * 这样拖动顶层窗口不会把下层窗口一起抠掉。
+     */
     fun setFreeformBounds(value: WindowBounds?) {
-        if (freeformBounds != value) freeformBounds = value
+        if (value == null) {
+            if (freeformBounds != null) freeformBounds = null
+            if (freeformMaskBounds.isNotEmpty()) freeformMaskBounds = emptyList()
+            return
+        }
+        val oldTop = freeformBounds
+        freeformBounds = value
+        val rest = if (freeformMaskBounds.isNotEmpty() && freeformMaskBounds.first() == oldTop) {
+            freeformMaskBounds.drop(1)
+        } else {
+            freeformMaskBounds.filter { it != value }
+        }
+        val next = (listOf(value) + rest).distinct()
+        if (next != freeformMaskBounds) freeformMaskBounds = next
+    }
+
+    /** 轮询拿到完整可见窗口列表后整体替换；桌面在前或无自由窗口时传空列表。 */
+    fun setFreeformWindows(values: List<WindowBounds>) {
+        val clean = values.filter { it.right > it.left && it.bottom > it.top }.distinct()
+        freeformMaskBounds = clean
+        freeformBounds = clean.firstOrNull()
+    }
+
+    /** 顶层任务切换或可见窗口数量变化时调用，通知合成器做一次短暂防闪黑过渡。 */
+    fun bumpMaskTransition() {
+        maskTransitionSerial += 1L
+    }
+
+    /** 锁屏/解锁等状态下发时调用，唤醒轮询立即重新读取顶层任务与窗口 Z 序。 */
+    fun requestTaskRefresh() {
+        taskRefreshSerial += 1L
     }
 
     fun setOverlays(notificationShade: Boolean, taskSwitcher: Boolean) {

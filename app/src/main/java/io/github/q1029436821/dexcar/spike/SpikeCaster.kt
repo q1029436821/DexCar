@@ -94,6 +94,9 @@ class SpikeCaster(
     /** 最近一秒编码器实际输出码率（kbps），供 CarUiCaster 做拥塞码率自适应。 */
     @Volatile internal var lastMeasuredKbps: Double = 0.0
         private set
+    /** 最近一次 1 秒码率统计的完成时刻（elapsedRealtime），用于保证每个实测样本只触发一次策略。 */
+    @Volatile internal var lastMeasureAtMs: Long = 0L
+        private set
     @Volatile internal var lastFrameRateUpdateMs: Long = 0L
         private set
     @Volatile internal var lastFrameRateRequested: Int = fps
@@ -606,6 +609,7 @@ class SpikeCaster(
             if (period != null) {
                 lastMeasuredOutputFps = period.fps
                 lastMeasuredKbps = period.kbps
+                lastMeasureAtMs = SystemClock.elapsedRealtime()
                 val projection = if (projectionTimestamps) "engine=$videoEngineToken " else ""
                 statsLine = "fps=${"%.1f".format(period.fps)} target_fps=$dynamicFps frames=${outputStatistics.frames} kbps=${period.kbps.toInt()} " +
                     "${projection}lat=${SpikeReport.stats(ring(latencies, latIdx))}µs " +
@@ -617,6 +621,7 @@ class SpikeCaster(
 
     private fun resetOutputTiming() {
         lastMeasuredKbps = 0.0
+        lastMeasureAtMs = 0L
         lastPtsUs = 0L
         latIdx = 0
         gapIdx = 0

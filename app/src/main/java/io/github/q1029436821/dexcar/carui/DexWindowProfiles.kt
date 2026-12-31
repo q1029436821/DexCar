@@ -22,7 +22,9 @@ internal data class DexWindowProfile(
  * 解决的问题：
  * 1. 微信没有 DeX 横屏分栏布局，宽窗口只是把手机界面拉长；默认给竖向窗口并限制常规窗口最大宽度，
  *    让它保持手机版布局正常显示，需要大画面时仍可点「全屏」。
- * 2. 网易云音乐、抖音在窗口过窄时会出现横幅裁切、导航与文案重叠，给它们设置最小宽度，拖边不会缩坏。
+ * 2. 所有应用都允许缩到全局最小宽度（1280 宽副屏约 320px，接近手机竖屏比例），
+ *    缩窄/拉宽跨过横竖屏比例阈值后由 Android 窗口配置变化触发应用自适应重排；
+ *    不再给网易云/抖音额外抬高最小宽度，避免窗口卡在横向半宽、缩不成手机竖屏。
  * 3. 每个应用的非最大化窗口位置/尺寸由 [DexWindowProfiles] 记住，重开或关掉再开时恢复。
  */
 internal object DexWindowProfilePolicy {
@@ -34,16 +36,16 @@ internal object DexWindowProfilePolicy {
 
     private val profiles: Map<String, DexWindowProfile> = mapOf(
         WECHAT_PACKAGE to DexWindowProfile(
-            minWidthRatio = 0.33f,          // 1280 → 422px
+            minWidthRatio = 0.25f,          // 1280 → 320px，可缩成手机竖屏窗口
             maxNormalWidthRatio = 0.50f,    // 1280 → 640px，保持竖向窗口
             portraitDefault = true,
             portraitWidthRatio = 0.375f,    // 1280 → 480px
         ),
         NETEASE_PACKAGE to DexWindowProfile(
-            minWidthRatio = 0.52f,          // 1280 → 666px，避免首页横幅裁切
+            minWidthRatio = 0.25f,          // 1280 → 320px，可缩成手机竖屏窗口
         ),
         DOUYIN_PACKAGE to DexWindowProfile(
-            minWidthRatio = 0.50f,          // 1280 → 640px，避免顶栏/底部导航/文案重叠
+            minWidthRatio = 0.25f,          // 1280 → 320px，可缩成手机竖屏窗口
         ),
     )
 
