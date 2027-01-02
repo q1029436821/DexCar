@@ -107,6 +107,8 @@ object CarUiCaster {
     private var wakeRenewJob: kotlinx.coroutines.Job? = null
     private val wakeLockGuard = Any()
     @Volatile private var appCtx: Context? = null
+    /** 锁屏任务栏点击后挂起的任务：解锁稳定后由 watchDexDesktop 恢复，避免锁屏期间 WMS relayout 损坏全屏任务。 */
+    @Volatile private var pendingLockLaunch: DexWindowControl.DeckTask? = null
     @Volatile private var independentFrameSink: ((ByteArray, Long, Int) -> Unit)? = null
     @Volatile private var independentPageChanged: (() -> Unit)? = null
     private val yadeaTouchGesture = CarTouchGesture()
@@ -244,6 +246,7 @@ object CarUiCaster {
         var hiddenReapplyUntil = 0L
         var nextHiddenReapplyAt = 0L
         var lockTaskbarVisible = false
+        pendingLockLaunch = null
         var fpsCapWarnedTarget = -1
         var resourceHiddenApplied = false
         var screenGrantSeen = false
@@ -538,6 +541,7 @@ object CarUiCaster {
                     observedHome.nativeNavBarVisible
                 val desktopVisible = dexActive &&
                     !CarRecentsPanel.isOpen(id) &&
+                    !CarRecentsOverlay.isOpenFor(id) &&
                     DexDisplayState.desktopVisible
                 val lockTaskbarWant = DexLockTaskbarPolicy.nextVisible(
                     currentlyVisible = lockTaskbarVisible,
@@ -563,6 +567,25 @@ object CarUiCaster {
                     app, id, lockTaskbarVisible,
                     dexTaskbarHeight.takeIf { it > 0 } ?: 56,
                 )
+                val deferredLockTask = pendingLockLaunch
+                if (deferredLockTask != null && settledUnlocked && !lockTaskbarVisible) {
+                    // 锁屏期间点击补位任务栏图标不能立刻 bringTaskToFront（Android 17 WMS 会把任务
+                    // 移成 400,40-1040,664 的损坏 fullscreen）；先挂起，待解锁稳定后按正常桌面路径恢复。
+                    pendingLockLaunch = null
+                    scope.launch {
+                        val startedAt = SystemClock.uptimeMillis()
+                        val result = try {
+                            DexWindowControl.bringTaskToFront(deferredLockTask, id)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            "ERR:${t.javaClass.simpleName}:${t.message.orEmpty().take(80)}"
+                        }
+                        log("event=pending_lock_launch displayId=$id pkg=${deferredLockTask.packageName} " +
+                            "costMs=${SystemClock.uptimeMillis() - startedAt} result=${result.take(160)}")
+                        DexLockTaskbar.requestRefresh()
+                    }
+                }
                 // 锁屏真息屏：不唤醒物理屏、不持 FULL_WAKE_LOCK；先释放可能残留的保活锁并还原亮度设置。
                 // 若因此导致 VirtualDisplay 被系统限流，用户可在设置页关闭“锁屏真息屏”。
                 // 物理屏断电可用时不再走会让系统 Doze 限流的“锁屏真息屏”；
@@ -1207,6 +1230,10 @@ object CarUiCaster {
         // 检测到密度失配后冷启动重建；按包记录次数与时间，避免反复重启。
         val staleDensityAttempts = HashMap<String, Int>()
         val staleDensityFixedAt = HashMap<String, Long>()
+        // 损坏 fullscreen（实际 bounds 是带偏移的小自由窗，如锁屏启动微信）→ 解锁后冷启动自愈计数。
+        val corruptFullscreenAttempts = HashMap<String, Int>()
+        val corruptFullscreenFixedAt = HashMap<String, Long>()
+        var lastTaskDiagKey: String? = null
         var displayDpi: Int? = null
         var nextOverlayCheck = 0L
         var nextTaskCheck = 0L
@@ -1265,6 +1292,7 @@ object CarUiCaster {
             val pkg = currentTask?.packageName
             val activity = currentTask?.activity
             val isLauncher = pkg == DexWindowControl.LAUNCHER_PACKAGE
+            DexDisplayState.setHomeBackdrop(isLauncher)
             // 三星 DeX 的多任务中心（Task Switcher）与通知/快捷设置/媒体面板（launcher Pot）
             // 都是覆盖窗口，不会进入 Activity 任务栈：应用可能仍在最上层，但视觉和触摸已被
             // 覆盖窗口接管。必须在应用前台也轮询窗口列表，否则通知栏盖在应用上时底部区域会被
@@ -1303,9 +1331,9 @@ object CarUiCaster {
             val desktop = if (recents || notificationShade) false else (desktopFromWindow ?: desktopByActivity)
             val stateKey = "$pkg|${activity.orEmpty()}|desktop=$desktop|winDesktop=${desktopFromWindow ?: "?"}|" +
                 "shade=$notificationShade|switcher=$taskSwitcher"
-            if (!pkg.isNullOrEmpty() && stateKey != lastStateKey) {
+            val stateChanged = !pkg.isNullOrEmpty() && stateKey != lastStateKey
+            if (stateChanged) {
                 lastStateKey = stateKey
-                DexDisplayState.setDesktopVisible(desktop)
                 DexCarRepo.log(
                     "DEX: 副屏最上层=$pkg activity=${shortActivity(activity) ?: "?"} " +
                         "desktop=$desktop winDesktop=${desktopFromWindow ?: "?"} " +
@@ -1388,7 +1416,11 @@ object CarUiCaster {
                     },
                 )
             }
+            // 状态切换顺序保证合成器任何一帧都不会同时看到“桌面不可见 + 无自由窗口蒙版”：
+            // 进桌面先置 desktopVisible 再清蒙版；进应用先写蒙版再置 desktopVisible=false。
+            if (stateChanged && desktop) DexDisplayState.setDesktopVisible(true)
             DexDisplayState.setFreeformWindows(masks)
+            if (stateChanged && !desktop) DexDisplayState.setDesktopVisible(false)
             val wallpaperComp = dexWallpaper
             if (wallpaperComp != null) {
                 if (lastWallpaperDesktop != desktop || lastWallpaperFreeformMasks != masks ||
@@ -1469,12 +1501,47 @@ object CarUiCaster {
                 }
                 geo?.let { g ->
                     val nowTs = android.os.SystemClock.uptimeMillis()
+                    if (DexWindowControl.isCorruptedFullscreenTask(currentTask, g.first, g.second)) {
+                        val key = currentTask.packageName
+                        val tries = corruptFullscreenAttempts[key] ?: 0
+                        val lastFixed = corruptFullscreenFixedAt[key] ?: 0L
+                        val locked = context.getSystemService(KeyguardManager::class.java)
+                            ?.let { it.isKeyguardLocked || it.isDeviceLocked } ?: false
+                        if (!locked && tries < 2 && nowTs - lastFixed > 20_000L) {
+                            corruptFullscreenAttempts[key] = tries + 1
+                            corruptFullscreenFixedAt[key] = nowTs
+                            DexCarRepo.log(
+                                "DEX: 检测到损坏全屏任务 pkg=$key task=${currentTask.taskId} " +
+                                    "bounds=[${currentTask.left},${currentTask.top}][${currentTask.right},${currentTask.bottom}] " +
+                                    "screen=${g.first}x${g.second} mode=${currentTask.mode} → 冷启动自愈 attempt=${tries + 1}",
+                            )
+                            val result = runCatching { DexWindowControl.relaunchFreshOnDisplay(id, key) }.getOrNull()
+                            DexCarRepo.log("DEX: corrupt_fullscreen ${result ?: "relaunch failed pkg=$key"}")
+                            fitAttempts.remove(currentTask.taskId)
+                        } else if (locked) {
+                            DexCarRepo.log(
+                                "DEX: 损坏全屏任务等待解锁自愈 pkg=$key task=${currentTask.taskId} " +
+                                    "bounds=[${currentTask.left},${currentTask.top}][${currentTask.right},${currentTask.bottom}]",
+                            )
+                        }
+                    } else {
                     if (displayDpi == null) {
                         displayDpi = runCatching {
                             DexWindowControl.displayDensity(id, g.first, g.second)
                         }.getOrNull()
                     }
-                    val staleDensity = DexWindowControl.isStaleTaskDensity(currentTask.densityDpi, displayDpi ?: 0)
+                    val taskDiagKey = "${currentTask.taskId}:${currentTask.packageName}"
+                    if (taskDiagKey != lastTaskDiagKey) {
+                        lastTaskDiagKey = taskDiagKey
+                        DexCarRepo.log(
+                            "DEX: 顶层任务 pkg=$pkg task=${currentTask.taskId} act=${currentTask.activity} " +
+                                "dpi=${currentTask.densityDpi} fixedRot=${currentTask.fixedRotationWidth}x${currentTask.fixedRotationHeight} " +
+                                "displayChanged=${currentTask.displayChangedWithoutRestart} displayDpi=$displayDpi",
+                        )
+                    }
+                    val staleDensity = DexWindowControl.isStaleTask(
+                        currentTask, displayDpi ?: 0, g.first, g.second,
+                    )
                     val staleTries = staleDensityAttempts[pkg] ?: 0
                     val staleLast = staleDensityFixedAt[pkg] ?: 0L
                     if (staleDensity && staleTries < 3 && nowTs - staleLast > 20_000L) {
@@ -1482,14 +1549,20 @@ object CarUiCaster {
                         staleDensityAttempts[pkg] = staleTries + 1
                         staleDensityFixedAt[pkg] = nowTs
                         DexCarRepo.log(
-                            "DEX: 任务密度失配 pkg=$pkg task=${currentTask.taskId} " +
-                                "taskDpi=${currentTask.densityDpi} displayDpi=$displayDpi → 冷启动重建 " +
+                            "DEX: 任务跨屏未重建 pkg=$pkg task=${currentTask.taskId} " +
+                                "taskDpi=${currentTask.densityDpi} fixedRotDpi=${currentTask.fixedRotationTransformDpi} " +
+                                "displayChanged=${currentTask.displayChangedWithoutRestart} displayDpi=$displayDpi → 冷启动重建 " +
                                 "attempt=${staleTries + 1}",
                         )
                         val result = runCatching { DexWindowControl.relaunchFreshOnDisplay(id, pkg) }.getOrNull()
                         DexCarRepo.log("DEX: ${result ?: "relaunch failed pkg=$pkg"}")
                         fitAttempts.remove(currentTask.taskId)
                     } else {
+                        if (!staleDensity) {
+                            // 重建后的新任务已恢复正常：清掉该包计数，用户下次再从手机屏迁移过来时还能再修一次。
+                            staleDensityAttempts.remove(pkg)
+                            staleDensityFixedAt.remove(pkg)
+                        }
                         // 全屏任务由 fitTask 直接跳过（系统任务栏 inset 让位）；freeform 任务已交给
                         // DexWindowChrome 自绘标题栏/最大化/拖动，这里不再重复 resize 抢边界。
                         val signature = "${currentTask.right}x${currentTask.bottom}@${currentTask.mode}"
@@ -1507,6 +1580,7 @@ object CarUiCaster {
                                 fitAttempts.keys.retainAll(setOf(currentTask.taskId))
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1674,17 +1748,20 @@ object CarUiCaster {
             } else {
                 DexCarRepo.log("DEX: 壁纸合成不可用，退回直连编码器")
             }
+            val displayDpi = runCatching {
+                DexDisplay.targetDensity(baseDpi = DPI, shortSide = minOf(width, height))
+            }.getOrDefault(DPI)
             created = SpikeShell.createDisplay(
-                displaySurface, width, height, DPI,
+                displaySurface, width, height, displayDpi,
                 SpikeShell.DEX_PUBLIC_FLAG, "dexcar-dex", refreshHz = refreshHz,
             )
             val virtualOk = created.startsWith("OK id=")
             dexOverlayNative = false
-            DexCarRepo.log("DEX: virtual display result=$created")
+            DexCarRepo.log("DEX: virtual display result=$created dpi=$displayDpi baseDpi=$DPI")
             if (!virtualOk) {
                 // 兼容旧 ROM / 自建虚拟屏仍被系统拒绝时的回退路径（会使用系统 OVERLAY 显示）。
                 created = SpikeShell.createOverlayMirrorDisplay(
-                    displaySurface, width, height, DPI, "dexcar-dex", refreshHz,
+                    displaySurface, width, height, displayDpi, "dexcar-dex", refreshHz,
                 )
                 dexOverlayNative = created.startsWith("OK id=")
                 DexCarRepo.log("DEX: overlay mirror fallback result=$created")
@@ -1708,8 +1785,10 @@ object CarUiCaster {
             dexActive = true
             // 旧记录已由建屏前的 DexDisplay.prepareGlobalSettings() 内部 restoreStale 处理；
             // 这里绝不能再次 restoreStale，否则会把刚记录/写入的本次会话 Global 开关当成残留立刻还原。
-            DexScreen.enter()
-            val prepared = DexDisplay.prepare(id)
+            DexScreen.enter(restoreStale = false)
+            val prepared = DexDisplay.prepare(
+                id, baseDpi = DPI, shortSide = minOf(width, height), densityPrepared = true,
+            )
             dexWallpaper?.let { comp -> DexCallOverlay.start(context, comp, width, height) }
             dexTaskbarHeight = runCatching { DexWindowControl.taskbarHeight(context, id) }.getOrDefault(0)
             DexCarRepo.log(
@@ -1913,11 +1992,15 @@ object CarUiCaster {
         if (!running || (receiver.allowsFocusTransfer && receiver.phoneFocus == false)) return
         // 自建多任务面板打开时，返回键只负责收起面板，不能继续往下发给应用或进入双击退出计数。
         if (key == CarConsoleKey.BACK && dexActive && !MapController.mapActive &&
-            CarRecentsPanel.isOpen(displayId)) {
+            (CarRecentsPanel.isOpen(displayId) || CarRecentsOverlay.isOpenFor(displayId))) {
             val target = displayId
             lastDexTouchAt = SystemClock.uptimeMillis()
             scope.launch {
-                val closed = CarRecentsPanel.closeAndAwait(target)
+                val closed = if (CarRecentsOverlay.isOpenFor(target)) {
+                    CarRecentsOverlay.closeAndAwait(target)
+                } else {
+                    CarRecentsPanel.closeAndAwait(target)
+                }
                 DexCarRepo.log("DEX: console back closes recents panel display=$target closed=$closed")
             }
             return
@@ -1983,6 +2066,13 @@ object CarUiCaster {
         touchListener = next
         RustCoreBridge.setTouchListener(next)
     }
+
+    /**
+     * 诊断：把触摸帧送入与车机触摸完全相同的 CastTouchListener.handleDexFrame 路径。
+     * 仅供持有 DUMP 权限的 shell（DebugTouchReceiver）使用，不对外暴露。
+     */
+    internal fun debugInjectTouch(action: Int, x: Int, y: Int): Boolean =
+        touchListener?.debugDispatch(action, x, y) ?: false
 
     private class CastTouchListener(
         private val engineToken: Long,
@@ -2117,7 +2207,7 @@ object CarUiCaster {
              * 也可能是遗留的 RecentsActivity；两者都要检测，不能只看 top activity。
              */
             private suspend fun recentsVisible(target: Int): Boolean {
-                if (CarRecentsPanel.isOpen(target)) return true
+                if (CarRecentsPanel.isOpen(target) || CarRecentsOverlay.isOpenFor(target)) return true
                 val top = currentTop(target)
                 return DexWindowControl.isRecentsTask(top) || overlayState(target).taskSwitcher
             }
@@ -2215,7 +2305,13 @@ object CarUiCaster {
              * 调用方只在“认为多任务中心已打开”时才调用本方法，避免 APP_SWITCH 反而把它打开。
              */
             private suspend fun dismissRecents(target: Int): Boolean {
-                // 自建多任务面板：直接结束面板 Activity，无需走系统 Quickstep 的兜底链。
+                // 自建 GL 位图多任务面板：直接清叠加层，无需走系统 Quickstep 的兜底链。
+                if (CarRecentsOverlay.isOpenFor(target)) {
+                    val closed = CarRecentsOverlay.closeAndAwait(target)
+                    DexCarRepo.log("DEX: recents dismiss display=$target via=car_recents_overlay closed=$closed")
+                    return closed
+                }
+                // 旧的 Presentation 多任务面板：
                 if (CarRecentsPanel.isOpen(target)) {
                     val closed = CarRecentsPanel.closeAndAwait(target)
                     DexCarRepo.log("DEX: recents dismiss display=$target via=custom_panel closed=$closed")
@@ -2435,30 +2531,25 @@ object CarUiCaster {
                         if (nav == null) {
                             val item = DexLockTaskbar.itemAt(target, x, width)
                             if (item == null) return@launch
-                            val pkg = item.packageName
-                            DexLockTaskbar.setActiveOptimistic(target, pkg)
-                            val startedAt = SystemClock.uptimeMillis()
-                            val result = try {
-                                DexWindowControl.bringTaskToFront(item.task, target)
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (t: Throwable) {
-                                "ERR:${t.javaClass.simpleName}:${t.message.orEmpty().take(80)}"
+                            if (item.task.taskId <= 0) {
+                                // 首帧占位图标（真实 recentTasks 尚未返回）：只触发刷新，不向 -1 发聚焦命令。
+                                DexLockTaskbar.requestRefresh()
+                                return@launch
                             }
-                            val costMs = SystemClock.uptimeMillis() - startedAt
+                            val pkg = item.packageName
+                            // 锁屏保活期间不直接聚焦任务（WMS 会把全屏任务 relayout 成错位小窗）；
+                            // 记录待启动任务，解锁稳定后由 watchDexDesktop 统一恢复。
+                            pendingLockLaunch = item.task
+                            DexLockTaskbar.setActiveOptimistic(target, pkg)
                             DexLockTaskbar.requestRefresh()
                             DexCarRepo.log(
                                 "DEX: lock_taskbar icon display=$target x=$x pkg=$pkg " +
-                                    "label=${item.label} costMs=$costMs result=${result.take(160)}",
+                                    "label=${item.label} deferred=until_unlock taskId=${item.task.taskId}",
                             )
-                            if (!result.startsWith("failed") && !result.startsWith("ERR")) {
-                                // 乐观高亮已生效，这里只校准桌面/多任务状态，避免下一次触摸语义错位。
-                                reconcileTaskbar(target, "lock-icon pkg=$pkg")
-                            }
                             return@launch
                         }
                     }
-                    val customBefore = CarRecentsPanel.isOpen(target)
+                    val customBefore = CarRecentsPanel.isOpen(target) || CarRecentsOverlay.isOpenFor(target)
                     val switcherBefore = DexDisplayState.taskSwitcherVisible ||
                         DexDisplayState.recentsLikelyOpen
                     val shadeBefore = DexDisplayState.notificationShadeVisible
@@ -2470,7 +2561,11 @@ object CarUiCaster {
                     // 锁屏补位任务栏激活时三键也必须走宿主逻辑（原生任务栏已隐藏，注入只会落空）。
                     if (dexOverlayNative && !lockBarActive) {
                         if (customBefore) {
-                            val closed = CarRecentsPanel.closeAndAwait(target)
+                            val closed = if (CarRecentsOverlay.isOpenFor(target)) {
+                                CarRecentsOverlay.closeAndAwait(target)
+                            } else {
+                                CarRecentsPanel.closeAndAwait(target)
+                            }
                             DexCarRepo.log("DEX: taskbar native custom-recents-close display=$target nav=$nav closed=$closed")
                             scope.launch { reconcileTaskbar(target, "native custom-dismiss nav=$nav") }
                             return@launch
@@ -2492,7 +2587,11 @@ object CarUiCaster {
                     when (nav) {
                         DexTaskbarNav.BACK -> {
                             if (customBefore) {
-                                val closed = CarRecentsPanel.closeAndAwait(target)
+                                val closed = if (CarRecentsOverlay.isOpenFor(target)) {
+                                    CarRecentsOverlay.closeAndAwait(target)
+                                } else {
+                                    CarRecentsPanel.closeAndAwait(target)
+                                }
                                 DexCarRepo.log(
                                     "DEX: taskbar nav=back display=$target at=$x,$y action=custom-dismiss closed=$closed",
                                 )
@@ -2541,6 +2640,20 @@ object CarUiCaster {
                             return@launch
                         }
                         DexTaskbarNav.HOME -> {
+                            // DeX 桌面上点 Home 只会聚焦桌面，已展开的 freeform 窗口仍留在最前。
+                            // 与原生 HOME 点击并发执行 helper 最小化，让 Home 真正露出桌面（不阻塞首击）。
+                            // 不依赖 desktopVisible 判断：桌面在 freeform 后面时该值可能已为 true，
+                            // 若因此跳过最小化会留下“桌面+浮窗”叠加；minimizeVisibleFreeforms 自己会跳过无浮窗场景。
+                            if (!lockBarActive) {
+                                scope.launch {
+                                    val minimized = runCatching { DexWindowControl.minimizeVisibleFreeforms(target) }
+                                        .getOrDefault(0)
+                                    if (minimized > 0) {
+                                        DexLockTaskbar.requestRefresh()
+                                        DexCarRepo.log("DEX: taskbar nav=home minimizedFreeforms=$minimized display=$target")
+                                    }
+                                }
+                            }
                             // 自建虚拟屏三键由宿主处理。真机日志里用户点 HOME 的坐标多在 (94..123, 704..706)，
                             // 贴近任务栏下沿会导致原生点击不命中（RECENTS 用固定中心点一直有效）。
                             // 这里统一改点任务栏三键中心 (103, height - taskbarPx/2)，随后按
@@ -2549,7 +2662,11 @@ object CarUiCaster {
                             // 逐级回读校验，避免某一步在 ROM 上只返回成功但不切换前台。
                             var customClosed: Boolean? = null
                             if (customBefore) {
-                                customClosed = CarRecentsPanel.closeAndAwait(target)
+                                customClosed = if (CarRecentsOverlay.isOpenFor(target)) {
+                                    CarRecentsOverlay.closeAndAwait(target)
+                                } else {
+                                    CarRecentsPanel.closeAndAwait(target)
+                                }
                                 DexDisplayState.setOverlays(false, false)
                                 DexDisplayState.markRecentsClosed()
                                 DexCarRepo.log(
@@ -2700,7 +2817,15 @@ object CarUiCaster {
                             return@launch
                         }
                         DexTaskbarNav.RECENTS -> {
-                            if (customBefore) {
+                            if (CarRecentsOverlay.isOpenFor(target)) {
+                                val closed = CarRecentsOverlay.closeAndAwait(target)
+                                DexCarRepo.log(
+                                    "DEX: taskbar nav=recents display=$target at=$x,$y action=car-recents-dismiss closed=$closed",
+                                )
+                                scope.launch { reconcileTaskbar(target, "recents-car-dismiss closed=$closed") }
+                                return@launch
+                            }
+                            if (CarRecentsPanel.isOpen(target)) {
                                 val closed = CarRecentsPanel.closeAndAwait(target)
                                 DexCarRepo.log(
                                     "DEX: taskbar nav=recents display=$target at=$x,$y action=custom-dismiss closed=$closed",
@@ -2709,12 +2834,11 @@ object CarUiCaster {
                                 return@launch
                             }
                             if (switcherBefore && !lockBarActive) {
-                                // 兼容旧 Quickstep 多任务页：若它意外还在前台，先走原收起兜底链。
-                                // 锁屏补位任务栏下原生栏已隐藏，跳过这条会向栏后注入点击的路径。
+                                // 兼容旧 Quickstep 多任务页：若它意外还在前台，先走收起兜底链。
                                 val clicked = runCatching { SpikeShell.mouseClick(target, x, y) }
                                     .getOrDefault("ERR")
                                 scope.launch {
-                                    kotlinx.coroutines.delay(300)
+                                    kotlinx.coroutines.delay(260)
                                     var closed = !recentsVisible(target)
                                     if (!closed) closed = dismissRecents(target)
                                     if (closed) markRecentsClosed(target)
@@ -2733,39 +2857,36 @@ object CarUiCaster {
                                 DexCarRepo.log(
                                     "DEX: taskbar nav=recents display=$target shadeBefore=true shadeClosed=$shadeClosed",
                                 )
-                                kotlinx.coroutines.delay(120)
+                                kotlinx.coroutines.delay(100)
                             }
-                            // 不再使用自建 Presentation 多任务面板：Android 17 上 App 进程向
-                            // shell 虚拟屏加 Presentation 会被 WMS 拒绝，点了只会什么都不发生。
-                            // 直接打开三星原生 Task Switcher：解锁时点原生任务栏 Recents 按钮；
-                            // 锁屏补位栏激活时原生任务栏被隐藏，改用 display 级 APP_SWITCH 键。
-                            val opened = if (lockBarActive) {
-                                runCatching {
-                                    SpikeShell.consoleKey(target, android.view.KeyEvent.KEYCODE_APP_SWITCH, 0)
-                                }.getOrDefault("ERR")
-                            } else {
-                                val recentsY = (height - taskbarPx() / 2)
-                                    .coerceIn(0, (height - 1).coerceAtLeast(0))
-                                runCatching { SpikeShell.mouseClick(target, 53, recentsY) }.getOrDefault("ERR")
+                            // 三星原生 RecentsActivity 在 720p 副屏上只画顶栏、无任务卡片（已实测），
+                            // 改为自建 GL 位图多任务面板：不建 Window、不走系统 Quickstep，卡片来自
+                            // DexWindowControl.recentTasks，点击切前台、关闭按钮移除任务。
+                            val ctx = appCtx
+                            if (ctx == null) {
+                                DexCarRepo.log("DEX: taskbar nav=recents display=$target ignored no_context")
+                                return@launch
                             }
-                            DexDisplayState.setOverlays(shadeStillOpen, true)
-                            DexDisplayState.markRecentsOpen()
+                            CarRecentsOverlay.open(ctx, target, width, height, taskbarPx())
                             DexCarRepo.log(
-                                "DEX: taskbar nav=recents display=$target at=$x,$y action=open-system " +
-                                    "lockBarActive=$lockBarActive result=$opened",
+                                "DEX: taskbar nav=recents display=$target at=$x,$y action=open-car-recents " +
+                                    "lockBarActive=$lockBarActive shadeStillOpen=$shadeStillOpen",
                             )
                             scope.launch {
-                                kotlinx.coroutines.delay(220)
-                                reconcileTaskbar(target, "recents-open-system result=$opened")
+                                kotlinx.coroutines.delay(260)
+                                reconcileTaskbar(target, "recents-open-car")
                             }
                             return@launch
                         }
                         null -> Unit
                     }
                     if (customBefore) {
-                        // 多任务面板打开时点任务栏右侧图标：先收起顶层 Presentation，再把点击透给原生任务栏，
-                        // 否则面板会继续盖在新切出的应用上。
-                        val closed = CarRecentsPanel.closeAndAwait(target)
+                        // 多任务面板打开时点任务栏右侧图标：先收起面板，再把点击透给原生任务栏。
+                        val closed = if (CarRecentsOverlay.isOpenFor(target)) {
+                            CarRecentsOverlay.closeAndAwait(target)
+                        } else {
+                            CarRecentsPanel.closeAndAwait(target)
+                        }
                         DexDisplayState.setOverlays(false, false)
                         DexDisplayState.markRecentsClosed()
                         DexCarRepo.log(
@@ -2794,6 +2915,12 @@ object CarUiCaster {
                 val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
                 reconcileJob = job
                 kotlinx.coroutines.delay(200)
+                if (CarRecentsOverlay.isOpenFor(target)) {
+                    DexDisplayState.setOverlays(false, false)
+                    DexDisplayState.markRecentsClosed()
+                    DexCarRepo.log("DEX: taskbar state display=$target $reason topAfter=self/car-recents")
+                    return
+                }
                 if (CarRecentsPanel.isOpen(target)) {
                     val panelOverlay = overlayState(target)
                     DexDisplayState.setOverlays(panelOverlay.notificationShade, false)
@@ -2815,7 +2942,7 @@ object CarUiCaster {
                 // 桌面确实在前且多任务中心不可见：把“刚打开过多任务”的开关记账一并清掉，
                 // 否则用户下一次点 Recents 会被误判成“要收起”，反而再打开一次。
                 if (home && !overlay.taskSwitcher) DexDisplayState.markRecentsClosed()
-                    DexCarRepo.log(
+                DexCarRepo.log(
                     "DEX: taskbar state display=$target $reason topAfter=${topLabel(top)} " +
                         "shade=${overlay.notificationShade} switcher=${overlay.taskSwitcher}",
                 )
@@ -2851,6 +2978,28 @@ object CarUiCaster {
             log = { DexCarRepo.log(it) },
         )
 
+        /** 诊断入口：绕过车载引擎 grant，直接走 handleDexFrame 全链路（任务栏/锁屏栏/抽屉/标题栏）。 */
+        fun debugDispatch(action: Int, x: Int, y: Int): Boolean {
+            if (retired) return false
+            val cx = x.coerceIn(0, (width - 1).coerceAtLeast(0))
+            val cy = y.coerceIn(0, (height - 1).coerceAtLeast(0))
+            val frame = CarTouchFrame.fromNative(action, intArrayOf(0, cx, cy)) ?: return false
+            main.post {
+                if (retired) return@post
+                if (frame.masked == MotionEvent.ACTION_DOWN) noteUserInteraction()
+                if (SettingsStore.dexMode) {
+                    handleDexFrame(frame, engineToken, 0L) { true }
+                } else {
+                    val page = MapController.touchPageStamp()
+                    val grant = CarTouchGesture.Grant(engineToken, 0L, page)
+                    gesture.dispatch(frame, grant, true) {
+                        targetForDown(page, { true }) { CarReceiverUi.state.value.screenOwned != false }
+                    }
+                }
+            }
+            return true
+        }
+
         override fun onTouchFrame(engineGeneration: Long, screenGrant: Long, canvasWidth: Int, canvasHeight: Int,
                                   action: Int, pointers: IntArray) {
             if (retired || engineGeneration != engineToken) return
@@ -2874,6 +3023,9 @@ object CarUiCaster {
 
         private var lastTouchDropLogAt = 0L
         private var appDrawerGesture = false
+        private var recentsGesture = false
+        private var lastDrawerGuardLogAt = 0L
+        private var lastRecentsGuardLogAt = 0L
 
         private fun handleDexFrame(
             frame: CarTouchFrame,
@@ -2908,6 +3060,42 @@ object CarUiCaster {
             val inBarY = inTaskbar(frame.y)
             // 来电浮窗画在合成器最上层，点击必须先由它消费，不能再落到后面的应用/标题栏。
             if (DexCallOverlay.onTouch(frame) { current() }) return
+            // 锁屏应用抽屉刚关闭的 320ms 内吞掉触摸，防止关闭手势/关闭按钮后的下一帧落到桌面误开应用。
+            if (DexLockAppDrawer.shouldSwallowTouch()) {
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastDrawerGuardLogAt >= 1_000L) {
+                    lastDrawerGuardLogAt = nowMs
+                    DexCarRepo.log("DEX: app_drawer touch_guard swallowed action=${frame.masked} at=${frame.x},${frame.y}")
+                }
+                return
+            }
+            // 自建多任务面板刚关闭的 320ms 内吞掉触摸，避免关面板/切任务的点击透传到下层。
+            if (CarRecentsOverlay.shouldSwallowTouch()) {
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastRecentsGuardLogAt >= 1_000L) {
+                    lastRecentsGuardLogAt = nowMs
+                    DexCarRepo.log("DEX: car_recents touch_guard swallowed action=${frame.masked} at=${frame.x},${frame.y}")
+                }
+                return
+            }
+            // 自建多任务面板打开时：内容区触摸全部由面板消费；底部任务栏仍走原任务栏点击分发。
+            if (CarRecentsOverlay.isOpenFor(target)) {
+                if (frame.masked == MotionEvent.ACTION_DOWN) {
+                    if (!inBarY) {
+                        recentsGesture = true
+                        CarRecentsOverlay.onFrame(frame)
+                        return
+                    }
+                    recentsGesture = false
+                    CarRecentsOverlay.cancelGesture()
+                } else if (recentsGesture) {
+                    CarRecentsOverlay.onFrame(frame)
+                    if (frame.masked == MotionEvent.ACTION_UP || frame.masked == MotionEvent.ACTION_CANCEL) {
+                        recentsGesture = false
+                    }
+                    return
+                }
+            }
             // 锁屏应用抽屉打开时：内容区触摸全部由抽屉消费；底部任务栏仍走原任务栏点击分发。
             if (DexLockAppDrawer.isOpenFor(target)) {
                 if (frame.masked == MotionEvent.ACTION_DOWN) {
@@ -2944,7 +3132,8 @@ object CarUiCaster {
                 // 与桌面一样只可靠响应鼠标：单击翻译成 mouseClick（坐标与桌面完全一致），
                 // 拖动仍由状态机在超过阈值后补发原生 DOWN 继续走触摸。
                 // 例外：通知面板底栏媒体区是面板内容，必须走原生触摸，不能转鼠标点击。
-                desktopVisible = !CarRecentsPanel.isOpen(target) && !shadeBottomContent &&
+                desktopVisible = !CarRecentsPanel.isOpen(target) &&
+                    !CarRecentsOverlay.isOpenFor(target) && !shadeBottomContent &&
                     (DexDisplayState.desktopVisible ||
                         (dexOverlayNative && (DexDisplayState.taskSwitcherVisible ||
                             shadeVisible))),
@@ -3151,6 +3340,7 @@ object CarUiCaster {
         // 会话在“主屏被收回、出帧已暂停”的状态结束时，下一次连接必须从正常出帧开始。
         DexFramePump.setPaused(false)
         CarRecentsPanel.closeCurrent("session_stop")
+        CarRecentsOverlay.closeAll("session_stop")
         DexLockAppDrawer.closeAll("session_stop")
         DexWindowChrome.reset("session_stop")
         DexLockTaskbar.hide()

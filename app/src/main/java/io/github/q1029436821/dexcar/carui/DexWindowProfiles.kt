@@ -80,7 +80,16 @@ internal object DexWindowProfilePolicy {
     ): DexDisplayState.WindowBounds {
         val minW = minWidthPx(packageName, screenW)
         val maxW = maxNormalWidthPx(packageName, screenW)
+        val availableH = (screenH - barPx).coerceAtLeast(titleHeight + 80)
         if (savedVisual != null && savedVisual.right > savedVisual.left && savedVisual.bottom > savedVisual.top) {
+            // 旧版全宽窗口（网易云/抖音等）保存下来的 visual 顶部带 120px 偏移，导致车机
+            // 最上方一直露三星桌面时钟/天气。全宽窗口统一迁移成顶到 0、铺到任务栏上沿。
+            if (savedVisual.top > 0 && savedVisual.right - savedVisual.left >= (screenW * 0.75f).toInt()) {
+                return DexWindowChromeLayout.clampVisual(
+                    DexDisplayState.WindowBounds(0, 0, screenW, availableH),
+                    screenW, screenH, barPx, titleHeight, minW, maxW,
+                )
+            }
             return DexWindowChromeLayout.clampVisual(
                 savedVisual, screenW, screenH, barPx, titleHeight, minW, maxW,
             )
@@ -88,9 +97,13 @@ internal object DexWindowProfilePolicy {
         val profile = profileFor(packageName)
         if (profile?.portraitDefault == true) {
             val width = (screenW * profile.portraitWidthRatio).roundToInt().coerceIn(minW, maxW)
-            val availableH = (screenH - barPx).coerceAtLeast(titleHeight + 80)
             val left = ((screenW - width) / 2).coerceAtLeast(0)
             return DexDisplayState.WindowBounds(left, 0, left + width, availableH)
+        }
+        // 三星桌面新开/恢复的全宽自由窗默认落在 y=160 以下（上面还画着桌面时钟/天气）。
+        // 车机上直接给全宽应用一整块 0..任务栏上沿的窗口，由自绘标题栏盖住顶部。
+        if (taskBounds.right - taskBounds.left >= (screenW * 0.75f).toInt()) {
+            return DexDisplayState.WindowBounds(0, 0, screenW, availableH)
         }
         return DexWindowChromeLayout.initialVisual(
             taskBounds, screenW, screenH, barPx, titleHeight, minW, maxW,

@@ -136,6 +136,11 @@ class WifiJoiner(
         channelFallbackFailed = false
         lastRequestWaitStage = null
         hintRetryAllowed = false
+        if (runCatching { CarWifiPolicy.isVpnCapturingAllTraffic(connectivityManager) }.getOrDefault(false)) {
+            lastFailureReason = CarWifiFailure.VPN_BLOCKED.message
+            diagnose("vpn_blocked active_vpn=true bypassable=false")
+            return JoinResult.Failed
+        }
         // Password length alone cannot distinguish WEP from valid 10/13/26-character WPA2.
         if (isUnsupportedPassphrase(psk)) {
             lastFailureReason = "热点密码不足 8 位，无法按 WPA2 入网"
@@ -687,15 +692,17 @@ class WifiJoiner(
 
     private fun ready(network: Network, verifiedSystemHotspot: Boolean = false): Boolean =
         CarWifiPolicy.canReuse(connectivityManager.getNetworkCapabilities(network), verifiedSystemHotspot || ownsLiveRequest(network)) &&
-            CarWifiPolicy.hasUsableAddress(connectivityManager.getLinkProperties(network))
+            CarWifiPolicy.isReadyForBind(connectivityManager.getLinkProperties(network))
 
     private fun readiness(network: Network?): String {
         val caps = network?.let(connectivityManager::getNetworkCapabilities)
-        val addresses = network?.let(connectivityManager::getLinkProperties)?.linkAddresses.orEmpty()
+        val link = network?.let(connectivityManager::getLinkProperties)
+        val addresses = link?.linkAddresses.orEmpty()
         return "wifi=${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true} " +
             "internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
             "validated=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true} " +
-            "v4_count=${addresses.count { it.address is java.net.Inet4Address }} v6_count=${addresses.count { it.address is java.net.Inet6Address }}"
+            "v4_count=${addresses.count { it.address is java.net.Inet4Address }} v6_count=${addresses.count { it.address is java.net.Inet6Address }} " +
+            "usable=${CarWifiPolicy.hasUsableAddress(link)} ready=${CarWifiPolicy.isReadyForBind(link)} routes=${link?.routes?.size ?: 0}"
     }
 
     /**
@@ -790,7 +797,7 @@ class WifiJoiner(
                 caps == null -> CarWifiFailure.CAPABILITIES_UNAVAILABLE
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> CarWifiFailure.NOT_WIFI
                 !CarWifiPolicy.canReuse(caps, verifiedSystemHotspot || ownedRequest) -> CarWifiFailure.UNVERIFIED_NETWORK
-                !CarWifiPolicy.hasUsableAddress(connectivityManager.getLinkProperties(network)) -> CarWifiFailure.NO_USABLE_ADDRESS
+                !CarWifiPolicy.isReadyForBind(connectivityManager.getLinkProperties(network)) -> CarWifiFailure.NO_USABLE_ADDRESS
                 else -> null
             }
         } catch (error: RuntimeException) {
@@ -815,8 +822,14 @@ class WifiJoiner(
             return false
         }
         if (ok) boundNetwork.set(network)
-        diagnose("$prefix phase=bind result=${if (ok) "ok" else "android_refused"}")
-        if (!ok) onFailure(CarWifiFailure.BIND_REFUSED)
+        if (!ok) {
+            val vpnBlocked = runCatching { CarWifiPolicy.isVpnCapturingAllTraffic(connectivityManager) }
+                .getOrDefault(false)
+            diagnose("$prefix phase=bind result=${if (vpnBlocked) "vpn_blocked" else "android_refused"} vpn_blocked=$vpnBlocked")
+            onFailure(if (vpnBlocked) CarWifiFailure.VPN_BLOCKED else CarWifiFailure.BIND_REFUSED)
+        } else {
+            diagnose("$prefix phase=bind result=ok")
+        }
         ok
     }
 

@@ -16,6 +16,12 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.provider.Settings
@@ -138,6 +144,11 @@ class MusicNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         connected = this
+        cancelRebindRetry()
+        DexCarRepo.log(
+            "MUSIC: onListenerConnected should=${shouldListen()} access=${MusicBridge.hasAccess(this)} " +
+                "auto=${DexCarRepo.automaticConnectionAllowed} session=${DexCarRepo.hasCurrentSession}",
+        )
         if (shouldListen()) {
             MusicBridge.attach(this)
             replayNavigation()
@@ -149,6 +160,7 @@ class MusicNotificationListener : NotificationListenerService() {
         if (connected !== this || !shouldListen()) return
         ensureAttached()
         notification?.let {
+            CarNotificationChime.onPosted(it)
             if (it.packageName == WechatCalls.PACKAGE) refreshWechatCall()
             if (it.notification.category == android.app.Notification.CATEGORY_CALL ||
                 runCatching { DialerCallNotification.isCallStyle(it.notification) }.getOrDefault(false) ||
@@ -229,6 +241,7 @@ class MusicNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        DexCarRepo.log("MUSIC: onListenerDisconnected should=${shouldListen()} access=${MusicBridge.hasAccess(this)}")
         disconnectNavigation()
         if (MusicBridge.isAttachedTo(this)) MusicBridge.detach()
         super.onListenerDisconnected()
@@ -246,6 +259,8 @@ class MusicNotificationListener : NotificationListenerService() {
 
     companion object {
         private val main = Handler(Looper.getMainLooper())
+        private val rebindScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        @Volatile private var rebindJob: Job? = null
         // Keep the system-granted listener separate from optional media work. requestUnbind
         // during an idle callback can race requestRebind and leave a bound but idle service.
         @Volatile private var connected: MusicNotificationListener? = null
@@ -310,28 +325,93 @@ class MusicNotificationListener : NotificationListenerService() {
             }
         }
 
+        private fun cancelRebindRetry() {
+            rebindJob?.cancel()
+            rebindJob = null
+        }
+
+        /**
+         * 0.3.0.72 实测：连接启动时仅靠 requestRebind 在 One UI 9 上可能不生效，手动 allow_listener
+         * 却能立即绑定。这里保留正常 requestRebind，同时延时重试；若仍无回调且 Shizuku 可用，用 shell
+         * 侧 `cmd notification disallow_listener/allow_listener` 自愈一次（与人工修复路径一致）。
+         */
+        private fun scheduleAutoRebind(app: Context, component: ComponentName) {
+            if (rebindJob?.isActive == true) return
+            rebindJob = rebindScope.launch {
+                val spec = component.flattenToString()
+                try {
+                    delay(900)
+                    if (connected != null || !shouldListen()) return@launch
+                    main.post { if (connected == null && shouldListen()) runCatching { requestRebind(component) } }
+                    DexCarRepo.log("MUSIC: auto-rebind retry#1 fired")
+                    delay(900)
+                    if (connected != null || !shouldListen()) return@launch
+                    if (!MusicBridge.hasAccess(app)) {
+                        DexCarRepo.log("MUSIC: auto-rebind aborted access=false")
+                        return@launch
+                    }
+                    val ready = runCatching { ShizukuTools.isReady }.getOrDefault(false)
+                    if (!ready) {
+                        DexCarRepo.log("MUSIC: auto-rebind fallback skipped shizukuNotReady")
+                        return@launch
+                    }
+                    val dis = runCatching { ShizukuTools.exec("cmd notification disallow_listener $spec", 2_500) }
+                    delay(160)
+                    val allow = runCatching { ShizukuTools.exec("cmd notification allow_listener $spec", 2_500) }
+                    DexCarRepo.log(
+                        "MUSIC: auto-rebind fallback toggle disallow=${dis.getOrNull()?.code ?: "ERR"} " +
+                            "allow=${allow.getOrNull()?.code ?: "ERR"}",
+                    )
+                    delay(900)
+                    if (connected == null && shouldListen()) {
+                        main.post { if (connected == null && shouldListen()) runCatching { requestRebind(component) } }
+                        DexCarRepo.log("MUSIC: auto-rebind retry#2 fired")
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    DexCarRepo.log("MUSIC: auto-rebind error ${t.javaClass.simpleName}:${t.message}")
+                }
+            }
+        }
+
         /** Re-evaluate on delivery so rapid stop/start or switch changes cannot apply stale state. */
         fun sync(context: Context) {
             val app = context.applicationContext
             main.post {
                 val component = ComponentName(app, MusicNotificationListener::class.java)
                 // Migrate the local component-gating trial; use on-demand binding instead.
+                var wasDisabled = false
                 runCatching {
                     if (app.packageManager.getComponentEnabledSetting(component) ==
                         android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                        wasDisabled = true
                         app.packageManager.setComponentEnabledSetting(component,
                             android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
                             android.content.pm.PackageManager.DONT_KILL_APP)
                     }
                 }.onFailure { DexCarRepo.log("MUSIC: 恢复监听组件失败 ${it.message}") }
-                if (!shouldListen()) {
+                val should = shouldListen()
+                val isConnected = connected != null
+                val access = MusicBridge.hasAccess(app)
+                DexCarRepo.log(
+                    "MUSIC: sync should=$should connected=$isConnected access=$access " +
+                        "componentReset=$wasDisabled auto=${DexCarRepo.automaticConnectionAllowed} " +
+                        "session=${DexCarRepo.hasCurrentSession}",
+                )
+                if (!should) {
+                    cancelRebindRetry()
                     pauseListening()
-                } else if (connected != null) {
+                } else if (isConnected) {
+                    cancelRebindRetry()
                     connected?.ensureAttached()
                     connected?.replayNavigation()
-                } else if (MusicBridge.hasAccess(app)) {
-                    runCatching { requestRebind(ComponentName(app, MusicNotificationListener::class.java)) }
+                } else if (access) {
+                    runCatching { requestRebind(component) }
                         .onFailure { DexCarRepo.log("MUSIC: 恢复系统绑定失败 ${it.message}") }
+                    scheduleAutoRebind(app, component)
+                } else {
+                    DexCarRepo.log("MUSIC: 无通知使用权，等待用户授权")
                 }
             }
         }

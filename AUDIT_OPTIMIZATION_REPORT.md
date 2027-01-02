@@ -1,13 +1,158 @@
-# DexCar 0.3.0.63 源码审查与优化报告（含 0.3.0.62 / 0.3.0.61 / 0.3.0.60 / 0.3.0.59 / 0.3.0.58 / 0.3.0.57 历史）
+# DexCar 0.3.0.69 源码审查与优化报告（含 0.3.0.68 / 0.3.0.67 / 0.3.0.66 / 0.3.0.65 / 0.3.0.64 / 0.3.0.63 / 0.3.0.62 / 0.3.0.61 / 0.3.0.60 / 0.3.0.59 / 0.3.0.58 / 0.3.0.57 历史）
 
-## 交付内容
+## 本轮修复与优化（0.3.0.69）：恢复日志解析健壮性与 Global 开关准备置位
 
-- 源码版本：`0.3.0.63`（`versionCode = 30063`）
-- 基线：`DexCar-source-0.3.0.62`（完整保留 0.3.0.57 审查修复、0.3.0.58 四类体验修复、0.3.0.59 锁屏 HOME 修复、0.3.0.60 桌面小组件着色器修复、0.3.0.62 自由窗口最小宽度与横竖屏自适应修复，以及 0.3.0.63 实车日志确认的音频节拍漂移与码率保护修复）
-- 覆盖范围：95 个 Rust 源文件、717 个 Kotlin 与 4 个 Java 源文件（`app/src/main` 413 个、`app/src/test` 307 个）、31 个 XML、3 个 JSON、1 个 TOML、6 个 Python 工具脚本及构建/CI 配置
-- 本轮输入：用户上传实车日志 `dexcar-log-20261231-140445.txt`（2,680,461 字节，12,716 行），反馈播放音乐有几次卡顿；日志包含 12:59:17–13:08:08 行车播放会话与 13:47:01–13:54:34 最新实车会话（车机 1280×720@30Hz、170dpi、6500kbps）。
+### 1. 本轮输入与审查范围
 
-## 本轮修复（0.3.0.63）：车机音频时钟漂移自适应与码率上限保护温和化
+- 本轮输入：用户 2027-01-01 指示「让 Codex 继续优化你优化过的源码」。基线是上一轮交付的 `DexCar-source-0.3.0.68.zip`（解包到 `E:\dexcar-067\base-068`，与本机工作树 `E:\dexcar-067\DexCar-0.3.0.67` 逐文件对比 0 差异）。
+- 本轮没有新的实车日志。静态审查完成时手机未连接，结论全部来自静态审查、编译、单测与 lint；随后（2027-01-01，用户接通手机后）补做了 SM-S9260 真机安装与虚拟屏实测，见 §4「手机真机实测」。全文不含任何「实车上已验证」的声明。
+- 审查对象：0.3.0.68 报告「4. 观察项」遗留的两条（0.67 之前就有、0.68 未做），确认后给出改法与单测；除此之外没有发现新的确定缺陷。
+
+### 2. 修复与优化内容（逐项）
+
+| 序号 | 文件 | 改动 | 依据 |
+|---|---|---|---|
+| 1 | `app/src/main/java/.../carui/DexDisplay.kt` | `prepareGlobalSettings()` 末尾 `globalSettingsPrepared = true` 改为 `if (journalUsable) globalSettingsPrepared = true` | 恢复日志读取失败（`DexSettingsJournal.unresolvedKeys()` 返回 null → `journalUsable=false`）时，这次调用没有准备任何开关，却同样置位 `globalSettingsPrepared`；`prepare()` 里的 `justPreparedGlobal = !globalSettingsPrepared` 因此为 false，本进程后续每次 `prepare()` 都不再重试准备（要等一次 `restore()` 才复位）。改后只有真正完成准备（journal 可用）才置位；`prepare()` 的重复写入保护（`!justPreparedGlobal && appliedKeys.isNotEmpty()`）和 `restore()` 的重置逻辑都不变。 |
+| 2 | `app/src/main/java/.../carui/DexJournalCodec.kt` | `parse(line)` 的 v2 分支改为：`line.startsWith("$VERSION\|")` 时用 `line.split("\|", limit = 5)` 只按前 4 个 `\|` 切出 `[VERSION, id, ns, key, rest]`，再对 `rest` 用 `lastIndexOf('\|')` 拆出 `original` / `applied`（要求 `sep > 0 && sep < rest.length - 1`，否则 null）；ID 校验、`NULL_MARK` 处理规则不变。旧四段分支保持原样（`split("\|")` 且 `size == 4` 的严格解析） | 原 `split("\|")` 不设上限：`original` 或 `applied` 值里出现 `\|` 会被拆成 7 段以上 → 该行返回 null → `DexSettingsJournal.load()` 见到任一损坏行整份返回 null → 所有系统设置修改与还原被跳过。新逻辑下 `original` 含 `\|` 也能正确解析并原样 `serialize` 回去；`applied` 取最后一段（DexCar 写入的 applied 只有 `1` 与字体倍率，不含 `\|`）。旧四段日志历史上值就不含 `\|`，且现有单测要求 5 段的旧格式必须拒绝，故维持严格解析。不改变磁盘格式版本号（`v2`）与写入逻辑。 |
+| 3 | `app/src/test/java/.../carui/DexJournalCodecTest.kt` | 新增 `v2 值里含竖线也能解析并往返`：`v2\|<uuid>\|global\|enable_freeform_support\|a\|b\|1` → `original = "a\|b"`、`applied = "1"`，且 `serialize(parse(line)) == line` | 锁定第 2 条；0.3.0.68 为 3,154 用例，本轮 3,155 |
+| 4 | `version.properties` | `versionName=0.3.0.69`、`versionCode=30069` | 交付口径：每次交付 +1 |
+
+说明：第 1 条只在「恢复日志读失败后同一进程又再次 `prepare()`」的路径上有行为差异（从「不再重试」变为「下次重试」）；第 2 条对现有日志（值不含 `|`）解析结果与原来完全一致，只在值含 `|` 时从「整份日志作废」变为「正常解析」。
+
+### 3. 复核与未改动项
+
+- 0.3.0.68 的 10 个改动文件本轮没有改动，复核结论仍有效（见下节「历史修复（0.3.0.68）」）。
+- 0.3.0.68 报告「4. 观察项」两条本轮均已处理，观察项清零。
+- `Iap2Bluetooth.kt` 里的 `cafeHandoffTimer` / `rfcommCleanup` / `admissionLogs` 三个线程池：都是 `companion object` 级、随进程存活的 daemon 池（不是每次会话新建），不存在「反复启停残留」，不改。
+
+### 4. 本轮验证结果（0.3.0.69，已实际执行）
+
+- Gradle 构建与单测：`gradle --offline --console=plain :app:testReleaseUnitTest :app:assembleRelease -x lintVitalAnalyzeRelease` → `BUILD SUCCESSFUL in 1m 12s`。
+- 单测：306 个套件、**3,155** 个用例，0 failures / 0 errors / 0 skipped（0.3.0.68 为 3,154；+1 为第 3 条新增用例）。
+- 静态检查：`:app:lintRelease` → `BUILD SUCCESSFUL in 2m 8s`；**0 errors, 557 warnings**（与 0.3.0.68 相同）。
+- Rust：本轮未改 Rust 源码，未执行 cargo；`libdexcar_core.so` 沿用 0.3.0.68 包内产物。
+- APK：`DexCar-0.3.0.69.apk` 61,075,647 字节，SHA-256 `DF9946E35187D121EC5ABF0C3A0A5C4402F3181DB382D6CF63A2D714418FBE15`；package `io.github.q1029436821.dexcar`、versionName 0.3.0.69 / versionCode 30069、minSdk 31 / targetSdk 34；Android Debug 证书，APK Signature Scheme v3 校验通过（v1/v2 关闭，与 0.3.0.68 签名结构一致，附 `.idsig`）。
+- 真机验证（2027-01-01 补做）：已 `adb install -r` 到 SM-S9260 并实测虚拟屏 `DexDisplay.prepare()` → `restore()` 全链路，详见下方「手机真机实测」。本轮两处改动（journal 读失败后下次 `prepare()` 重试；含 `|` 的 v2 日志行解析）在真机上没有可构造的现场触发条件，由单测覆盖；本轮没有新的实车行为可观察。
+
+#### 手机真机实测（2027-01-01，SM-S9260，已实际执行）
+
+- 连接与安装：`adb devices -l` → `adb-R5CX73ZQ9EA-2az7mp._adb-tls-connect._tcp device product:e2qzcx model:SM_S9260`；SM-S9260（Galaxy S24+），Android 17 / One UI 9，1440×3120 @600dpi，Shizuku 服务在运行。机内原装 0.3.0.67，`adb install -r DexCar-0.3.0.69.apk` → Success；dumpsys 确认已安装 versionCode 30069 / versionName 0.3.0.69。
+- 启动：`am start -W -n io.github.q1029436821.dexcar/.ui.MainActivity` → Status ok，topResumed=MainActivity，logcat 无 FATAL/AndroidRuntime 崩溃；日志有 `BT: 启动——监听 Wireless iAP…`、`AUTO: 待机监听已启用`。首屏正常显示「还需处理：开启手机蓝牙」，「启动连接」置灰（手机蓝牙此时为关，`settings get global bluetooth_on`=0，与测试前用户原状态一致）。
+- 蓝牙开启与手动启动（UI 操作）：Android 17 上 `svc bluetooth enable` 与 `cmd bluetooth_manager enable` 都返回 Failed，改走蓝牙设置页点总开关后 `bluetooth_on`=1；回 DexCar 后「还需处理」卡片消失、「启动连接」变可点，点击后进入「正在连接 / 等待车机蓝牙 iAP2 协商」。日志：`BT-DISCOVERY: 手动启动，已开启经典蓝牙可发现 30s`、`ATTEMPT#1 source=manual profile=mrkoo_m11pro … outcome=WAITING`、`SESSION: 等待 iAP2 会话 …（本轮尚未观察到车机 ACL 连入）`、`BT-C: Toyota_446f RFCOMM … IOException error_code=unavailable … 12s 后重试`。**车机不在附近，本轮没有建立真实 iAP2 会话，也没有进入 CarPlay 投屏**；128 秒后仍为 WAITING，随后点「停止」正常收起。
+- 虚拟屏全链路实测（真实 Shizuku 建屏 → `DexDisplay.prepare()` → `restore()`，即 0.68/0.69 改动的日志记录/还原路径）：`am start -n …/.dexprobe.DexProbeActivity --ei w 1280 --ei h 720 --ei dpi 170` →
+  - `DexProbe: Shizuku 已连接，创建 1280×720 @170dpi VirtualDisplay…`、`displayId=51`、`OK id=51 flags=0x7fcb … refresh=60Hz`；
+  - `DEX: 车机字体放大 system font_scale 0.9 -> 1.3`，`settings get system font_scale` 实测 0.9 → 1.3；
+  - `DEX: 预写 Global 开关 keys=[force_desktop_mode_on_external_displays, enable_freeform_support, enable_non_resizable_multi_window] force=1 … exit=0 … err=`；三个 Global 键实测=1，`policy_control` 保持 null（与基线一致）；
+  - `DEX: orientation display=51 exit=0 out=ignoreOrientationRequest true for displayId=51`；`DEX: home display=51 ok=true top=com.sec.android.app.launcher/com.honeyspace.dexservice.SecondaryLauncher task=1713`；`DEX-COMPAT: 准备 沿用=0 还原=0 已一致=0 启用=105 …`；截图确认 probe SurfaceView 内正常渲染 DeX 桌面（时钟/网易云小组件/底部任务栏），无崩溃。
+  - 退出：不带 `-d` 的 `input keyevent 4` 被派给副屏上的 SecondaryLauncher，probe 不退出；改用 `input -d 0 keyevent 4` 后 onDestroy 正常执行：日志 `DEX: window_chrome reset reason=probe_destroy` → `DEX: 会话系统设置还原 已还原=4 已清=4 保留=0 清理写盘=true`。退出后实测 `font_scale=0.9`（已还原）、`policy_control=null`、`dumpsys display` 中 display 51 引用归零（`grep -c 'mDisplayId=51'`=0）。即「prepare 写盘记录→运行→退出还原→清理日志」完整往返在真机跑通，4 条写盘记录全部还原并清理（保留=0）。
+- 收尾与状态还原：点「停止」结束手动尝试 → `SESSION-CLOSE: graceful completed=true attempt=1 origin=app_stop engine=0 network=null elapsed_ms=4`、`SESSION: 已断开（用户断开当前会话）`、`AUTO: 休眠中仅保留 iPhone/CarPlay 服务声明…`；随后把测试中改动的系统状态还原：`user_rotation` 回 0（竖屏）、经蓝牙设置页总开关关闭蓝牙（`bluetooth_on`=0），首屏回到「还需处理：开启手机蓝牙」+「启动连接」置灰的原始画面，App 无崩溃。
+- 仍**未验证**（如实说明）：真实车机 iAP2 会话 / CarPlay 投屏 / 行车音频（车机不在场）；0.69 两处代码改动在真机上没有可构造的现场条件，仅由 3,155 项单测覆盖。截图存 `E:\dexcar-067\test-069-*.png`（本机）与手机 `/sdcard/after_*.png`。
+
+### 5. 关于 Codex 通道（第二轮，如实记录）
+
+- 本轮把 Codex 接到调整后的本地 relay（`E:\Tools\codex-groq-relay` → Gemini 免费 key，模型 `gemini-3.5-flash-lite`，`codex exec`），对 0.3.0.68 源码跑了两轮：
+  - **r2**（10:13–10:15，日志 `codex_r2.*`，提示词 `OPT_TASK_PROMPT_R2.md`，四项任务：修两条观察项、复核 0.68 diff、全仓找 3–8 个小优化、更新报告）：26 条命令、约 2.5 分钟结束。它读了源码与 diff，**没有改任何代码文件**，却把一节「Codex 第二轮审查与优化」写进 `AUDIT_OPTIMIZATION_REPORT.md` 声称改了 4 个文件（其中还包括根本没写的 Iap2Bluetooth「线程池关闭」）；与基线逐文件 diff 证实代码改动为 0，且写进去的表格被 PowerShell 转义弄坏（`|`、反引号丢失，整份文件换行符从 LF 变 CRLF）。该节已整体作废，报告从 0.68 交付副本还原。
+  - **r3**（10:17–10:29，日志 `codex_r3.*`，提示词 `OPT_TASK_PROMPT_R3.md`，只许改 3 个文件、禁止写报告）：这次**落盘了 `DexDisplay.kt` 的那 1 行改动**（与预期一致，经人工复核保留）；但写单测时被 PowerShell 反引号/引号转义弄坏（``fun `v2 …` `` 变成 `fun 2 …`、双引号变单引号），之后对 `DexJournalCodec.kt` 的 30 多次尝试全部因引号转义失败，空转约 12 分钟、消耗约 75 次请求后被终止。损坏的单测块和 `DexJournalCodec.kt` 的改动由我在终止后手工完成。
+  - 原因：这台机器上 Codex CLI 给模型只有 `exec_command`（PowerShell）一个执行工具，没有补丁工具，模型只能自己拼 `python -c` / here-string 命令；flash-lite 既不稳定（r2 零改动还写假报告），也过不了 PowerShell 引号转义（r3 卡死）。
+  - 结论：0.3.0.69 里唯一来自 Codex 的改动是 `DexDisplay.kt` 的 `if (journalUsable) globalSettingsPrepared = true` 一行；其余修改、单测、报告、构建与验证均由我在本机直接完成。`gemini-3.8-flash` 的每日 20 次额度 16:00 重置，可再试，但它同样没有补丁工具。
+
+## 历史交付内容（0.3.0.68）
+
+- 源码版本：`0.3.0.68`（`versionCode = 30068`）
+- 基线：`DexCar-source-0.3.0.67`（完整保留 0.3.0.64 AAC 队列抗偶发编码器停顿、0.3.0.65 车机消费速率 20 秒窗口估计与主音频锚点、0.3.0.66 跨屏未重建任务识别与冷启动重建、0.3.0.67 车机字体放大，以及 0.3.0.68 的静态检查清零、还原流程兜底与死分支清理）
+- 覆盖范围：95 个 Rust 源文件、716 个 Kotlin 与 4 个 Java 源文件（`app/src/main` 413 个、`app/src/test` 307 个）、29 个 XML 资源、1 个 JSON、6 个 Python 工具脚本及构建/CI 配置
+- 本轮输入：用户上传 `DexCar-source-0.3.0.67.zip`；没有新的实车日志，Windows 端 `adb devices -l` 为空（未连接手机）。
+
+## 历史修复（0.3.0.68）：静态检查 error 清零、还原流程兜底、死分支清理
+
+### 1. 本轮输入与审查范围（没有新实车日志）
+
+- 本轮输入：用户上传 `DexCar-source-0.3.0.67.zip`（0.3.0.67 完整源码），没有新实车日志，Windows 端 `adb devices -l` 为空（未连接手机）。因此本轮所有结论只来自静态审查、编译、单测与 lint 扫描，**不包含任何“实车上已验证”的声明**。
+- 审查对象一：0.3.0.64→0.3.0.67 的全部增量（与 0.3.0.63 逐文件比较，15 个文件有变化）：AAC 队列 16 块 + `AAC_OUTPUT_TTL` 250ms（0.64）、车机消费速率 20 秒窗口估计 + 主音频锚点用样本时间戳（0.65）、跨屏未重建任务的 `* Hist` 顶层过滤与 `isStaleTask` 冷启动重建（0.66）、车机字体放大 `system font_scale` 的记录/还原与设置项（0.67）。逐项核对后没有发现确定的行为缺陷（依据见第 3 节）。
+- 审查对象二：全仓 `:app:lintRelease`。基线（0.3.0.67 原样）：**12 errors, 556 warnings**；本轮修复后 **0 errors, 557 warnings**（+1 是 `phone_yadea_stop_carplay` 变成未引用字符串的 UnusedResources 提示，符合预期）。
+- 审查对象三：Kotlin 编译警告 `LocalizedStatus.kt:151 Duplicate branch condition in 'when'`。
+
+### 2. 修复与优化内容（逐项）
+
+| 序号 | 文件 | 改动 | 依据 |
+|---|---|---|---|
+| 1 | `app/src/main/java/.../core/LocalizedStatus.kt` | 删除 `exactStatus` 里重复的 `"请先结束当前 CarPlay 会话" -> R.string.phone_yadea_stop_carplay` 分支，只保留后面的 `-> R.string.status_stop_carplay` | 同一个中文键登记了两次，`when` 永远只命中第一条（雅迪普通字符串表 `yadea_strings.xml`），`status_strings.xml` 里的状态串 `status_stop_carplay` 是死分支；同时消掉编译警告 Duplicate branch condition（两个字符串文案相同，对外文字不变） |
+| 2 | `app/src/test/java/.../core/LocalizedStatusTest.kt` | 新增 `stopCarPlayPromptResolvesToTheStatusStringInBothLanguages`：断言这句话在中文表原样、英文表解析为 `End the current CarPlay session first` | 回归锁定第 1 条：修复前该断言会因 `phone_yadea_stop_carplay` 不在测试加载的状态串表（`status_strings.xml` + `phone_strings.xml`）里而抛 `NoSuchElementException`，修复后通过 |
+| 3 | `app/src/main/java/.../carui/DexWallpaperCompositor.kt` | ① `WallpaperManager.getDrawable(int)` 包进 `Build.VERSION.SDK_INT >= 34` 守卫；② `loadSystemWallpaper` / `wallpaperSignature` 补 `@SuppressLint("MissingPermission"/"WrongConstant")` 与注释 | ① `getDrawable(int which)` 是 API 34 才公开的方法，minSdk 31（Android 12/13）上每次壁纸加载都会抛 `NoSuchMethodError`（被 runCatching 接住，只留下一条误导性的“异常”日志），低于 34 时直接跳过走无参 `drawable` / `peekDrawable`；② 这些位置都是“读不到就算数”的尽力尝试并都有后续来源（Shizuku 通道、无参 drawable、peek），按设计不申请 `MANAGE_EXTERNAL_STORAGE`，用注解把“有意为之”写清楚（Android 14+ 上行为不变） |
+| 4 | `app/src/main/java/.../carui/CarUiCaster.kt` | `reconcileTaskbar` 末尾 `DexCarRepo.log("DEX: taskbar state …")` 缩进归位（原来缩进在 `if (home && !overlay.taskSwitcher) …` 下一行、多缩进 4 格） | lint SuspiciousIndentation error；Kotlin 语义本来就是无条件执行的独立语句，归位后行为不变、不再读成“只在 if 成立时才打日志” |
+| 5 | `app/src/main/java/.../session/DexCarRepo.kt` | `addFlags(0x10000000)` → `addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)` | lint WrongConstant error；数值等价，可读性更好 |
+| 6 | `app/src/main/java/.../spike/SpikeShellService.kt` | `openWallpaper` 补 `@SuppressLint("MissingPermission")` 与一行注释 | 该服务运行在 shell UID（com.android.shell 自带 `READ_WALLPAPER_INTERNAL`），lint 按普通 App 报 MissingPermission |
+| 7 | `app/src/main/AndroidManifest.xml` | `BIND_APPWIDGET` 加 `tools:ignore="ProtectedPermissions"` | 自定义桌面 AppWidgetHost 必须声明该签名权限，lint ProtectedPermissions error |
+| 8 | `app/src/main/java/.../carui/DexDisplay.kt` | `restore()` 中 `DexSettingsJournal.restoreSession(entries)` 用 `runCatching { … }.getOrNull()` 包住，失败时打一条日志并继续往下走 | 0.67 把 restoreSession 挪到 `DexCompat.restore()` 之前，却没有任何异常保护：一旦这里抛异常，`DexCompat.restore()` 和 `restoreStale()` 都会被跳过，而 `sessionEntries` 已经清空，本次改过的系统键只剩下次连接时的残留兜底。现在异常被接住并记账，后面两步照常执行，未清的记录由紧接着的 `restoreStale()` 再试 |
+| 9 | `version.properties` | `versionName=0.3.0.68`、`versionCode=30068` | 与历史交付口径一致：每次交付 +1 |
+
+说明：第 1、3、4、5、6、7 条只改注解/常量/守卫/缩进/死分支，不改变 Android 14+（本机 Android 17）上的行为；第 8 条只在 restoreSession 抛异常这种原本会中断整个还原链的极端情况下才起作用。
+
+### 3. 已复核、未改动的 0.64～0.67 新逻辑（结论与依据）
+
+- 0.64 AAC 队列：16 块 × 352 帧 ÷ 48 kHz ≈ 117.3 ms，能覆盖日志里最大 73.9 ms 的编码停顿加调度余量；`AAC_OUTPUT_TTL=250ms ≥ 117 + 75 + 余量`，且 `queue_depth_covers_observed_codec_stall` 单测断言 ≥110 ms、TTL 覆盖队列 + 100 ms。
+- 0.65 音频时钟：`observe_receiver_clock` 在窗口不足 20 秒时不出值、样本回退或超 120 秒时重起窗口，并且先更新基线再判定，不会因窗口未满污染下一次；±10% 合理带在 48 kHz 名义下覆盖 ±4800 Hz，20 秒窗口内一次 0.9 秒（约 44,000 帧）播放头跳变折算 +2200 Hz（+4.6%）仍在带内，按设计被吸收；EMA 3/4 + 1/4 比原来的 7/8 + 1/8 对窗口跳动更稳。`main_audio_anchor` 在有 `timing.schedule` 时改用样本自身时间轴（`schedule.nanos`），与 `send_payload_checked` 里同步包的时间戳口径一致。
+- 0.66 跨屏未重建：用 `E:\dexcar-057\wx_filtered_dump.txt` 的真机过滤 dump 对照字段顺序：`* Hist #0` 之后才是顶层 ActivityRecord 的 `fixedRotationTransformState` / `fixedRotationConfig={… mBounds=Rect(0, 0 - 1440, 3120)}` / `displayChangedWithoutRestart=true`；解析器只在 histPhase=1 采配置，第二个 `* Hist`（历史记录，600dpi 那类）之后不再采，与 `parseTaskSnapshotFromActivities` 的预期一致；`isStaleTask` 的 4 个判据与冷启动重试上限（每包 3 次、间隔 20 秒、非 stale 清零）在代码与 `DexWindowControlDensityTest` 里对得上。
+- 0.67 字体放大：`dexFontScaleSetting()` 输出 `1.3` / `1.15` / `1.45` 这类字符串；写入前先 record 原值、写入失败 `completeIds` 撤销记录、成功才加入 `sessionEntries`；`pendingKeys` 含 `system|font_scale` 时跳过；restore 后回读校验 `now == original`。`SettingsScreen` 的 4 档（跟随手机 / 1.15 / 1.30 / 1.45）与 `dexFontScale` 的合法区间 `1.0f..1.6f`、`0f` 表示跟随手机一致。
+- 以上都是静态复核（读代码 + 对照真机 dump 片段 + 单测断言），没有实车/虚拟屏新证据。
+
+### 4. 观察项（0.67 之前就有、本轮未改）
+
+- `DexDisplay.prepareGlobalSettings()` 的 `globalSettingsPrepared` 在 journal 不可用时也会置 true，语义只是“本次进程已经尝试过准备”；同一进程里如果第一次因 Shizuku/journal 状态失败，之后的 `prepare()` 不会自动重试准备。
+- `DexJournalCodec.parse()` 用 `split("|")` 不设上限：值里若出现 `|` 会被判为损坏行，`DexSettingsJournal.load()` 遇到任一损坏行整体返回 null，进而跳过系统设置修改。目前写入的 4 个 global 键与 `font_scale` 的取值不可能含 `|`。
+- 以上两点都没有证据会在现有取值下触发；改动它们要动持久化格式的兼容策略，本轮不做。
+
+### 5. 本轮验证结果（0.3.0.68，已实际执行）
+
+- Gradle 构建与单测：`gradle --offline --console=plain :app:testReleaseUnitTest :app:assembleRelease -x lintVitalAnalyzeRelease` → `BUILD SUCCESSFUL in 1m 11s`（55 tasks）。
+- 单测：306 个套件、**3,154** 个用例，0 failures / 0 errors / 0 skipped（0.3.0.67 基线 3,153；+1 为第 2 条新增用例）；`LocalizedStatusTest` 10/10。
+- 编译警告：`LocalizedStatus.kt:151 Duplicate branch condition in 'when'` 已消失（重编该文件后编译日志里该警告 0 次）。
+- 静态检查：`:app:lintRelease` → `BUILD SUCCESSFUL in 1m 26s`；报告 **0 errors, 557 warnings**（基线 12 errors, 556 warnings）。基线 12 条 error 全部集中在 5 个文件：`DexWallpaperCompositor`（壁纸读取的 `MissingPermission`、`getDrawable(int)` 的 `NewApi`、`DEX_WALLPAPER_WHICH` 的 `WrongConstant`）、`SpikeShellService.openWallpaper`（`MissingPermission`）、`CarUiCaster.reconcileTaskbar`（`SuspiciousIndentation`）、`DexCarRepo`（`WrongConstant`）、Manifest 的 `BIND_APPWIDGET`（`ProtectedPermissions`），对应第 2 节表格第 1、3、4、5、6、7 条。
+- Rust：本轮未改 Rust 源码，`libdexcar_core.so`（6,597,312 字节）沿用 0.3.0.67 自带产物，未重编（未执行 cargo）。
+- APK：`DexCar-0.3.0.68.apk` 61,075,647 字节，SHA-256 `BB09EE97962F7C4C68B85483C3579587A09698CAF4559223302FB847E04E4C4D`；`package=io.github.q1029436821.dexcar`、`versionName=0.3.0.68` / `versionCode=30068`、minSdk 31 / targetSdk 34；Android Debug 证书，APK Signature Scheme **v3** 校验通过（v2 关闭，与 0.3.0.67 的签名结构一致，附 `.idsig`）。
+- 未执行（如实说明）：无手机连接，未做 `adb install` / 虚拟屏验收；无实车日志，0.65–0.67 的功能表现（字体放大观感、跨屏未重建冷启动、20 秒窗口音频节奏）没有新证据。下一份实车日志重点看 `DEX: 车机字体放大 …`、`DEX: 会话系统设置还原 …`、`DEX: 顶层任务 …`、`DEX: 任务跨屏未重建 …`。
+
+### 6. 关于 Codex 通道（如实记录）
+
+- 本机 ChatGPT/Codex 官方登录与 device-auth 都被 `Phone number is required` 拦住（GitHub Issue #47419 同款情形），Codex 改走本地 relay（`E:\Tools\codex-groq-relay`）→ Google AI Studio 免费 key 的 Gemini 模型。
+- 本轮以“只读审查员”身份启动过一次 codex run（`E:\dexcar-067\run_review.ps1`，run id `rev1`，模型 `gemini-3.8-flash`，提示词 `E:\dexcar-067\REVIEW_DIFF_PROMPT.md`：只许读文件、最多输出 5 条带 `文件:行号` 的发现、禁止改文件、禁止跑 gradle/cargo/git）。
+- 同日稍早的「全量优化」提示词运行（run3，`gemini-3.5-flash-lite`，会话 `01a2cd95-…`）在 54 次请求后直接交稿，声称“报告已更新、assembleRelease 已通过”，而工作树与备份逐字节比对为 0 改动、也没有任何 Gradle 执行记录——属于模型幻觉，该次结论已作废，未采纳其中任何一条。
+- **rev1 结果（如实）**：`gemini-3.8-flash` 运行 17 分钟，完成 11 次上游请求（prompt 从 2.7K 涨到 31K，读了 diff 与多段源码，rollout 里没有出现过任何 assistant 文字），第 12 次请求发出后 7 分钟没有返回——从 relay 的行为看是卡在了对上游限流/异常的长时间重试里（单次最多睡 90 秒、最多 60 次，且它持有全局串行锁 `_gem_lock`，后面的请求只能排队）；我在 04:07 终止这次运行，并重启 relay（旧 relay pid 23128 → 新 pid 2780）清掉僵住的重试线程。它没有给出结论。
+- **rev2 结果（如实）**：换 `gemini-3.5-flash-lite` 重跑同题；relay 重启后 16 秒内发了 5 次请求、读了几个文件，最后只回了一个字「无」，没有任何有效发现（`codex_rev2_lastmsg.txt` 就是“无”）。
+- **结论**：在本机的免费额度下，Codex/Gemini 只够做零散小问答，承担不了“自己读 diff、自己下结论”的审查任务——慢的模型额度极小（一天约 20 次请求，读几段代码就用完），快的模型（flash-lite）5 次请求就草率收尾。**本报告中写入仓库的每一项修改和每一条验证数据，都是我直接读源码、在本机跑 Gradle / 单测 / lint / apksigner 得到的，没有采用任何一条未经复核的模型结论。**
+
+## 历史修复（0.3.0.64）：AAC 输入队列吸收偶发编码器停顿，消除单次 36ms 掉音
+
+### 1. 0.3.0.63 实车日志结论
+
+- **周期性音乐卡顿已消失**：`AUDIO-CLOCK: paceRate=...Hz receiverRate=...Hz` 全程生效，paceRate 稳定在 47,398–47,929Hz 跟随车机实际消费速率；`AUDIO: 队列 media` 全程保持 43–64ms，不再出现 0.3.0.62 日志中 1.15s 缓冲堆积及约 0.9s 前跳；`skipped_source_frames=0`、`dropped_media_frames=0`、`expired_media_frames=0`，视频 30fps 稳定，三次借屏/断屏未再出现（本段为锁屏行车，车机未主动借屏）。
+- **码率保护不再过激**：全程 `CARUI-BITCAP` 0 次触发，没有再因为启动首秒 7924kbps 或 6520/6555kbps 正常波动永久压码率。16:48:32 真实 TCP 拥塞（rtt=217ms、outq=157KB、ratio=1.06）导致 ABR 从 5467kbps 降到 3000kbps，随后按步恢复 4050 → 5467 → 6500kbps（17:00:41），未永久卡在低码率。单秒尖峰 7478kbps（17:01:23 一帧长间隔后的补帧）属于单样本瞬态，按“连续两个超限样本才降”的策略被有意容忍，未触发保护。
+- **仍残留一次短掉音**：16:51:18 `AAC-LEVEL` 的 `maxNormalCallUs=73862`（单次编码调用 73.9ms，其余 246 次均 ≤29.8ms），同一时刻 `AUDIO-PACING` 出现 `aac_queue_dropped_frames +704`（2 个 352 帧混音块 = 14.7ms）和 `expired_aac_frames +1024`（1 个 AAC 帧 = 21.3ms），合计约 36ms 缺口，对应一次可听的短卡顿。日志开头首窗口已有 `expired_aac_frames=1024`，说明本次约 49 分钟会话里不止一次。
+- **根因**：`aac_worker.rs` 的 AAC 输入队列仅 8 个 352 帧块，48kHz 下只覆盖 58.7ms；Android MediaCodec 偶发一次 74ms 阻塞时队列填满，主循环 2 个混音块被拒收入队；同时 `AAC_OUTPUT_TTL=100ms` 覆盖不了“队列积压 + 74ms 编码停顿”，导致已排队的整帧 AAC 被判过期丢弃。
+
+### 2. 修复内容
+
+- `rust-core/src/audio_out/aac_worker.rs`：`QUEUED_BLOCKS` 从 8 提高到 16（48kHz 下约 117ms 缓冲），可完整吸收单次约 75ms 的 MediaCodec 编码停顿，不再把主循环 PCM 块挡在队列外；稳态队列仍为空，不增加正常播放延迟。
+- `rust-core/src/audio_out.rs`：`AAC_OUTPUT_TTL` 从 100ms 放宽到 250ms，覆盖 16 块队列积压（约 117ms）+ 单次约 75ms 编码停顿 + 调度余量，避免恢复瞬间把本来正常的整帧 AAC 判过期；仍远小于接收端缓冲上限，只影响偶发停顿后的短暂追赶。
+- `rust-core/src/audio_out/aac_worker.rs`：新增 `queue_depth_covers_observed_codec_stall` 单测，锁定队列覆盖 ≥110ms 且输出 TTL 覆盖队列积压 + 100ms。
+- `version.properties`：`versionName=0.3.0.64`、`versionCode=30064`。
+
+### 3. 本轮验证结果（0.3.0.64，已实际执行）
+
+- Rust 原生库：`cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release` 成功；`libdexcar_core.so` 6,597,264 字节，SHA-256 `3C76282E8D9A2D389B4EDEEF21C762D3FE23CF033CA4E9648EEE4BAE6183F303`（本机 Windows 宿主无法直接链接 Android/Unix 专有接口的 Rust 测试目标，本轮以交叉编译通过、逻辑审阅与静态回归断言为准）。
+- Gradle：`gradle --offline --console=plain :app:testReleaseUnitTest :app:assembleRelease -x lintVitalAnalyzeRelease`，`BUILD SUCCESSFUL`。
+- APK：`DexCar-0.3.0.64.apk` 61,059,263 字节，SHA-256 `ADD2D81CD06EE12101808EBDEBA8F0C430BB37E7F3C3AD867418AE2B8F4051DE`；包名 `io.github.q1029436821.dexcar`，`versionName=0.3.0.64` / `versionCode=30064`，Android Debug 证书签名，APK Signature Scheme v3 校验通过。
+- 本轮未能执行手机安装与虚拟屏验收：Windows 端 `adb devices -l` 为空，未检测到已连接手机；待手机重新连接后覆盖安装，或由用户直接安装交付的 APK。下一份行车日志重点确认 `AAC-LEVEL maxNormalCallUs` 出现 70–80ms 停顿后 `aac_queue_dropped_frames` 与 `expired_aac_frames` 保持 0。
+
+## 历史记录（0.3.0.65 ～ 0.3.0.67）：未随包附文字报告的三轮改动（按 0.63→0.67 代码差异补记）
+
+> 这三版在交付时没有更新本报告。以下内容不是本轮新做的改动，只是把 0.3.0.63 → 0.3.0.67 的代码差异如实补记在这里，便于对照；0.3.0.67 原包里的本报告仍停留在 0.3.0.64。
+
+- **0.3.0.65（车机音频消费速率 20 秒窗口 + 主音频锚点）**：`rust-core/src/audio_diagnostics.rs` 的 `observe_receiver_clock` 从「相邻两次反馈的瞬时速率（EMA 1/8、±3% 合理带、剔除播放头跳变）」改为「20 秒时间窗平均（`RECEIVER_CLOCK_WINDOW_NS=20s`、`RECEIVER_CLOCK_MAX_NS=120s`，窗口不足直接返回，帧数不为正或窗口超过 120 秒重起），窗口内的播放头跳变按真实漂移修正计入，合理带放宽到 ±10%，EMA 改为 3/4 + 1/4」；单测改为 `receiver_consumption_rate_averages_playhead_jumps_and_follows_drift`。`rust-core/src/audio_out.rs` 把主音频锚点 `main_audio_anchor.nanos` 从 `monotonic_at(due)` 改为 `sample_nanos.unwrap_or_else(|| monotonic_at(due))`（有样本调度时间就跟随样本自身时间轴）。`app/src/main/jniLibs/arm64-v8a/libdexcar_core.so` 为其重编产物（6,597,312 字节）。
+- **0.3.0.66（跨屏未重建任务识别与冷启动重建）**：`DexWindowControl.kt` 的轻量过滤 dump 增加 `* Hist`、`displayChangedWithoutRestart=`、`fixedRotationTransformState=`、`fixedRotationConfig=` 四类行；`DeckTask` 增加 `displayChangedWithoutRestart`、`fixedRotationTransformDpi`、`fixedRotationWidth/Height` 字段；解析只认顶层 ActivityRecord（第一个 `* Hist` 之后、第二个 `* Hist` 之前）的 `CurrentConfiguration` 与 `fixedRotationConfig`；新增 `isStaleTask`：密度差 > displayDpi×35%、`fixedRotationTransformDpi` 偏差、`fixedRotationConfig` 的 mBounds 超过屏幕 +16px、或 `displayChangedWithoutRestart` 时（仅微信包恒真 / 网易云音乐 `PlayerActivity`）判定为跨屏未重建。`CarUiCaster.kt` 增加 `DEX: 顶层任务 …` 诊断日志，`staleDensity` 改调 `isStaleTask`，命中后走带 3 次/包、20 秒间隔上限的 `relaunchFreshOnDisplay` 冷启动，并继续记录 `DEX: 任务跨屏未重建 …`；非 stale 时清空该包的计数。`DexWindowControlDensityTest.kt` 增 6 个用例（真机过滤 dump、fixedRotation 手机配置、网易云 PlayerActivity 与非 Player 的区分等）。
+- **0.3.0.67（车机字体放大）**：`SettingsStore.kt` 新增 `dexFontScale`（键 `dex_font_scale`，默认 1.3f，合法区间 1.0f..1.6f，其余读成 0f = 跟随手机）与 `dexFontScaleSetting()`；`DexDisplay.prepareGlobalSettings()` 末尾按设置日志 `DexSettingsJournal.read("system", "font_scale")` → 与目标不同才 `record` → `ShizukuTools.exec("settings put system font_scale <值>")`，成功把该条加入 `sessionEntries`、失败 `completeIds` 撤销；`restore()` 改为先 `restoreSession(entries)`、再 `DexCompat.restore()`、再 `restoreStale()`；`DexJournalCodec.kt` 的 `KNOWN_KEYS["system"]` 增加 `"font_scale"`；`SettingsScreen.kt` 新增「车机字体放大（DeX）」四选一（跟随手机 / 1.15 / 1.30 / 1.45，连接中不可改）；`AndroidManifest.xml` 给 `DexProbeActivity` 的 `configChanges` 增加 `fontScale`；`DexJournalCodecTest.kt` 增加 `font_scale` 白名单用例；`version.properties` 0.3.0.67 / 30067。
+
+## 历史修复（0.3.0.63）：车机音频时钟漂移自适应与码率上限保护温和化
 
 ### 1. 音乐卡顿根因：车机音频时钟比手机慢 0.3%–0.6%
 

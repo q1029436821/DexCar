@@ -148,6 +148,7 @@
     <string name="status_no_matching_network">No network matches this receiver</string>
     <string name="status_car_hotspot_bind_refused">Connected to the receiver hotspot, but Android refused to bind DexCar to this network</string>
     <string name="status_car_hotspot_bind_exception">Android encountered an error while binding DexCar to the receiver network</string>
+    <string name="status_car_hotspot_vpn_blocked">VPN is capturing DexCar traffic, so Android blocks access to the receiver hotspot; exclude DexCar from the VPN (Tailscale: Settings → App split tunneling → check DexCar) or turn off the VPN and try again</string>
     <string name="status_car_hotspot_check_exception">Android encountered an error while checking the receiver network</string>
     <string name="status_car_hotspot_network_details">Android has not provided network information for the receiver hotspot yet</string>
     <string name="status_car_hotspot_not_wifi">Android returned a network that is not Wi-Fi</string>

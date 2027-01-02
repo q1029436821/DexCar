@@ -1,5 +1,7 @@
 package io.github.q1029436821.dexcar.net
 
+import android.net.ConnectivityManager
+import android.net.LinkAddress
 import android.net.NetworkCapabilities
 import android.net.LinkProperties
 import android.net.wifi.SupplicantState
@@ -28,11 +30,42 @@ internal object CarWifiPolicy {
         if (state == SupplicantState.COMPLETED) visibleSsid(value) else null
 
     fun hasUsableAddress(link: LinkProperties?): Boolean =
-        link?.linkAddresses?.any { isUsableAddress(it.address) } == true
+        link?.linkAddresses?.any(::isUsableLinkAddress) == true
+
+    /** DAD 尚未完成（tentative）或已失败的地址不能用来判断车机热点已就绪，也不能拿去 bind。 */
+    fun isUsableLinkAddress(linkAddress: LinkAddress): Boolean =
+        isUsableLinkAddress(linkAddress.address, linkAddress.flags)
+
+    fun isUsableLinkAddress(address: InetAddress, flags: Int): Boolean =
+        isUsableAddress(address) && flags and (IFA_F_TENTATIVE or IFA_F_DADFAILED) == 0
+
+    /** 绑定前还要求系统已经给出可用路由；只有 tentative 链路本地地址时网络仍在 CONNECTING。 */
+    fun isReadyForBind(link: LinkProperties?): Boolean =
+        link != null && link.routes.isNotEmpty() && link.linkAddresses.any(::isUsableLinkAddress)
 
     fun isUsableAddress(address: InetAddress): Boolean =
         !address.isAnyLocalAddress && !address.isLoopbackAddress && !address.isMulticastAddress &&
             (address is Inet6Address || !address.isLinkLocalAddress)
+
+    /**
+     * 当 VPN 以非旁路方式接管本应用时，Android 会拒绝 bindProcessToNetwork 和 Network.bindSocket
+     * （netd 返回 EPERM），DexCar 无法访问车机热点。只有本应用已被排除在 VPN 之外
+     * （应用分流/not in VPN Uid range）时 activeNetwork 才不是 VPN，这里才不会命中。
+     */
+    fun isVpnCapturingAllTraffic(connectivityManager: ConnectivityManager): Boolean {
+        val active = connectivityManager.activeNetwork ?: return false
+        val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
+        return isVpnCapturingAllTraffic(
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            caps.transportInfo?.toString(),
+        )
+    }
+
+    fun isVpnCapturingAllTraffic(activeIsVpn: Boolean, transportInfo: String?): Boolean =
+        activeIsVpn && transportInfo?.contains("bypassable=true") != true
+
+    private const val IFA_F_DADFAILED = 0x08
+    private const val IFA_F_TENTATIVE = 0x40
 
     fun canReuse(caps: NetworkCapabilities?, verifiedRequest: Boolean = false): Boolean = caps != null &&
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && safe(

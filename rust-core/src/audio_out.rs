@@ -41,7 +41,9 @@ pub const SAMPLES_PER_PACKET: usize = 352;
 /** 立体声。 */
 pub const CHANNELS: usize = 2;
 /// 已编码 AAC AU 从本轮实时 tick 起允许等待排队的最大时长；只用于输出阶段的新鲜度判断。
-pub(crate) const AAC_OUTPUT_TTL: Duration = Duration::from_millis(100);
+/// 250ms 覆盖 AAC 输入队列约 117ms 积压 + 单次 MediaCodec 编码调用约 75ms 的偶发抖动，
+/// 避免恢复瞬间把已经排队但尚未发送的整帧正常音乐判过期；稳态队列为空，不增加固定延迟。
+pub(crate) const AAC_OUTPUT_TTL: Duration = Duration::from_millis(250);
 
 /** RTP 头定长（无 CSRC/扩展）。 */
 const RTP_HEADER_LEN: usize = 12;
@@ -1756,7 +1758,8 @@ impl AudioOut {
             }
             if let Some(due) = self.pcm_tick_due.filter(|_| self.scheduled_main_clock || self.nbt_synced_generation.is_some()) {
                 self.main_audio_anchor = Some(MainAudioAnchor { rtp: rtp.rtp_ts,
-                    nanos: crate::timing::monotonic_at(due), capture_nanos: self.pcm_packet_capture_nanos, generation: rtp_generation });
+                    nanos: sample_nanos.unwrap_or_else(|| crate::timing::monotonic_at(due)),
+                    capture_nanos: self.pcm_packet_capture_nanos, generation: rtp_generation });
             }
         }
         if let Some(due) = self.pcm_tick_due {

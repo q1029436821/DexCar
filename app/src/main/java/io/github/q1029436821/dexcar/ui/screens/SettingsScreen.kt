@@ -285,6 +285,32 @@ private fun DisplaySection(connected: Boolean) {
         )
 
         SectionDivider()
+        var dexFontScale by remember(revision) { mutableStateOf(SettingsStore.dexFontScale) }
+        Text("车机字体放大（仅车机屏）", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(8.dp))
+        AdaptiveChoiceGroup(
+            options = listOf(
+                0f to "跟随手机",
+                1.15f to "大 1.15",
+                1.3f to "特大 1.30",
+                1.45f to "超大 1.45",
+            ),
+            selected = if (dexFontScale >= 1f) dexFontScale else 0f,
+            onSelect = {
+                dexFontScale = it
+                SettingsStore.dexFontScale = it
+                SettingsRevision.bump()
+            },
+            enabled = { !connected },
+        )
+        Text(
+            if (connected) "连接中不可切换，断开后修改，下次连接生效。"
+            else "只放大车机虚拟屏的显示密度（把副屏 density 按倍率抬高，720p 上限 208dpi），三星桌面小组件、应用文字图标一起变大；不会改手机主屏字体。断开重连自动恢复。",
+            color = TextSecondary,
+            style = MaterialTheme.typography.labelSmall,
+        )
+
+        SectionDivider()
         var autoMapApp by remember(revision) { mutableStateOf(SettingsStore.dexAutoMapApp) }
         Text("连接后自动打开地图", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
         Spacer(Modifier.height(8.dp))

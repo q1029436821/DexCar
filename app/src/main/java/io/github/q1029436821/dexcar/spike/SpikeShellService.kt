@@ -1231,6 +1231,7 @@ class SpikeShellService @JvmOverloads constructor(context: Context? = null) : IS
      * com.android.shell 自带 READ_WALLPAPER_INTERNAL，所以由这里打开壁纸文件并把
      * ParcelFileDescriptor 传回 App；调用方负责 decode 和关闭。
      */
+    @SuppressLint("MissingPermission") // 本服务在 shell UID 下运行，com.android.shell 自带 READ_WALLPAPER_INTERNAL。
     override fun openWallpaper(which: Int): ParcelFileDescriptor? {
         val context = appContext ?: return null
         return runCatching {

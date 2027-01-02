@@ -57,13 +57,23 @@ internal object DexScreen {
     val isHidden: Boolean get() = hidden
     val isLockWakeHeld: Boolean get() = lockWakeHeld
 
-    /** 连接建立：清理上次未完成的 Journal 记录与残留 WakeLock，不修改用户亮度/超时。 */
-    suspend fun enter() = DexStaleRecovery.exclusive {
+    /**
+     * 连接建立：清理上次未完成的 Journal 记录与残留 WakeLock，不修改用户亮度/超时。
+     *
+     * [restoreStale] 默认 true 仅供独立调用方使用。DexCar 建屏流程在
+     * DexDisplay.prepareGlobalSettings() 中已经执行过一次 restoreStale 并写入本次会话记录；
+     * 随后必须传 false，否则会把本次刚记录的 font_scale 等当作旧残留立刻还原（字体 1.3→0.9 的根因）。
+     */
+    suspend fun enter(restoreStale: Boolean = true) = DexStaleRecovery.exclusive {
         if (!ShizukuTools.isReady) {
             DexCarRepo.log("$TAG: Shizuku 未就绪，连接期间保持用户亮度；锁屏隐藏暂不可用")
             return@exclusive
         }
         releaseLockWakeLocked("enter_cleanup", force = true)
+        if (!restoreStale) {
+            DexCarRepo.log("$TAG: 跳过二次残留恢复（建屏前 prepareGlobalSettings 已处理），保留本次会话设置")
+            return@exclusive
+        }
         val stale = runCatching { DexSettingsJournal.restoreStale() }.getOrNull()
         if (stale is DexSettingsJournal.RestoreResult.Pending) {
             DexCarRepo.log("$TAG: 仍有未恢复的旧设置记录 ${stale.keys}，锁屏隐藏会在恢复后可用")

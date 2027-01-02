@@ -11,7 +11,7 @@ internal object DexJournalCodec {
 
     /** DexCar 真正会改的系统键。日志里出现别的一律视为损坏。 */
     val KNOWN_KEYS = mapOf(
-        "system" to setOf("screen_brightness", "screen_brightness_mode", "screen_off_timeout"),
+        "system" to setOf("screen_brightness", "screen_brightness_mode", "screen_off_timeout", "font_scale"),
         "global" to setOf(
             "force_desktop_mode_on_external_displays",
             "enable_freeform_support",
@@ -37,21 +37,31 @@ internal object DexJournalCodec {
 
     fun isKnown(ns: String, key: String): Boolean = KNOWN_KEYS[ns]?.contains(key) == true
 
-    /** 解析一行；只接受 v2 六段和旧四段，且键必须属于 DexCar 管理范围。 */
+    /**
+     * 解析一行；只接受 v2 六段和旧四段，且键必须属于 DexCar 管理范围。
+     * v2 的 original / applied 是自由文本，可能含 '|'：只按前 4 个 '|' 切出结构，
+     * 剩余部分按最后一个 '|' 拆成 original 与 applied（applied 取最后一段）。
+     */
     fun parse(line: String): Entry? {
-        val p = line.split("|")
-        if (p.size == 6 && p[0] == VERSION) {
+        if (line.startsWith("$VERSION|")) {
+            val p = line.split("|", limit = 5)
+            if (p.size != 5) return null
+            val id = p[1]
             val ns = p[2]
             val key = p[3]
             if (!isKnown(ns, key)) return null
-            val id = p[1]
             if (!FULL_UUID.matches(id) && !SHORT_ID.matches(id)) return null
+            val rest = p[4]
+            val sep = rest.lastIndexOf('|')
+            if (sep <= 0 || sep == rest.length - 1) return null
             return Entry(
                 id, ns, key,
-                p[4].takeUnless { it == NULL_MARK },
-                p[5].takeUnless { it == NULL_MARK },
+                rest.substring(0, sep).takeUnless { it == NULL_MARK },
+                rest.substring(sep + 1).takeUnless { it == NULL_MARK },
             )
         }
+        // 旧四段日志（值不含 '|'）：维持原来的严格四段解析。
+        val p = line.split("|")
         if (p.size == 4) {
             val ns = p[0]
             val key = p[1]

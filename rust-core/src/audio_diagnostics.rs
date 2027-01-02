@@ -11,6 +11,13 @@ const CACHE_AGE: Duration = Duration::from_millis(500);
 const MAX_PER_REQUEST: u16 = 16;
 const MAX_PER_SECOND: u16 = 32;
 const MAX_FUTILE_PER_SECOND: u16 = 8;
+// Receiver consumption must be averaged over a long window that INCLUDES
+// playhead jumps. The car corrects accumulated clock drift by jumping its
+// reported sampleTime ~1 s; treating that jump as noise made the old 1 s
+// estimator lock onto 47.6 kHz while the car actually consumed 48 kHz, so the
+// sender slowly starved the car buffer and sound dropped out.
+const RECEIVER_CLOCK_WINDOW_NS: u64 = 20_000_000_000;
+const RECEIVER_CLOCK_MAX_NS: u64 = 120_000_000_000;
 
 struct ResendBudget {
     attempts: u16,
@@ -549,10 +556,9 @@ impl RtpPosition {
     /// Measure how many receiver sample units the car consumes per phone
     /// monotonic second. The car's own feedback timestamp uses its local clock,
     /// so only the phone receive time exposes clock drift between the two ends.
-    /// Consecutive feedback samples are ~1 s apart; a receiver pause, a
-    /// playhead jump (buffer shed), or a delayed feedback falls outside the
-    /// plausible band and only restarts the baseline without touching the
-    /// smoothed estimate.
+    /// Average over a 20 s window including playhead jumps: the jumps ARE the
+    /// car's accumulated drift correction, and excluding them biased the pace
+    /// low (~47.6 kHz) until the car buffer drained and audio disappeared.
     fn observe_receiver_clock(&self, generation:u64, sample:u32, now_ns:u64, nominal_rate:u32) {
         if nominal_rate == 0 { return; }
         let mut clock = self.receiver_clock.lock();
@@ -561,19 +567,24 @@ impl RtpPosition {
             return;
         }
         let elapsed_ns = now_ns.saturating_sub(clock.baseline_ns);
+        if elapsed_ns < RECEIVER_CLOCK_WINDOW_NS { return; }
         let frames = i64::from(sample.wrapping_sub(clock.baseline_sample));
         clock.baseline_sample = sample;
         clock.baseline_ns = now_ns;
-        if frames <= 0 || !(200_000_000..=3_000_000_000).contains(&elapsed_ns) { return; }
+        // Paused playback, a receiver clock reset, or a long feedback gap
+        // restarts the window without touching the smoothed estimate.
+        if frames <= 0 || elapsed_ns > RECEIVER_CLOCK_MAX_NS { return; }
         let hz = frames as f64 * 1e9 / elapsed_ns as f64;
         let nominal = f64::from(nominal_rate);
         let target_milli = (hz * 1000.0).round() as u32;
-        let low = (nominal * 0.97 * 1000.0) as u32;
-        let high = (nominal * 1.03 * 1000.0) as u32;
+        // Wide band keeps a legitimate 0.9-1.0 s playhead jump (about +3-5%
+        // over a 20 s window) instead of discarding the accumulated drift.
+        let low = (nominal * 0.90 * 1000.0) as u32;
+        let high = (nominal * 1.10 * 1000.0) as u32;
         if !(low..=high).contains(&target_milli) { return; }
         let previous = self.receiver_rate_milli.load(Ordering::Relaxed);
         let next = if previous == 0 { target_milli } else {
-            ((u64::from(previous) * 7 + u64::from(target_milli)) / 8) as u32
+            ((u64::from(previous) * 3 + u64::from(target_milli)) / 4) as u32
         };
         self.receiver_rate_milli.store(next, Ordering::Relaxed);
     }
@@ -1513,27 +1524,37 @@ mod tests {
     }
 
     #[test]
-    fn receiver_consumption_rate_ignores_playhead_jumps_and_follows_drift() {
+    fn receiver_consumption_rate_averages_playhead_jumps_and_follows_drift() {
         let position = RtpPosition::default();
         let second = 1_000_000_000u64;
         position.observe_receiver_clock(1, 0, 10 * second, 48_000);
         assert_eq!(position.receiver_rate_milli(), 0);
-        // 47,800 frames per phone second: receiver runs ~0.42% slow.
+        // A short 1 s sample is ignored: the estimator needs a 20 s window.
         position.observe_receiver_clock(1, 47_800, 11 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), 0);
+        // 47,800 frames per phone second over 20 s.
+        let first = 47_800 + 20 * 47_800;
+        position.observe_receiver_clock(1, first, 31 * second, 48_000);
         assert_eq!(position.receiver_rate_milli(), 47_800_000);
-        // Receiver sheds its buffer and jumps the playhead by ~0.9 s: ignore it.
-        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000, 12 * second, 48_000);
-        assert_eq!(position.receiver_rate_milli(), 47_800_000);
-        // Next normal sample keeps estimating; EMA moves only 1/8 of the way.
-        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000 + 47_700, 13 * second, 48_000);
-        assert!(position.receiver_rate_milli() < 47_800_000);
-        assert!(position.receiver_rate_milli() > 47_780_000);
-        // Paused playback (unchanged sample) must not corrupt the estimate.
-        let frozen = position.receiver_rate_milli();
-        position.observe_receiver_clock(1, 47_800 + 48_000 + 44_000 + 47_700, 14 * second, 48_000);
-        assert_eq!(position.receiver_rate_milli(), frozen);
+        // A 44,000-frame playhead jump inside the next 20 s window is part of
+        // the car's real consumption and must raise the estimate instead of
+        // being discarded.  (20 * 47_700 + 44_000) / 20 s = 49,900 Hz.
+        let jumped = first + 20 * 47_700 + 44_000;
+        position.observe_receiver_clock(1, jumped, 51 * second, 48_000);
+        let after_jump = position.receiver_rate_milli();
+        assert!(after_jump > 48_300_000 && after_jump < 48_400_000, "{after_jump}");
+        // Paused playback (unchanged sample) resets the window without
+        // corrupting the estimate.
+        position.observe_receiver_clock(1, jumped, 71 * second, 48_000);
+        assert_eq!(position.receiver_rate_milli(), after_jump);
+        // Normal playback after the pause resumes EMAs toward actual drift.
+        let resumed = jumped + 20 * 47_700;
+        position.observe_receiver_clock(1, resumed, 91 * second, 48_000);
+        assert!(position.receiver_rate_milli() < after_jump);
+        assert!(position.receiver_rate_milli() > 48_000_000);
         // A new ownership generation restarts the baseline, not the estimate.
-        position.observe_receiver_clock(2, 1_000, 15 * second, 48_000);
+        let frozen = position.receiver_rate_milli();
+        position.observe_receiver_clock(2, 1_000, 95 * second, 48_000);
         assert_eq!(position.receiver_rate_milli(), frozen);
     }
 }

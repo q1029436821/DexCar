@@ -6,6 +6,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal enum class CarWifiFailure(val code: String, val message: String) {
     BIND_REFUSED("android_refused", "已连接车机热点，但 Android 拒绝为 DexCar 绑定此网络"),
     BIND_EXCEPTION("android_exception", "Android 为 DexCar 绑定车机网络时发生异常"),
+    VPN_BLOCKED("vpn_blocked", "检测到 VPN 正在接管 DexCar，Android 不允许访问车机热点；请在 VPN 设置中排除 DexCar（Tailscale：设置 → App split tunneling 勾选 DexCar），或暂时关闭 VPN 后重试"),
     CHECK_EXCEPTION("android_exception", "Android 查询车机网络状态时发生异常"),
     CAPABILITIES_UNAVAILABLE("capabilities_unavailable", "Android 暂未提供车机热点的网络信息"),
     NOT_WIFI("not_wifi", "系统返回的网络不是 Wi-Fi"),

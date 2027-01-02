@@ -9,6 +9,8 @@ import android.os.SystemClock
 import io.github.q1029436821.dexcar.session.DexCarRepo
 import io.github.q1029436821.dexcar.spike.SpikeShell
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,7 +101,56 @@ internal object DexLockTaskbar {
         }
         desiredDisplayId = want
         desiredHeightPx = height
+        if (want > 0) {
+            prewarm(appCtx)
+        }
         main.post { reconcile(appCtx) }
+    }
+
+    fun prewarm(app: Context) {
+        val appCtx = app.applicationContext ?: app
+        appContext = appCtx
+        io.launch {
+            val commonPackages = listOf(
+                "com.tencent.mm",
+                "com.autonavi.minimap",
+                "com.android.settings",
+                "com.samsung.android.dialer",
+                "com.samsung.android.messaging"
+            )
+            for (pkg in commonPackages) {
+                runCatching { DexLockTaskbarVisuals.get(appCtx, pkg) }
+            }
+        }
+    }
+
+    /**
+     * 首次上锁、尚无上次成功快照时的即时占位项：只查已安装包并复用内存图标缓存（不触碰
+     * PackageManager 加载图标），保证主线程 reconcile 能在毫秒级画出任务栏，不再空白 ~1.8s。
+     * 真实 recentTasks 刷新完成后会立即替换这些 taskId=-1 的占位项。
+     */
+    private fun getOrCreateFallbackItems(app: Context): List<DexLockTaskbarItem> {
+        val candidates = listOf(
+            "com.tencent.mm" to "微信",
+            "com.autonavi.minimap" to "高德地图",
+            "com.android.settings" to "设置",
+            "com.samsung.android.dialer" to "电话",
+        )
+        val pm = app.applicationContext?.packageManager ?: app.packageManager
+        val out = ArrayList<DexLockTaskbarItem>(candidates.size)
+        for ((pkg, fallbackLabel) in candidates) {
+            if (out.size >= DexLockTaskbarLayout.MAX_VISIBLE_ICONS) break
+            val installed = runCatching { pm.getApplicationInfo(pkg, 0) }.isSuccess
+            if (!installed) continue
+            val cached = DexLockTaskbarVisuals.peek(pkg)
+            out += DexLockTaskbarItem(
+                task = DexWindowControl.DeckTask(taskId = -1, packageName = pkg, right = 0, bottom = 0),
+                label = cached?.label?.takeIf { it.isNotBlank() } ?: fallbackLabel,
+                icon = cached?.icon,
+                avatarColor = DexLockTaskbarVisuals.avatarColorOf(pkg),
+            )
+        }
+        return out
     }
 
     fun hide() {
@@ -239,13 +290,14 @@ internal object DexLockTaskbar {
         reconciling = false
         lastError = null
         retryDelayMs = RETRY_MIN_MS
-        val cached = if (lastGoodDisplayId == want) lastGoodItems else emptyList()
-        val cachedActive = if (lastGoodDisplayId == want) lastGoodActive else null
+        val cached = if (lastGoodDisplayId == want) lastGoodItems else getOrCreateFallbackItems(app)
+        val cachedActive = if (lastGoodDisplayId == want) lastGoodActive else cached.firstOrNull()?.packageName
         snapshot = Snapshot(want, wantH, cached, cachedActive)
         requestBarRender(-1)
+        val cachedItemsCount = cached.size
         DexCarRepo.log(
             "CARUI: lock_taskbar show display=$want height=$wantH " +
-                "cachedItems=${cached.size} via=compositor viewport=${comp.viewportWidth}x${comp.viewportHeight}",
+                "cachedItems=$cachedItemsCount via=compositor viewport=${comp.viewportWidth}x${comp.viewportHeight}",
         )
         startRefresh(app, want, wantH)
     }
@@ -286,10 +338,12 @@ internal object DexLockTaskbar {
         while (refreshRequests.tryReceive().isSuccess) Unit
         refreshJob = io.launch {
             val currentJob = currentCoroutineContext()[Job]
+            val cachedAtStart = snapshot.items.size
             var firstLoad = true
             var emptyAttempts = 0
             while (isActive) {
                 val startedAt = SystemClock.uptimeMillis()
+                val recentStartedAt = SystemClock.uptimeMillis()
                 val tasks = try {
                     DexWindowControl.recentTasks(displayId)
                 } catch (ce: CancellationException) {
@@ -297,20 +351,29 @@ internal object DexLockTaskbar {
                 } catch (t: Throwable) {
                     emptyList()
                 }
+                val recentMs = SystemClock.uptimeMillis() - recentStartedAt
                 if (!isActive) break
-                val items = tasks
-                    .take(DexLockTaskbarLayout.MAX_VISIBLE_ICONS)
-                    .map { task ->
-                        val visual = DexLockTaskbarVisuals.get(app, task.packageName)
-                        DexLockTaskbarItem(
-                            task = task,
-                            label = visual.label,
-                            icon = visual.icon,
-                            avatarColor = DexLockTaskbarVisuals.avatarColorOf(task.packageName),
-                        )
-                    }
+
+                val iconStartedAt = SystemClock.uptimeMillis()
+                val limitedTasks = tasks.take(DexLockTaskbarLayout.MAX_VISIBLE_ICONS)
+                val items = withContext(Dispatchers.IO) {
+                    limitedTasks.map { task ->
+                        async {
+                            val visual = runCatching { DexLockTaskbarVisuals.get(app, task.packageName) }
+                                .getOrElse { DexLockTaskbarVisual(task.packageName.substringAfterLast('.'), null) }
+                            DexLockTaskbarItem(
+                                task = task,
+                                label = visual.label,
+                                icon = visual.icon,
+                                avatarColor = DexLockTaskbarVisuals.avatarColorOf(task.packageName),
+                            )
+                        }
+                    }.awaitAll()
+                }
+                val iconMs = SystemClock.uptimeMillis() - iconStartedAt
+                val totalMs = SystemClock.uptimeMillis() - startedAt
                 val active = items.firstOrNull()?.packageName
-                val costMs = SystemClock.uptimeMillis() - startedAt
+                val costMs = totalMs
                 var shownCount = items.size
                 var shownActive = active
                 var fallbackSnapshot = false
@@ -320,8 +383,14 @@ internal object DexLockTaskbar {
                         return@withContext false
                     }
                     val keepFallback = firstLoad
-                    val cached = if (keepFallback && lastGoodDisplayId == displayId) lastGoodItems else emptyList()
-                    val cachedActive = if (keepFallback && lastGoodDisplayId == displayId) lastGoodActive else null
+                    val currentFallbackItems = snapshot.items.takeIf { snapshot.displayId == displayId }.orEmpty()
+                    val currentFallbackActive = snapshot.activePackage.takeIf { snapshot.displayId == displayId }
+                    val cached = if (keepFallback) {
+                        if (lastGoodDisplayId == displayId) lastGoodItems else currentFallbackItems
+                    } else emptyList()
+                    val cachedActive = if (keepFallback) {
+                        if (lastGoodDisplayId == displayId) lastGoodActive else currentFallbackActive
+                    } else null
                     if (items.isNotEmpty()) {
                         lastGoodDisplayId = displayId
                         lastGoodItems = items
@@ -357,7 +426,7 @@ internal object DexLockTaskbar {
                         firstLoad = false
                         DexCarRepo.log(
                             "CARUI: lock_taskbar loaded display=$displayId items=$shownCount " +
-                                "active=${shownActive ?: "none"} rawItems=${items.size} " +
+                                "active=${shownActive ?: "none"} rawItems=${items.size} recentMs=$recentMs iconMs=$iconMs totalMs=$totalMs cachedItems=$cachedAtStart " +
                                 "fallback=${if (fallbackSnapshot) "snapshot" else "none"} " +
                                 "fallbackAvailable=$fallbackAvailable costMs=$costMs attempts=$emptyAttempts",
                         )

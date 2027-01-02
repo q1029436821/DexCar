@@ -36,6 +36,19 @@ class CarWifiPolicyTest {
         }
     }
 
+    @Test fun tentativeOrFailedIpv6AddressIsNotUsableForBinding() {
+        val linkLocal = InetAddress.getByName("fe80::12")
+        val fd00 = InetAddress.getByName("fd00::12")
+        val v4 = InetAddress.getByName("192.168.4.2")
+        for (address in listOf(linkLocal, fd00, v4)) {
+            assertTrue(CarWifiPolicy.isUsableLinkAddress(address, 0))
+            assertFalse(CarWifiPolicy.isUsableLinkAddress(address, 0x40)) // IFA_F_TENTATIVE
+            assertFalse(CarWifiPolicy.isUsableLinkAddress(address, 0x08)) // IFA_F_DADFAILED
+            assertFalse(CarWifiPolicy.isUsableLinkAddress(address, 0x48))
+        }
+        assertFalse(CarWifiPolicy.isUsableLinkAddress(InetAddress.getByName("127.0.0.1"), 0))
+    }
+
     @Test fun onlyTheAndroidPlaceholderIsTreatedAsRedacted() {
         assertNull(CarWifiPolicy.visibleSsid(null))
         assertNull(CarWifiPolicy.visibleSsid("<unknown ssid>"))
@@ -84,6 +97,13 @@ class CarWifiPolicyTest {
         assertTrue(CarWifiPolicy.safe(internet = false, validated = false))
         assertTrue(CarWifiPolicy.safe(internet = true, validated = true)) // WinPlay on home Wi-Fi.
     }
+    @Test fun nonBypassableVpnCaptureIsDetectedButExcludedOrBypassableAppsAreNot() {
+        assertTrue(CarWifiPolicy.isVpnCapturingAllTraffic(true, "VpnTransportInfo{type=1, bypassable=false}"))
+        assertTrue(CarWifiPolicy.isVpnCapturingAllTraffic(true, null))
+        assertFalse(CarWifiPolicy.isVpnCapturingAllTraffic(false, "VpnTransportInfo{type=1, bypassable=false}"))
+        assertFalse(CarWifiPolicy.isVpnCapturingAllTraffic(true, "VpnTransportInfo{type=1, bypassable=true}"))
+    }
+
     @Test fun desktopReuseRequiresFreshSoftwareIdentityMatchingSsidAndWorkingInternet() {
         assertTrue(CarWifiPolicy.canReuseDesktop(true, "home", "home", true, true))
         assertFalse(CarWifiPolicy.canReuseDesktop(false, "home", "home", true, true)) // BMW keeps strict BSSID checks.

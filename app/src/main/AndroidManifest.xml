@@ -7,7 +7,9 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
     <!-- 自定义车机桌面托管天气/时间/生活助手等系统小组件 -->
-    <uses-permission android:name="android.permission.BIND_APPWIDGET" />
+    <uses-permission
+        android:name="android.permission.BIND_APPWIDGET"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -149,6 +151,7 @@
 
         <activity
             android:name=".dexprobe.DexProbeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|uiMode|keyboardHidden|fontScale"
             android:exported="true"
             android:launchMode="singleTop"
             android:screenOrientation="landscape"
@@ -196,10 +199,7 @@
             android:name=".carui.MusicNotificationListener"
             android:exported="true"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <!-- Bind explicitly for automatic listening or a manual session; unlock must not auto-bind. -->
-            <meta-data
-                android:name="android.service.notification.default_autobind_listenerservice"
-                android:value="false" />
+            <!-- 允许系统按用户授权自动绑定监听器；MusicBridge.sync() 保持幂等按需重绑。 -->
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
@@ -235,6 +235,16 @@
             android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="io.github.q1029436821.dexcar.DEBUG_AMAP_LINK" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 仅 DUMP 权限（adb shell）可触发：把合成触摸送入车机触摸同一 handleDexFrame 路径做回归。 -->
+        <receiver
+            android:name=".carui.DebugTouchReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="io.github.q1029436821.dexcar.DEBUG_CAR_TOUCH" />
             </intent-filter>
         </receiver>
 

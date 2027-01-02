@@ -2622,7 +2622,7 @@ object DexCarRepo {
             if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
                 !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                 cm.getLinkProperties(network)?.linkAddresses.orEmpty().mapNotNull {
-                    it.address.hostAddress?.takeIf { _ -> CarWifiPolicy.isUsableAddress(it.address) }
+                    it.address.hostAddress?.takeIf { _ -> CarWifiPolicy.isUsableLinkAddress(it) }
                 }
             } else emptyList()
         }
@@ -3367,8 +3367,8 @@ object DexCarRepo {
         releasedLeaseRetry: WifiReconnectSignals.ExtraWakeClaim? = null): WifiReconnectSignals.ExtraWakeClaim? {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         val link = cm.getLinkProperties(wake.network) ?: return null
-        if (!CarWifiPolicy.hasUsableAddress(link)) return null
-        val addresses = link.linkAddresses.filter { CarWifiPolicy.isUsableAddress(it.address) }
+        if (!CarWifiPolicy.isReadyForBind(link)) return null
+        val addresses = link.linkAddresses.filter { CarWifiPolicy.isUsableLinkAddress(it) }
             .mapTo(mutableSetOf()) { it.toString() }
         return wake.signals.claimExtraWake(receiver, wake.network.networkHandle, addresses, releasedLeaseRetry)
     }
@@ -5787,6 +5787,11 @@ object DexCarRepo {
             return manualCtrlPending(advertiser, endpoint) || advertiser.observedInvitation()?.isOn(network) == true
         }
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        if (runCatching { CarWifiPolicy.isVpnCapturingAllTraffic(cm) }.getOrDefault(false)) {
+            log("WIFI-BIND: attempt=$attempt phase=vpn_precheck result=vpn_blocked active=${cm.activeNetwork?.networkHandle}")
+            reportFailure(CarWifiFailure.VPN_BLOCKED.message)
+            return null
+        }
         val lincoln = headUnitProfile.id == HeadUnitProfiles.LINCOLN_ID
         fun matchesCurrentAp(network: Network, caps: NetworkCapabilities? = cm.getNetworkCapabilities(network)): Boolean {
             val info = caps?.transportInfo as? android.net.wifi.WifiInfo
@@ -5933,7 +5938,7 @@ object DexCarRepo {
                         caps == null -> CarWifiFailure.CAPABILITIES_UNAVAILABLE
                         !matchesCurrentAp(candidate, caps) -> CarWifiFailure.AP_MISMATCH
                         !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> CarWifiFailure.NOT_WIFI
-                        !CarWifiPolicy.hasUsableAddress(cm.getLinkProperties(candidate)) -> CarWifiFailure.NO_USABLE_ADDRESS
+                        !CarWifiPolicy.isReadyForBind(cm.getLinkProperties(candidate)) -> CarWifiFailure.NO_USABLE_ADDRESS
                         else -> null
                     }
                 } catch (error: RuntimeException) {
@@ -9519,7 +9524,7 @@ object DexCarRepo {
                     ctx.startActivity(android.content.Intent()
                         .setClassName(samsung, activity)
                         .putExtra("usb_type", 0)
-                        .addFlags(0x10000000))
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                     "；startActivity(三星车联无线连接) 已调用"
                 }.getOrElse { "；startActivity 失败 ${it.javaClass.simpleName}" }
             }

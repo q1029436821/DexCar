@@ -18,7 +18,7 @@ internal object DexWindowControl {
      * Task 头、顶层 Activity 与 taskBounds 行（输出仅几 KB），兼作轻量轮询。
      */
     internal const val TASK_DUMP_COMMAND =
-        "timeout 2 dumpsys activity activities | grep -E '^Display #|\\* Task\\{|topResumedActivity=|mResumedActivity:|^ *mBounds=Rect|taskBounds=Rect|^ *CurrentConfiguration=\\{|^ActivityTaskSupervisor state:'"
+        "timeout 2 dumpsys activity activities | grep -E '^Display #|\\* Task\\{|\\* Hist|topResumedActivity=|mResumedActivity:|^ *mBounds=Rect|taskBounds=Rect|^ *CurrentConfiguration=\\{|^ActivityTaskSupervisor state:|displayChangedWithoutRestart=|fixedRotationTransformState=|fixedRotationConfig='"
 
     internal const val WINDOW_LIST_COMMAND =
         "timeout 2 dumpsys window windows | grep -E 'Window #|mDisplayId=|isVisible=|mOwnerUid=|ty='"
@@ -85,6 +85,13 @@ internal object DexWindowControl {
         val top: Int = 0,
         /** dumpsys 任务类型：standard / home / recents / undefined（容器）。 */
         val taskType: String? = null,
+        /** 顶层 Activity 被系统标记为“换到另一个显示屏但没有重建”，旧屏资源/布局可能仍留在进程里。 */
+        val displayChangedWithoutRestart: Boolean = false,
+        /** 顶层 Activity 的固定旋转配置密度（fixedRotationConfig），旧手机竖屏通常固定为 600dpi。 */
+        val fixedRotationTransformDpi: Int? = null,
+        /** fixedRotationConfig 里的 mBounds 宽高；比副屏还大说明它还是手机主屏（1440×3120）的固定配置。 */
+        val fixedRotationWidth: Int = 0,
+        val fixedRotationHeight: Int = 0,
     )
 
     /**
@@ -143,6 +150,12 @@ internal object DexWindowControl {
     private val dumpTaskDensity = Regex(
         """CurrentConfiguration=\{.*?(\d+)dpi\b""",
     )
+    private val dumpHistPattern = Regex("""^\s*\*\s*Hist\b""")
+    private val dumpDisplayChangedWithoutRestart = Regex("""\bdisplayChangedWithoutRestart=true\b""")
+    private val dumpFixedRotationConfigDpi = Regex("""fixedRotationConfig=\{[^\n]*?(\d+)dpi\b""")
+    private val dumpFixedRotationConfigBounds = Regex(
+        """fixedRotationConfig=\{[^\n]*?mBounds=Rect\((-?\d+),\s*(-?\d+)\s*-\s*(-?\d+),\s*(-?\d+)\)""",
+    )
 
     /**
      * 解析 `dumpsys activity activities`（经 [TASK_DUMP_COMMAND] 过滤后的精简输出）。
@@ -171,7 +184,17 @@ internal object DexWindowControl {
             var bottom: Int = 0
             var hasMBounds: Boolean = false
             var densityDpi: Int? = null
-            fun build() = DeckTask(taskId, packageName, right, bottom, activity, mode, densityDpi, left, top, taskType)
+            var displayChangedWithoutRestart: Boolean = false
+            var fixedRotationTransformDpi: Int? = null
+            var fixedRotationWidth: Int = 0
+            var fixedRotationHeight: Int = 0
+            /** 0=还没遇到 Hist 行（兼容精简/单测 dump），1=顶层 ActivityRecord，2=后面的历史 Activity。 */
+            var histPhase: Int = 0
+            fun isTopActivityRecord() = histPhase != 2
+            fun build() = DeckTask(
+                taskId, packageName, right, bottom, activity, mode, densityDpi, left, top, taskType,
+                displayChangedWithoutRestart, fixedRotationTransformDpi, fixedRotationWidth, fixedRotationHeight,
+            )
         }
 
         var display = -1
@@ -233,8 +256,32 @@ internal object DexWindowControl {
                 continue
             }
             val builder = current ?: continue
+            if (dumpHistPattern.containsMatchIn(raw)) {
+                builder.histPhase = if (builder.histPhase == 0) 1 else 2
+                continue
+            }
+            // 只看任务顶层 ActivityRecord：历史 Activity 里的旧屏配置不能算到当前任务头上。
+            if (!builder.isTopActivityRecord()) continue
             if (builder.densityDpi == null) {
                 dumpTaskDensity.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { builder.densityDpi = it }
+            }
+            if (dumpDisplayChangedWithoutRestart.containsMatchIn(raw)) {
+                builder.displayChangedWithoutRestart = true
+            }
+            if (builder.fixedRotationTransformDpi == null) {
+                dumpFixedRotationConfigDpi.find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let {
+                    builder.fixedRotationTransformDpi = it
+                }
+            }
+            if (builder.fixedRotationWidth <= 0) {
+                dumpFixedRotationConfigBounds.find(raw)?.let { match ->
+                    val l = match.groupValues[1].toIntOrNull() ?: 0
+                    val t = match.groupValues[2].toIntOrNull() ?: 0
+                    val r = match.groupValues[3].toIntOrNull() ?: 0
+                    val b = match.groupValues[4].toIntOrNull() ?: 0
+                    builder.fixedRotationWidth = (r - l).coerceAtLeast(0)
+                    builder.fixedRotationHeight = (b - t).coerceAtLeast(0)
+                }
             }
             dumpResumedActivity.find(raw)?.let { match ->
                 builder.packageName = match.groupValues[1]
@@ -310,12 +357,16 @@ internal object DexWindowControl {
             val b = current ?: return
             current = null
             if (display != displayId) return
-            val pkg = b.packageName.trim()
+            val rawPkg = b.packageName.trim()
+            // 系统设置等任务在 Task 头里显示为 `com.android.settings.root`（root task 容器），
+            // 直接拿去查图标/名称会落到默认字母图标 + “root”；剥掉 .root 才是真实应用包。
+            val pkg = rawPkg.removeSuffix(".root").ifEmpty { rawPkg }
             if (pkg.isEmpty() || pkg == LAUNCHER_PACKAGE || pkg in excludePackages) return
             if (pkg == "android" || pkg.startsWith("com.android.systemui")) return
             val type = b.type
             if (type == "home" || type == "recents" || type == "undefined") return
             if (!seenPackages.add(pkg)) return
+            b.packageName = pkg
             tasks += b.build()
         }
         for (raw in out.lineSequence()) {
@@ -603,6 +654,82 @@ internal object DexWindowControl {
         if (taskDpi == null || taskDpi <= 0 || displayDpi <= 0) return false
         val diff = kotlin.math.abs(taskDpi - displayDpi)
         return diff > displayDpi * 0.35
+    }
+
+    /**
+     * 顶层任务是否还在用旧屏的布局状态，需要冷启动重建（纯逻辑，可 JVM 单测）。
+     *
+     * 除了 CurrentConfiguration 密度失配，还识别两种 One UI 9 上的“静默迁移”：
+     * - 顶层 Activity 仍挂着 fixedRotationConfig（手机竖屏 600dpi / 1440×3120），
+     *   task 已被 resize 到副屏 170dpi 也不会自己换配置；
+     * - 系统标记 displayChangedWithoutRestart=true（任务从手机屏搬到车机屏但 Activity 没重建）。
+     *   微信这类自己缓存了旧屏尺寸/密度的应用会继续按旧密度画，表现为关怀模式巨型界面；
+     *   网易云播放页从手机迁过来时封面/黑胶/歌词等子视图也会沿用旧屏状态而空白，需要冷启动恢复。
+     *   其它页面（如网易云首页/列表）能正常响应配置变化，不强行重启，避免打断正在播放的音乐。
+     */
+    internal fun isStaleTask(
+        task: DeckTask,
+        displayDpi: Int,
+        screenW: Int = 0,
+        screenH: Int = 0,
+    ): Boolean {
+        if (isStaleTaskDensity(task.densityDpi, displayDpi)) return true
+        if (isStaleTaskDensity(task.fixedRotationTransformDpi, displayDpi)) return true
+        // 固定旋转配置的 mBounds 比车机副屏还大，只可能是手机主屏（如 1440×3120）的旧竖屏配置；
+        // 真实 dump 里 fixedRotationConfig 的密度常写成 ?density（没有数字），所以还要按尺寸兜底判断。
+        if (screenW > 0 && screenH > 0 &&
+            (task.fixedRotationWidth > screenW + 16 || task.fixedRotationHeight > screenH + 16)
+        ) return true
+        if (task.displayChangedWithoutRestart) {
+            if (task.packageName == DexWindowProfilePolicy.WECHAT_PACKAGE) return true
+            if (task.packageName == DexWindowProfilePolicy.NETEASE_PACKAGE &&
+                task.activity?.contains("PlayerActivity", ignoreCase = true) == true
+            ) return true
+        }
+        return false
+    }
+
+    /**
+     * 识别“标记 fullscreen、实际 bounds 却是带偏移的小自由窗”的损坏任务。
+     * 真车锁屏下启动微信时出现过 mode=fullscreen + bounds=[400,40][1040,664]（640x624），
+     * 界面被按全屏/自由窗混合状态绘制导致顶部控件重复、内容放大裁切；正常全屏任务从 (0,0)
+     * 起且宽度接近屏幕宽，因此用左上偏移 + 明显偏窄 + 高度未占满作为低误报判据。
+     */
+    internal fun isCorruptedFullscreenTask(task: DeckTask, screenW: Int, screenH: Int): Boolean {
+        if (task.mode != "fullscreen" || screenW <= 0 || screenH <= 0) return false
+        val w = task.right - task.left
+        val h = task.bottom - task.top
+        if (w <= 0 || h <= 0) return false
+        val insetFromOrigin = task.left > screenW / 20 || task.top > screenH / 10
+        val tooNarrow = w < (screenW * 0.80f).toInt()
+        val notFullHeight = h < (screenH * 0.95f).toInt()
+        return insetFromOrigin && tooNarrow && notFullHeight
+    }
+
+    /**
+     * 任务栏 Home：把副屏上仍可见的 freeform/multi-window 任务逐个最小化到任务栏。
+     * One UI 9 的 DeX 桌面上点 Home 只会把桌面聚焦到后面，自由窗口不会收起；这里复用
+     * DexTaskBinder(IMultiTaskingBinder.minimizeTaskById) 的 shell 兜底，让 Home 真正露出桌面。
+     * 仅处理 freeform/multi-window，不碰正常 fullscreen、桌面、自身和 Recents。
+     */
+    suspend fun minimizeVisibleFreeforms(displayId: Int): Int {
+        val snapshot = runCatching { taskSnapshotFast(displayId) }.getOrNull() ?: return 0
+        val ids = LinkedHashSet<Int>()
+        fun consider(task: DeckTask?) {
+            if (task == null) return
+            if (task.taskId <= 0 || task.packageName == LAUNCHER_PACKAGE || task.packageName == SELF_PACKAGE) return
+            if (task.taskType == "home" || task.taskType == "recents") return
+            if (task.mode != "freeform" && task.mode != "multi-window") return
+            ids += task.taskId
+        }
+        consider(snapshot.top)
+        snapshot.visibleFreeforms.forEach(::consider)
+        var okCount = 0
+        for (taskId in ids) {
+            if (runCatching { DexTaskBinder.minimizeTask(taskId) }.getOrDefault(false)) okCount++
+        }
+        if (okCount > 0) DexLockTaskbar.requestRefresh()
+        return okCount
     }
 
     private val staleDisplayPattern = Regex("""^Display #(\d+)""")

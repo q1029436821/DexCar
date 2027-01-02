@@ -493,6 +493,23 @@ object SettingsStore {
         set(v) = p().edit().putBoolean("lock_screen_off", v).apply()
 
     /**
+     * DeX 投屏期间临时放大的系统字体倍率：0f 表示跟随手机原值，不修改。
+     * 720p 虚拟屏固定 170dpi（保住 600dp 平板布局）时，三星原生桌面小组件和
+     * 网易云桌面歌词仍偏小；连接期间把 system font_scale 调到该倍率，断开后
+     * 由 DexSettingsJournal 自动还原用户原值。默认 1.3（相对手机会被放大 30%）。
+     */
+    var dexFontScale: Float
+        get() = p().getFloat("dex_font_scale", 1.3f).let { if (it in 1.0f..1.6f) it else 0f }
+        set(v) = p().edit().putFloat("dex_font_scale", if (v in 1.0f..1.6f) v else 0f).apply()
+
+    /** 写入系统 font_scale 的稳定文本（避免 1.3f 变成 1.299999952）；0f 返回 null 表示不改。 */
+    fun dexFontScaleSetting(): String? {
+        val v = dexFontScale
+        if (v <= 0f) return null
+        return String.format(java.util.Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
+    }
+
+    /**
      * DeX 稳态帧率上限：默认 30FPS（恒定输出，编码发热更低、单帧码率更充足），
      * 可在设置中切到 60FPS 高刷；仍会被车机声明的 receiverMaxFps 夹住。
      */
@@ -587,8 +604,9 @@ object SettingsStore {
     val carVoiceRecognition: Boolean get() = false
 
     var audioCodec: String
-        get() = p().getString("audio_codec", null)?.takeIf { it in setOf("auto", "pcm", "aac") }
-            ?: if (headUnitProfileId == "mrkoo_m11pro") "aac" else "auto"
+        // 2027-01-02 真车诊断：M11PRO 上 AAC(type102) 协商成功且车机反馈样本推进但扬声器无声，临时强制 PCM 验证。
+        get() = if (headUnitProfileId == "mrkoo_m11pro") "pcm"
+            else p().getString("audio_codec", null)?.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto"
         set(v) { p().edit().putString("audio_codec", v.takeIf { it in setOf("auto", "pcm", "aac") } ?: "auto").apply() }
 
     var independentNavigationAudio: Boolean

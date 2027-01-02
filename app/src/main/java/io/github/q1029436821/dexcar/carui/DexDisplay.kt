@@ -1,6 +1,7 @@
 package io.github.q1029436821.dexcar.carui
 
 import io.github.q1029436821.dexcar.session.DexCarRepo
+import io.github.q1029436821.dexcar.settings.SettingsStore
 import io.github.q1029436821.dexcar.shizuku.ShizukuTools
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -110,11 +111,15 @@ internal object DexDisplay {
                     }
                 }
             }
+
+            // 旧版这里会把 system font_scale 全局抬高，连带把手机主屏字体也放大。
+            // 0.3.0.74 起车机字号只在虚拟屏上通过 wm density 调整（见 prepare()），
+            // 不再写 system font_scale；历史残留交给 DexSettingsJournal.restoreStale() 还原。
         }
         if (appliedKeys.isNotEmpty()) {
             out.append(run(appliedKeys.joinToString("; ") { "settings put global $it 1" }))
         }
-        globalSettingsPrepared = true
+        if (journalUsable) globalSettingsPrepared = true
         val check = runCatching {
             ShizukuTools.exec("settings get global force_desktop_mode_on_external_displays", 3_000)
         }.getOrNull()
@@ -126,7 +131,22 @@ internal object DexDisplay {
         }
     }
 
-    suspend fun prepare(displayId: Int): String = withContext(Dispatchers.IO) {
+    /**
+     * 车机屏目标 density：只按 SettingsStore.dexFontScale 计算虚拟屏建屏 density，绝不改手机主屏。
+     * 720p 上限 208dpi（再高三星 DeX 桌面会丢任务栏）。
+     */
+    fun targetDensity(baseDpi: Int = 170, shortSide: Int = 720): Int {
+        val desiredScale = SettingsStore.dexFontScale.takeIf { it > 0f } ?: return baseDpi
+        val maxDpi = if (shortSide <= 720) 208 else kotlin.math.round(baseDpi * 1.2235).toInt()
+        return kotlin.math.round(baseDpi * desiredScale).toInt().coerceIn(baseDpi, maxDpi)
+    }
+
+    suspend fun prepare(
+        displayId: Int,
+        baseDpi: Int = 170,
+        shortSide: Int = 720,
+        densityPrepared: Boolean = false,
+    ): String = withContext(Dispatchers.IO) {
         if (!ShizukuTools.isReady) return@withContext "Shizuku 未就绪，无法准备 DeX 副屏"
         activeDisplayId = displayId
         coroutineScope {
@@ -164,6 +184,34 @@ internal object DexDisplay {
                 "DEX: orientation display=$displayId exit=${orientation?.code} " +
                     "out=${orientation?.out?.take(100)} err=${orientation?.err?.take(100)}",
             )
+
+            // 车机字体放大只作用于虚拟屏，不改手机主屏 font_scale。
+            // 0.3.0.75 起改为建屏时直接把 targetDensity 传给 createDisplay：运行中执行
+            // `wm density -d <id>` 会触发三星 SecondaryLauncher 配置变更，实测会周期性
+            // 留下整屏黑（home 窗口 surface 空白），必须强杀重启 launcher 才恢复。建屏即
+            // 目标 density，launcher 首次启动就在该密度下布局，不再有配置变更黑屏。
+            val desiredScale = SettingsStore.dexFontScale.takeIf { it > 0f }
+            val targetDpi = targetDensity(baseDpi, shortSide)
+            if (densityPrepared) {
+                DexCarRepo.log(
+                    "DEX: 车机字号 density display=$displayId baseDpi=$baseDpi scale=$desiredScale " +
+                        "targetDpi=$targetDpi 建屏已设置，跳过 wm density",
+                )
+            } else if (!journalUsable) {
+                DexCarRepo.log("DEX: 恢复日志不可用，跳过屏幕密度准备")
+            } else if (targetDpi != baseDpi) {
+                val densityCmd = "wm density $targetDpi -d $displayId; " +
+                    "am force-stop com.sec.android.app.launcher; sleep 1; " +
+                    "am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.HOME"
+                val densityResult = runCatching { ShizukuTools.exec(densityCmd, 6_000) }.getOrNull()
+                out.append("$densityCmd => exit=${densityResult?.code} out=${densityResult?.out?.take(80)}\n")
+                DexCarRepo.log(
+                    "DEX: 车机字号 density display=$displayId baseDpi=$baseDpi scale=$desiredScale " +
+                        "targetDpi=$targetDpi exit=${densityResult?.code} err=${densityResult?.err?.take(80)}",
+                )
+            } else {
+                DexCarRepo.log("DEX: 车机字号 density display=$displayId baseDpi=$baseDpi scale=$desiredScale 保持默认")
+            }
 
             // 这三项是三星 DeX 在副屏上进入桌面模式的开关；不同 One UI 版本可能只认其中一项。
             // 若上面刚执行过 prepareGlobalSettings() 则无需重复写入。
@@ -314,24 +362,33 @@ internal object DexDisplay {
         globalSettingsPrepared = false
         journalUsable = true
         pendingKeys = emptySet()
+        // 先还原会话系统设置（含 font_scale），断开后手机字号/桌面开关能立刻恢复；
+        // DexCompat.restore 要逐包重置上百个 am compat，耗时可到数十秒，不应排在前面。
+        val entries = sessionEntries
+        sessionEntries = emptyList()
+        appliedKeys = emptyList()
+        if (entries.isEmpty()) {
+            // 没写过记录 = 这次没改过系统设置，绝不能拿 null 去 delete 用户的配置。
+            DexCarRepo.log("DEX: 本次会话没有设置记录，跳过系统设置还原")
+        } else {
+            // 还原已挪到 DexCompat.restore 之前（手机字号/桌面开关要立刻恢复），所以这里必须自己
+            // 兜住异常：一旦抛出去，后面的 DexCompat.restore 与 restoreStale 都会被跳过，而
+            // sessionEntries 已经清空，本次会话改过的键只剩持久化日志的残留兜底了。
+            val r = runCatching { DexSettingsJournal.restoreSession(entries) }.getOrNull()
+            if (r != null) {
+                DexCarRepo.log(
+                    "DEX: 会话系统设置还原 已还原=${r.restored} 已清=${r.dropped} 保留=${r.retained} 清理写盘=${r.cleared}",
+                )
+            } else {
+                DexCarRepo.log("DEX: 会话系统设置还原异常，改由下方残留日志兜底；DexCompat.restore 继续执行")
+            }
+        }
         try {
             DexCompat.restore()
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             DexCarRepo.log("DEX: 兼容性覆盖还原异常 ${t.javaClass.simpleName}: ${t.message}")
-        }
-        val entries = sessionEntries
-        sessionEntries = emptyList()
-        appliedKeys = emptyList()
-        if (entries.isEmpty()) {
-            // 没写过记录 = 这次没改过系统设置，绝不能拿 null 去 delete 用户的配置。
-            DexCarRepo.log("DEX: 本次会话没有设置记录，跳过 Global 开关还原")
-        } else {
-            val r = DexSettingsJournal.restoreSession(entries)
-            DexCarRepo.log(
-                "DEX: Global 开关还原 已还原=${r.restored} 已清=${r.dropped} 保留=${r.retained} 清理写盘=${r.cleared}",
-            )
         }
         // policy_control 等其余项统一由持久化日志兜底（比较当前值 + 回读校验）。
         runCatching { DexSettingsJournal.restoreStale() }

@@ -57,8 +57,12 @@ internal object DexLockAppDrawer {
     private var tracking = false
     private var downX = 0
     private var downY = 0
+    /** 抽屉关闭后的短暂触摸门禁：吞掉误触，避免关闭手势/关闭按钮的下一帧透传到桌面启动应用。 */
+    @Volatile private var touchGuardUntil = 0L
 
     fun isOpenFor(displayId: Int): Boolean = displayId > 0 && openDisplayId == displayId
+
+    fun shouldSwallowTouch(): Boolean = SystemClock.uptimeMillis() < touchGuardUntil
 
     /** 任务栏“所有应用”按钮：开则关、关则开。 */
     fun toggle(app: Context, displayId: Int, screenW: Int, screenH: Int, barHeightPx: Int) {
@@ -133,12 +137,14 @@ internal object DexLockAppDrawer {
             return
         }
         val contentH = screenH - barHeightPx
+        CarRecentsOverlay.closeForDisplay(displayId, "app_drawer_open")
         val m = DexLockAppDrawerLayout.metrics(screenW, contentH)
         openContext = ctx
         openDisplayId = displayId
         metrics = m
         currentPage = 0
         tracking = false
+        touchGuardUntil = 0L
         iconWarmToken++
         warmPage = -1
         warmDisplay = -1
@@ -172,6 +178,7 @@ internal object DexLockAppDrawer {
         loading = false
         currentPage = 0
         tracking = false
+        touchGuardUntil = SystemClock.uptimeMillis() + 320L
         loadJob?.cancel()
         loadJob = null
         iconWarmToken++
@@ -181,7 +188,10 @@ internal object DexLockAppDrawer {
         warmDisplay = -1
         runCatching { DexWallpaperCompositor.active?.setOverlayBitmap(null, 0) }
         if (closing > 0) DexLockTaskbar.notifyDrawerChanged(closing)
-        DexCarRepo.log("DEX: app_drawer close display=${if (displayId > 0) displayId else closing} reason=$reason")
+        DexCarRepo.log(
+            "DEX: app_drawer close display=${if (displayId > 0) displayId else closing} " +
+                "reason=$reason touchGuardMs=320",
+        )
     }
 
     private fun loadAppsAsync(ctx: Context, displayId: Int) {

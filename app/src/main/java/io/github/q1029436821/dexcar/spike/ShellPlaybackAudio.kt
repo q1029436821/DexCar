@@ -77,8 +77,8 @@ class ShellPlaybackAudio {
                 if (isCaptureRoute()) {
                     original = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
                     maximum = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, maximum, 0)
-                    return "remote_submix volume $original → ${audio.getStreamVolume(AudioManager.STREAM_MUSIC)}/$maximum"
+                    // audio.setStreamVolume(AudioManager.STREAM_MUSIC, maximum, 0)
+                    return "remote_submix volume $original (preserved) / $maximum"
                 }
                 android.os.SystemClock.sleep(20)
             }
@@ -89,10 +89,7 @@ class ShellPlaybackAudio {
             if (released) return
             released = true
             try {
-                if (original >= 0 && isCaptureRoute() &&
-                    audio.getStreamVolume(AudioManager.STREAM_MUSIC) == maximum) {
-                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
-                }
+                // volume not modified
             } finally {
                 routeLease?.let { android.util.Log.i("DexCar", "CARUI-AUDIO: ${it.release()}") }
             }

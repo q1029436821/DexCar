@@ -96,7 +96,6 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "仪表 AP 连接已关闭" -> R.string.phone_yadea_ap_connect_closed
         "仪表 AP 请求已存在" -> R.string.phone_yadea_ap_request_active
         "系统未能连接仪表 AP，请确认 AP 已开启并重试" -> R.string.phone_yadea_ap_request_failed
-        "请先结束当前 CarPlay 会话" -> R.string.phone_yadea_stop_carplay
         "雅迪仪表" -> R.string.status_yadea
         "手动 IP" -> R.string.status_manual
         "P2P 扫描" -> R.string.status_scan
@@ -195,6 +194,7 @@ private fun String.exactStatus(strings: StatusStrings): String? {
         "没有匹配本车的有效网络" -> R.string.status_no_matching_network
         CarWifiFailure.BIND_REFUSED.message -> R.string.status_car_hotspot_bind_refused
         CarWifiFailure.BIND_EXCEPTION.message -> R.string.status_car_hotspot_bind_exception
+        CarWifiFailure.VPN_BLOCKED.message -> R.string.status_car_hotspot_vpn_blocked
         CarWifiFailure.CHECK_EXCEPTION.message -> R.string.status_car_hotspot_check_exception
         CarWifiFailure.CAPABILITIES_UNAVAILABLE.message -> R.string.status_car_hotspot_network_details
         CarWifiFailure.NOT_WIFI.message -> R.string.status_car_hotspot_not_wifi

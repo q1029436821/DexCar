@@ -1,5 +1,6 @@
 package io.github.q1029436821.dexcar.carui
 
+import android.annotation.SuppressLint
 import android.app.WallpaperManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -16,6 +17,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
@@ -82,6 +84,36 @@ class DexWallpaperCompositor private constructor(
     private var callTop = 0
     private var callWidthPx = 0
     private var callHeightPx = 0
+
+    /** 调试：把 GL 合成器真正送往编码器的画面读回成 PNG，用于核对车机实际所见画面。 */
+    @Volatile private var dumpRequestPath: String? = null
+
+    fun dumpCompositeFrame(path: String) {
+        dumpRequestPath = path
+        handler.post { render() }
+    }
+
+    private fun flushDumpIfRequested() {
+        val path = dumpRequestPath ?: return
+        dumpRequestPath = null
+        runCatching {
+            val buf = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN)
+            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+            buf.rewind()
+            val raw = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            raw.copyPixelsFromBuffer(buf)
+            val matrix = android.graphics.Matrix().apply { postScale(1f, -1f) }
+            val flipped = Bitmap.createBitmap(raw, 0, 0, width, height, matrix, false)
+            java.io.File(path).outputStream().use { out ->
+                flipped.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            raw.recycle()
+            if (flipped !== raw) flipped.recycle()
+            DexCarRepo.log("DEX-DIAG: composite_frame saved path=$path")
+        }.onFailure {
+            DexCarRepo.log("DEX-DIAG: composite_frame failed ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
 
     /** 合成器输出画布尺寸（与虚拟屏/编码器一致）。 */
     val viewportWidth: Int get() = width
@@ -441,20 +473,27 @@ class DexWallpaperCompositor private constructor(
                 handler.postDelayed(maskRestore, MASK_TRANSITION_HOLD_MS + 20L)
             }
             val desktopVisible = DexDisplayState.desktopVisible
+            // 桌面在前，或桌面仍垫在通知栏/原生多任务面板后面：都保持壁纸垫底并抠掉虚拟屏黑底。
+            val homeBackdrop = DexDisplayState.homeBackdropVisible
             val hasFreeform = !desktopVisible && DexDisplayState.freeformMaskBounds.isNotEmpty()
-            // 过渡期间暂时不抠黑：整帧按原样不透明输出，避免旧帧/新帧交接时重叠区被蒙版挖黑。
-            val masks = if (hasFreeform && nowNs >= maskSuppressUntilNs) {
+            // 自由窗口区域立即生效，不再经历 300ms“清空蒙版”过渡：过渡期间旧逻辑会把 key 算成 0，
+            // 桌面背景瞬间从壁纸变成不透明纯黑（切换应用/开面板时整屏闪黑的主因）。
+            // 蒙版尚未更新到新窗口的那一两帧，至少保持桌面抠黑+壁纸垫底，不会整屏黑掉。
+            val masks = if (hasFreeform) {
                 DexDisplayState.freeformMaskBounds.take(MAX_MASKS)
             } else {
                 emptyList()
             }
-            val key = if (wallpaperReady && (desktopVisible || masks.isNotEmpty())) 1f else 0f
+            // 只要桌面或自由窗口在场就开启抠黑（自由窗口内由蒙版强制不透明）；
+            // 过渡帧即使蒙版为空也保持 key=1，避免桌面/壁纸被不透明黑背景盖住。
+            val key = if (wallpaperReady && (desktopVisible || hasFreeform || homeBackdrop)) 1f else 0f
             if (key > 0f) drawWallpaper()
             drawDex(key, masks)
             if (chromeReady) drawChrome()
             if (overlayReady) drawOverlayTop()
             if (lockBarReady) drawLockBar()
             if (callReady) drawCall()
+            flushDumpIfRequested()
             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         }.onFailure {
             DexCarRepo.log("DEX: 壁纸合成帧失败 ${it.javaClass.simpleName}: ${it.message}")
@@ -799,6 +838,10 @@ void main() {
          */
         private const val DEX_WALLPAPER_WHICH = 9
 
+        // DEX_WALLPAPER_WHICH=9（FLAG_SYSTEM|三星扩展位）不在公开常量表里，这里是有意的；
+        // 这些调用都在 runCatching 里做「能读就读，读不到算数」的尽力尝试，缺权限/被系统
+        // 拒绝由调用方记录并继续走下一个来源，所以按设计不申请 MANAGE_EXTERNAL_STORAGE。
+        @SuppressLint("MissingPermission", "WrongConstant")
         private fun loadSystemWallpaper(context: Context): Bitmap? {
             // 1) Shell UID 读取三星 DeX 桌面壁纸（Android 14+ 的可靠路径）。
             loadViaShell("dex", DEX_WALLPAPER_WHICH)?.let { return it }
@@ -825,15 +868,20 @@ void main() {
                         ?.let { return it }
                 }
                 // 3) Drawable 接口（DeX 类型 / 普通系统类型）。
-                val dexDrawable = runCatching { wm.getDrawable(DEX_WALLPAPER_WHICH) }
-                dexDrawable.exceptionOrNull()?.let {
-                    DexCarRepo.log(
-                        "DEX: 壁纸来源=app-drawable(which=$DEX_WALLPAPER_WHICH) 异常 " +
-                            "${it.javaClass.simpleName}: ${it.message}",
-                    )
-                }
-                dexDrawable.getOrNull()?.let { drawable ->
-                    drawableToBitmap("app-drawable(which=$DEX_WALLPAPER_WHICH)", drawable)?.let { return it }
+                // getDrawable(int which) 是 API 34 才公开的方法：Android 12/13 上调用会抛
+                // NoSuchMethodError（被 runCatching 接住，但每次都打一条误导性的“异常”日志），
+                // 低于 34 直接跳过，改走下面的无参 drawable / peekDrawable。
+                if (Build.VERSION.SDK_INT >= 34) {
+                    val dexDrawable = runCatching { wm.getDrawable(DEX_WALLPAPER_WHICH) }
+                    dexDrawable.exceptionOrNull()?.let {
+                        DexCarRepo.log(
+                            "DEX: 壁纸来源=app-drawable(which=$DEX_WALLPAPER_WHICH) 异常 " +
+                                "${it.javaClass.simpleName}: ${it.message}",
+                        )
+                    }
+                    dexDrawable.getOrNull()?.let { drawable ->
+                        drawableToBitmap("app-drawable(which=$DEX_WALLPAPER_WHICH)", drawable)?.let { return it }
+                    }
                 }
                 val sysDrawable = runCatching { wm.drawable }
                 sysDrawable.exceptionOrNull()?.let {
@@ -931,6 +979,7 @@ void main() {
         }
 
         /** 用于会话期间检测壁纸变化；自定义壁纸看文件时间，否则看系统/DeX 壁纸 id。 */
+        @SuppressLint("WrongConstant")
         fun wallpaperSignature(context: Context): String {
             val path = CarUiSettings.dexWallpaperPath
             if (path != null) {

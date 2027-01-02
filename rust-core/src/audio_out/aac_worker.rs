@@ -4,7 +4,9 @@ use std::{collections::VecDeque, io, sync::{Arc, atomic::{AtomicU64, Ordering}, 
 use tokio::sync::watch;
 
 // A 352-frame mixer block represents about 7–8 ms at the supported rates.
-pub(super) const QUEUED_BLOCKS: usize = 8;
+// 16 blocks ≈ 117 ms at 48 kHz: absorbs an occasional single Android MediaCodec
+// encode call stall (~75 ms observed on the real car) without dropping mixer PCM.
+pub(super) const QUEUED_BLOCKS: usize = 16;
 const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
 const RECOVERY_GOOD_UNITS: u8 = 3;
@@ -1279,6 +1281,14 @@ mod tests {
 
         pcm.prepare(&[3; AU_SAMPLES], timing(crate::aac::FRAMES as u32, Some(1)), &mut ready);
         assert_eq!(pcm.submitted.pop_front(), Some(timing(crate::aac::FRAMES as u32, Some(1))));
+    }
+
+    #[test]
+    fn queue_depth_covers_observed_codec_stall() {
+        let buffered_ms = QUEUED_BLOCKS * crate::audio_out::SAMPLES_PER_PACKET * 1000 / 48_000;
+        assert!(buffered_ms >= 110, "AAC queue only covers {buffered_ms}ms");
+        assert!(crate::audio_out::AAC_OUTPUT_TTL >= Duration::from_millis(buffered_ms as u64 + 100),
+            "AAC output TTL cannot cover queue backlog plus a ~75ms codec stall");
     }
 
     #[test]

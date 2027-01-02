@@ -19,6 +19,20 @@ internal object DexDisplayState {
         private set
 
     /**
+     * 副屏最上层的 Activity 是三星 DeX 桌面（即使通知栏/多任务面板正盖在它上面）。
+     * 与 [desktopVisible] 分开：面板打开时 desktopVisible=false（避免 setDesktopVisible(true)
+     * 清掉面板状态），但桌面/通知栏画面里的黑底仍应被壁纸合成器抠透明露出壁纸，
+     * 不能因为整屏 key=0 变成黑屏。
+     */
+    @Volatile
+    var homeBackdropVisible: Boolean = true
+        private set
+
+    fun setHomeBackdrop(value: Boolean) {
+        homeBackdropVisible = value
+    }
+
+    /**
      * 顶层是自由窗口应用时的窗口矩形；壁纸合成层据此只在窗口外把桌面黑底抠透明，
      * 窗口内部保持原样（避免把应用里的黑色内容也抠出壁纸）。桌面在前时恒为 null。
      */

@@ -127,4 +127,13 @@ class LocalizedStatusTest {
         assertEquals("Projection interrupted: ".repeat(3) + detail.removePrefix(prefix.repeat(3)),
             detail.localizedStatus(resources("values")))
     }
+
+    @Test fun stopCarPlayPromptResolvesToTheStatusStringInBothLanguages() {
+        // 0.3.0.68 之前 exactStatus 里同一个中文键登记了两次（先 phone_yadea_stop_carplay，
+        // 后 status_stop_carplay），when 只会命中第一条，导致这条状态只能用雅迪的普通字符串表；
+        // 现在统一映射到 status_strings.xml 的 status_stop_carplay，中英文都能正确解析。
+        val message = "请先结束当前 CarPlay 会话"
+        assertEquals(message, message.localizedStatus(resources("values-b+zh+Hans")))
+        assertEquals("End the current CarPlay session first", message.localizedStatus(resources("values")))
+    }
 }

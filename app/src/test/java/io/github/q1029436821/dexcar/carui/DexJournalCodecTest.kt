@@ -49,6 +49,15 @@ class DexJournalCodecTest {
     }
 
     @Test
+    fun `字体倍率键属于白名单`() {
+        val id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+        val e = DexJournalCodec.parse("v2|$id|system|font_scale|0.9|1.3")!!
+        assertEquals("font_scale", e.key)
+        assertEquals("0.9", e.original)
+        assertEquals("1.3", e.applied)
+    }
+
+    @Test
     fun `强制可调整活动开关属于白名单`() {
         val id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
         val e = DexJournalCodec.parse("v2|$id|global|force_resizable_activities|0|1")!!
@@ -84,5 +93,14 @@ class DexJournalCodecTest {
         assertEquals(full, out[0].id)
         assertEquals(3, out.size)
         assertTrue(out.all { Regex("^[0-9a-f]{8}-[0-9a-f]{4}-").containsMatchIn(it.id) })
+    }
+    @Test
+    fun `v2 值里含竖线也能解析并往返`() {
+        val id = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+        val line = "v2|$id|global|enable_freeform_support|a|b|1"
+        val e = DexJournalCodec.parse(line)!!
+        assertEquals("a|b", e.original)
+        assertEquals("1", e.applied)
+        assertEquals(line, DexJournalCodec.serialize(e))
     }
 }
